@@ -40,7 +40,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.11.1"
+    plugin_version = "1.11.2"
     # 插件作者
     plugin_author = "Chilledwatermelon"
     # 作者主页
@@ -2521,8 +2521,12 @@ class QbOptimizerPlus(_PluginBase):
             self._files_cache.pop(torrent.hash, None)
             downloader_obj.qbc.torrents_recheck(torrent_hashes=torrent.hash)
             self._rechecked_this_run = True
-            paused_by_plugin = set((self.get_data('paused_by_plugin') or {}).keys())
-            if torrent.hash not in paused_by_plugin:
+            paused_map = dict(self.get_data('paused_by_plugin') or {})
+            if torrent.hash not in paused_map:
+                # 登记为插件托管暂停：大体积种子重新校验耗时数秒至数十秒，校验结束后 qB 会回到 stoppedDL，
+                # 交由功能5阈值调度在预算充足时自动恢复下载（避免被误判为用户手动暂停而永久停滞）
+                paused_map[torrent.hash] = int(now_ts)
+                self.save_data('paused_by_plugin', paused_map)
                 time.sleep(1.0)
                 downloader_obj.start_torrents(ids=[torrent.hash])
             rebuilt[torrent.hash] = now_ts
