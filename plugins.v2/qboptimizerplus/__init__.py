@@ -40,7 +40,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.10.17"
+    plugin_version = "1.11.0"
     # 插件作者
     plugin_author = "Chilledwatermelon"
     # 作者主页
@@ -146,6 +146,9 @@ class QbOptimizerPlus(_PluginBase):
         logger.info("【QB种子优化】开始初始化插件...")
         self._removed_hashes = set()
         self._rechecked_this_run = False
+        self._files_cache = {}
+        self._maindata_rid = {}
+        self._maindata_state = {}
         self._recognized_cache = set()
         self._qb_settings_logged = set()
         self._qb_log_last_id = {}
@@ -153,10 +156,11 @@ class QbOptimizerPlus(_PluginBase):
         self._events = {'replaced': [], 'kept': [], 'deleted': [], 'moved': [], 'synced': []}
         self._last_free_gb = None
         self._current_downloader = None
-        logger.info(f"【QB种子优化】收到配置: {config}")
-        
+
         if config:
-            logger.info(f"【QB种子优化】收到配置: {config}")
+            safe_cfg = {k: ('***' if 'key' in k.lower() or 'secret' in k.lower() or 'token' in k.lower() else v)
+                        for k, v in config.items()}
+            logger.info(f"【QB种子优化】收到配置: {safe_cfg}")
             
             self._enabled = config.get("enabled")
             self._onlyonce = config.get("onlyonce")
@@ -434,157 +438,101 @@ class QbOptimizerPlus(_PluginBase):
                 return
         self.show_status()
 
-    def _check_disk_space_before_optimize(self):
+    # 紧急低盘保护解除缓冲（GB）：若启用了下载阈值控制，必须高于最小保留空间 + 8G（默认 50+8=58G，与外部巡检对齐）才解除限速，
+    # 防止刚回升到 20.1G 就在暂停超额种子前全速裸奔，瞬间再次击穿阈值反复震荡
+    UNTHROTTLE_BUFFER_GB = 8.0
+
+    def _unthrottle_safe_gb(self) -> float:
+        base = float(self._disk_space_threshold or 0) + 5.0
+        if self._enable_download_threshold:
+            base = max(base, float(self._min_disk_space_threshold or 0) + self.UNTHROTTLE_BUFFER_GB)
+        return base
+
+    def _check_downloader_low_disk(self, downloader_obj, downloader_name: str) -> bool:
         """
-        优化前检查磁盘空间
-        如果磁盘空间不足：
-        - 如果未限速，则限速并停止执行任务
-        - 如果已限速，则跳过所有优化任务
-        如果磁盘空间充足：
-        - 如果已限速（可能是之前因为磁盘空间不足而限速的），则解除限速
-        返回 True 表示需要跳过所有任务，False 表示可以继续执行
+        单下载器优化前检查紧急低盘水位：
+        若低于 disk_space_threshold，立即施加紧急下载限速并返回 True（进入紧急低盘模式）。
+        注意：紧急低盘模式下不再跳过清理和阈值暂停！恰恰相反，必须继续清理已移走空壳/死种并由功能5暂停超额下载，
+        仅跳过排队探测、I/O采样、新种试速与无把握重下，避免自锁。
+        解除紧急限速推迟到功能5完成暂停后再判断，且需达到安全水位（默认 58GB）。
         """
-        logger.info("【QB种子优化】优先检查磁盘空间...")
-        
+        if not self._enable_disk_monitor:
+            return False
+        free_space_gb = self._get_free_space_gb(downloader_obj)
+        if free_space_gb is None:
+            return False
+        logger.info(f"【QB种子优化】{downloader_name} 磁盘空间检查: 剩余 {free_space_gb:.2f}GB, 紧急限速阈值 {self._disk_space_threshold}GB")
+        if free_space_gb >= self._disk_space_threshold:
+            return False
+
+        logger.warning(f"【QB种子优化】{downloader_name} 磁盘空间告急 ({free_space_gb:.2f}GB < {self._disk_space_threshold}GB)，进入紧急止血模式")
         try:
-            # 获取第一个下载器进行磁盘空间检查
-            if not self._downloaders:
-                logger.warning("【QB种子优化】未配置下载器，无法检查磁盘空间")
-                return False  # 无法检查时继续执行
-            
-            first_downloader_name = self._downloaders[0]
-            downloader_obj = self.__get_downloader(first_downloader_name)
-            
-            if not downloader_obj:
-                logger.warning(f"【QB种子优化】无法获取下载器实例，继续执行优化任务")
-                return False
-            
-            # 获取qBittorrent客户端实例
-            qb_client = downloader_obj.qbc
-            if not qb_client:
-                logger.warning(f"【QB种子优化】无法获取qBittorrent客户端，继续执行优化任务")
-                return False
-            
-            # 调用qBittorrent API获取服务器状态
-            try:
-                response = qb_client._request(
-                    http_method='POST',
-                    api_namespace='sync',
-                    api_method='maindata',
-                    data={'rid': 0}
-                )
-                
-                # 解析响应数据
-                try:
-                    response_data = response.json()
-                except:
-                    import json
-                    response_data = json.loads(response.text)
-                
-                if 'server_state' not in response_data:
-                    logger.warning(f"【QB种子优化】无法获取服务器状态信息，继续执行优化任务")
-                    return False
-                
-                server_state = response_data['server_state']
-                free_space_gb = server_state.get('free_space_on_disk', 0) / (1024**3)  # 转换为GB
-                
-                logger.info(f"【QB种子优化】磁盘空间检查结果: 剩余空间 {free_space_gb:.2f}GB, 阈值 {self._disk_space_threshold}GB")
-                
-                if free_space_gb < self._disk_space_threshold:
-                    logger.warning(f"【QB种子优化】磁盘空间不足 ({free_space_gb:.2f}GB < {self._disk_space_threshold}GB)")
-                    
-                    # 检查当前是否已限速
-                    try:
-                        current_download_limit, current_upload_limit = downloader_obj.get_speed_limit()
-                        our_limit_kbps = int(self._speed_limit_mbps * 1024)
-                        is_limited = current_download_limit > 0 and current_download_limit <= our_limit_kbps
-                        
-                        logger.info(f"【QB种子优化】当前速度限制: {current_download_limit}KB/s, 我们的限制值: {our_limit_kbps}KB/s, 已限速: {is_limited}")
-                        
-                        if not is_limited:
-                            # 未限速，则限速并停止执行任务
-                            logger.warning(f"【QB种子优化】磁盘空间不足且未限速，开始限制下载速度: {self._speed_limit_mbps}MB/s")
-                            
-                            speed_limit_bytes = int(self._speed_limit_mbps * 1024 * 1024)  # 转换为字节/秒
-                            success = self._set_download_speed_limit(downloader_obj, speed_limit_bytes)
-                            
-                            if success:
-                                logger.info(f"【QB种子优化】下载速度限制成功，停止执行优化任务")
-                                
-                                self._send('limit', "💾 磁盘空间不足，已限速",
-                                           f"剩余 {free_space_gb:.1f}G ＜ 阈值 {self._disk_space_threshold}G\n"
-                                           f"下载已限速 {self._speed_limit_mbps}MB/s，本轮暂停所有清理与调度\n"
-                                           f"空间恢复后会自动解除限速")
-                                return True  # 已限速，停止执行任务
-                            else:
-                                logger.error(f"【QB种子优化】下载速度限制失败，跳过所有优化任务")
-                                return True  # 限速失败，跳过任务
-                        else:
-                            # 已限速，跳过所有优化任务
-                            logger.warning(f"【QB种子优化】磁盘空间不足且已限速，跳过所有优化任务")
-                            
-                            return True  # 已限速，跳过所有任务
-                            
-                    except Exception as e:
-                        logger.error(f"【QB种子优化】检查限速状态异常: {str(e)}，跳过所有优化任务")
-                        return True  # 异常时跳过任务，保守处理
-                else:
-                    # 磁盘空间充足，检查是否需要解除限速
-                    logger.info(f"【QB种子优化】磁盘空间充足，检查是否需要解除限速...")
-                    
-                    try:
-                        current_download_limit, current_upload_limit = downloader_obj.get_speed_limit()
-                        our_limit_kbps = int(self._speed_limit_mbps * 1024)
-                        is_limited = current_download_limit > 0 and current_download_limit <= our_limit_kbps
-                        
-                        logger.info(f"【QB种子优化】当前速度限制: {current_download_limit}KB/s, 我们的限制值: {our_limit_kbps}KB/s, 已限速: {is_limited}")
-                        
-                        if is_limited:
-                            # 已限速，可能是之前因为磁盘空间不足而限速的，现在磁盘空间恢复了，解除限速
-                            logger.info(f"【QB种子优化】磁盘空间已恢复，解除下载速度限制")
-                            
-                            success = self._set_download_speed_limit(downloader_obj, 0)  # 0 表示无限制
-                            
-                            if success:
-                                logger.info(f"【QB种子优化】下载速度限制解除成功，继续执行优化任务")
-                                
-                                self._send('limit', "✅ 磁盘空间已恢复，已解除限速",
-                                           f"剩余 {free_space_gb:.1f}G ≥ 阈值 {self._disk_space_threshold}G\n"
-                                           f"下载限速 {current_download_limit}KB/s → 不限速")
-                            else:
-                                logger.warning(f"【QB种子优化】下载速度限制解除失败，但继续执行优化任务")
-                        else:
-                            logger.info(f"【QB种子优化】未检测到限速状态，继续执行优化任务")
-                            
-                    except Exception as e:
-                        logger.warning(f"【QB种子优化】检查限速状态异常: {str(e)}，继续执行优化任务")
-                    
-                    return False  # 磁盘空间充足，可以继续
-                    
-            except Exception as e:
-                logger.warning(f"【QB种子优化】获取磁盘空间信息异常: {str(e)}，继续执行优化任务")
-                return False
-                
+            current_download_limit, _ = downloader_obj.get_speed_limit()
+            our_limit_kbps = max(1, int(self._speed_limit_mbps * 1024))
+            is_limited = 0 < current_download_limit <= our_limit_kbps
+            if not is_limited:
+                speed_limit_bytes = max(1024, int(self._speed_limit_mbps * 1024 * 1024))
+                if self._set_download_speed_limit(downloader_obj, speed_limit_bytes):
+                    self._send('limit', "💾 磁盘空间告急，已紧急限速并继续清理",
+                               f"剩余 {free_space_gb:.1f}G ＜ 阈值 {self._disk_space_threshold}G\n"
+                               f"下载已限速 {self._speed_limit_mbps}MB/s，继续执行空壳清理与超额暂停\n"
+                               f"空间恢复至 {self._unthrottle_safe_gb():.0f}G 以上后自动解除限速")
         except Exception as e:
-            logger.warning(f"【QB种子优化】磁盘空间检查异常: {str(e)}，继续执行优化任务")
-            import traceback
-            logger.debug(f"【QB种子优化】磁盘空间检查异常详情: {traceback.format_exc()}")
-            return False  # 异常时继续执行，避免阻塞
+            logger.error(f"【QB种子优化】设置紧急限速异常: {e}")
+        return True
+
+    def _maybe_release_low_disk_limit(self, downloader_obj, downloader_name: str):
+        """在阈值暂停完成后检查是否已恢复到安全水位，避免提前解限速造成乒乓震荡"""
+        if not self._enable_disk_monitor:
+            return
+        try:
+            current_download_limit, _ = downloader_obj.get_speed_limit()
+            our_limit_kbps = max(1, int(self._speed_limit_mbps * 1024))
+            if not (0 < current_download_limit <= our_limit_kbps):
+                return
+            free_space_gb = self._get_free_space_gb(downloader_obj)
+            safe_gb = self._unthrottle_safe_gb()
+            if free_space_gb is None:
+                return
+            if free_space_gb >= safe_gb:
+                if self._set_download_speed_limit(downloader_obj, 0):
+                    logger.info(f"【QB种子优化】{downloader_name} 剩余空间 {free_space_gb:.2f}GB ≥ 安全水位 {safe_gb:.1f}GB，已解除紧急下载限速")
+                    self._send('limit', "✅ 磁盘空间已恢复安全水位，解除限速",
+                               f"剩余 {free_space_gb:.1f}G ≥ 安全水位 {safe_gb:.0f}G\n"
+                               f"下载限速 {current_download_limit}KB/s → 不限速")
+            else:
+                logger.info(f"【QB种子优化】{downloader_name} 当前处于紧急限速 ({current_download_limit}KB/s)，"
+                            f"剩余 {free_space_gb:.2f}GB 尚未达到安全恢复水位 {safe_gb:.1f}GB，继续保持限速")
+        except Exception as e:
+            logger.warning(f"【QB种子优化】检查解除紧急限速异常: {e}")
+
+    def _get_torrent_files(self, downloader_obj, torrent_hash: str, force_refresh: bool = False) -> list:
+        """单轮缓存种子文件列表，避免同一轮内对同一种子重复请求 3~4 次 qB HTTP 接口"""
+        if not force_refresh and torrent_hash in self._files_cache:
+            return self._files_cache[torrent_hash]
+        files = downloader_obj.get_files(tid=torrent_hash) or []
+        self._files_cache[torrent_hash] = files
+        return files
 
     def optimize_torrents(self):
         """
         执行种子优化
         """
+        if not lock.acquire(blocking=False):
+            logger.info("【QB种子优化】上一轮优化任务尚未结束，本轮跳过避免并发堆积")
+            return
+        try:
+            self._optimize_torrents_locked()
+        finally:
+            lock.release()
+
+    def _optimize_torrents_locked(self):
         logger.info("【QB种子优化】开始执行种子优化任务...")
         logger.info(f"【QB种子优化】配置的下载器: {self._downloaders}")
         
         if not self._downloaders:
             logger.error("【QB种子优化】错误：未配置下载器，无法执行优化任务")
             return
-        
-        # 优先检查磁盘空间，如果不足则直接跳过所有任务
-        if self._check_disk_space_before_optimize():
-            return  # 磁盘空间不足，跳过所有优化任务
         
         total_zero_seed_removed = 0
         total_priority_boosted = 0
@@ -602,99 +550,107 @@ class QbOptimizerPlus(_PluginBase):
             logger.info(f"【QB种子优化】开始处理下载器: {downloader_name}")
             
             try:
-                with lock:
-                    logger.debug(f"【QB种子优化】获取下载器实例: {downloader_name}")
-                    downloader_obj = self.__get_downloader(downloader_name)
-                    if not downloader_obj:
-                        logger.error(f"【QB种子优化】获取下载器失败: {downloader_name}")
-                        continue
+                logger.debug(f"【QB种子优化】获取下载器实例: {downloader_name}")
+                downloader_obj = self.__get_downloader(downloader_name)
+                if not downloader_obj:
+                    logger.error(f"【QB种子优化】获取下载器失败: {downloader_name}")
+                    continue
 
-                    self._current_downloader = downloader_name
-                    self._log_qb_add_settings(downloader_obj, downloader_name)
-                    logger.info(f"【QB种子优化】开始获取种子列表: {downloader_name}")
-                    # 获取所有种子
-                    all_torrents, error = downloader_obj.get_torrents()
-                    if error:
-                        logger.error(f"【QB种子优化】获取下载器:{downloader_name}种子失败: {error}")
-                        continue
+                self._current_downloader = downloader_name
+                self._files_cache = {}
+                emergency_low_disk = self._check_downloader_low_disk(downloader_obj, downloader_name)
+                self._log_qb_add_settings(downloader_obj, downloader_name)
+                logger.info(f"【QB种子优化】开始获取种子列表: {downloader_name}")
+                # 获取所有种子
+                all_torrents, error = downloader_obj.get_torrents()
+                if error:
+                    logger.error(f"【QB种子优化】获取下载器:{downloader_name}种子失败: {error}")
+                    continue
 
-                    if not all_torrents:
-                        logger.info(f"【QB种子优化】下载器:{downloader_name}没有种子")
-                        continue
+                if not all_torrents:
+                    logger.info(f"【QB种子优化】下载器:{downloader_name}没有种子")
+                    self._maybe_release_low_disk_limit(downloader_obj, downloader_name)
+                    continue
 
-                    logger.info(f"【QB种子优化】下载器:{downloader_name}种子总数: {len(all_torrents)}")
-                    
-                    # 统计种子状态
-                    downloading_count = len([t for t in all_torrents if t.state_enum.is_downloading])
-                    uploading_count = len([t for t in all_torrents if t.state_enum.is_uploading])
-                    logger.info(f"【QB种子优化】下载中: {downloading_count}, 做种中: {uploading_count}")
-                    
-                    # 添加状态分布统计
-                    state_distribution = {}
-                    for torrent in all_torrents:
-                        state = getattr(torrent, 'state', 'unknown')
-                        state_distribution[state] = state_distribution.get(state, 0) + 1
-                    
-                    logger.info(f"【QB种子优化】状态分布: {state_distribution}")
-                    
-                    # 显示前几个下载中种子的详细信息
-                    downloading_torrents = [t for t in all_torrents if t.state_enum.is_downloading]
-                    logger.info(f"【QB种子优化】前5个下载中种子详情:")
-                    for i, torrent in enumerate(downloading_torrents[:5], 1):
-                        seeder_count = self._get_seeder_count(torrent)
-                        logger.info(f"  {i}. {torrent.name}")
-                        logger.info(f"     - 状态: {getattr(torrent, 'state', 'unknown')}")
-                        logger.info(f"     - 做种数: {seeder_count}")
-                        logger.info(f"     - 原始字段: num_complete={getattr(torrent, 'num_complete', 'N/A')}, num_seeds={getattr(torrent, 'num_seeds', 'N/A')}")
-                    
-                    # 执行各项优化
-                    logger.info(f"【QB种子优化】开始执行优化操作...")
-                    # 每一步都基于剔除了前面步骤已删除种子的列表，避免重复处理和空间计算错误
-                    self._removed_hashes = set()
-                    self._rechecked_this_run = False
-                    if self._enable_moved_clean:
-                        self._sync_moved_files(downloader_obj, all_torrents)
-                    self._dedupe_torrents(downloader_obj, self._alive(all_torrents))
-                    zero_seed_removed, zero_seed_failed = self._clean_zero_seed_torrents(
-                        downloader_obj, self._alive(all_torrents), downloader_name)
-                    timeout_removed, timeout_failed = self._clean_timeout_torrents(
-                        downloader_obj, self._alive(all_torrents), downloader_name)
-                    unrecognized_removed = self._clean_unrecognized_torrents(
-                        downloader_obj, self._alive(all_torrents), downloader_name)
-                    moved_removed = self._clean_moved_torrents(
-                        downloader_obj, self._alive(all_torrents), downloader_name)
-                    error_removed, error_failed = self._handle_error_torrents(
-                        downloader_obj, self._alive(all_torrents), downloader_name)
-                    priority_boosted = self._boost_priority_torrents(
-                        downloader_obj, self._alive(all_torrents), downloader_name)
+                logger.info(f"【QB种子优化】下载器:{downloader_name}种子总数: {len(all_torrents)}")
+                
+                # 统计种子状态
+                downloading_count = len([t for t in all_torrents if t.state_enum.is_downloading])
+                uploading_count = len([t for t in all_torrents if t.state_enum.is_uploading])
+                logger.info(f"【QB种子优化】下载中: {downloading_count}, 做种中: {uploading_count}")
+                
+                # 添加状态分布统计
+                state_distribution = {}
+                for torrent in all_torrents:
+                    state = getattr(torrent, 'state', 'unknown')
+                    state_distribution[state] = state_distribution.get(state, 0) + 1
+                
+                logger.info(f"【QB种子优化】状态分布: {state_distribution}")
+                
+                # 显示前几个下载中种子的详细信息
+                downloading_torrents = [t for t in all_torrents if t.state_enum.is_downloading]
+                logger.info(f"【QB种子优化】前5个下载中种子详情:")
+                for i, torrent in enumerate(downloading_torrents[:5], 1):
+                    seeder_count = self._get_seeder_count(torrent)
+                    logger.info(f"  {i}. {torrent.name}")
+                    logger.info(f"     - 状态: {getattr(torrent, 'state', 'unknown')}")
+                    logger.info(f"     - 做种数: {seeder_count}")
+                    logger.info(f"     - 原始字段: num_complete={getattr(torrent, 'num_complete', 'N/A')}, num_seeds={getattr(torrent, 'num_seeds', 'N/A')}")
+                
+                # 执行各项优化
+                logger.info(f"【QB种子优化】开始执行优化操作...")
+                # 每一步都基于剔除了前面步骤已删除种子的列表，避免重复处理和空间计算错误
+                self._removed_hashes = set()
+                self._rechecked_this_run = False
+                self._emergency_low_disk = emergency_low_disk
+                pre_dup_removed = 0
+                if self._enable_moved_clean:
+                    pre_dup_removed = self._clean_already_in_library_new_torrents(downloader_obj, self._alive(all_torrents))
+                    self._sync_moved_files(downloader_obj, self._alive(all_torrents))
+                self._dedupe_torrents(downloader_obj, self._alive(all_torrents))
+                zero_seed_removed, zero_seed_failed = self._clean_zero_seed_torrents(
+                    downloader_obj, self._alive(all_torrents), downloader_name)
+                timeout_removed, timeout_failed = (0, []) if emergency_low_disk else self._clean_timeout_torrents(
+                    downloader_obj, self._alive(all_torrents), downloader_name)
+                unrecognized_removed = self._clean_unrecognized_torrents(
+                    downloader_obj, self._alive(all_torrents), downloader_name)
+                moved_removed = pre_dup_removed + self._clean_moved_torrents(
+                    downloader_obj, self._alive(all_torrents), downloader_name)
+                error_removed, error_failed = self._handle_error_torrents(
+                    downloader_obj, self._alive(all_torrents), downloader_name)
+                priority_boosted = 0 if emergency_low_disk else self._boost_priority_torrents(
+                    downloader_obj, self._alive(all_torrents), downloader_name)
 
-                    self._last_free_gb = self._get_free_space_gb(downloader_obj)
+                # 执行磁盘空间和I/O监控（紧急低盘时已锁最低速，无需重复采样20秒）
+                if not emergency_low_disk:
+                    self._monitor_disk_and_io(downloader_obj, downloader_name, self._alive(all_torrents))
 
-                    # 执行磁盘空间和I/O监控
-                    disk_monitor_result = self._monitor_disk_and_io(downloader_obj, downloader_name, self._alive(all_torrents))
+                # 执行下载阈值控制（优先级调整后状态已变化，重新获取种子列表）
+                fresh_torrents, fresh_error = downloader_obj.get_torrents()
+                threshold_torrents = fresh_torrents if not fresh_error and fresh_torrents else self._alive(all_torrents)
+                self._manage_download_threshold(downloader_obj, threshold_torrents, downloader_name)
 
-                    # 执行下载阈值控制（优先级调整后状态已变化，重新获取种子列表）
-                    fresh_torrents, fresh_error = downloader_obj.get_torrents()
-                    threshold_torrents = fresh_torrents if not fresh_error and fresh_torrents else self._alive(all_torrents)
-                    download_threshold_result = self._manage_download_threshold(downloader_obj, threshold_torrents, downloader_name)
-                    
-                    total_zero_seed_removed += zero_seed_removed
-                    total_priority_boosted += priority_boosted
-                    total_timeout_removed += timeout_removed
-                    total_unrecognized_removed += unrecognized_removed
-                    total_error_removed += error_removed
-                    total_moved_removed += moved_removed
-                    
-                    # 收集重新下载失败信息
-                    all_failed_torrents.extend(zero_seed_failed)
-                    all_failed_torrents.extend(timeout_failed)
-                    all_failed_torrents.extend(error_failed)
-                    
-                    logger.info(f"【QB种子优化】{downloader_name} 优化完成:")
-                    logger.info(f"  - 清理下载中无人做种: {zero_seed_removed}个")
-                    logger.info(f"  - 综合评分优化: {priority_boosted}个")
-                    logger.info(f"  - 清理慢速下载: {timeout_removed}个")
-                    logger.info(f"  - 清理识别不到媒体信息: {unrecognized_removed}个")
+                # 在超额种子暂停完毕后再评估是否达到安全水位解除紧急限速
+                self._maybe_release_low_disk_limit(downloader_obj, downloader_name)
+                self._last_free_gb = self._get_free_space_gb(downloader_obj)
+                
+                total_zero_seed_removed += zero_seed_removed
+                total_priority_boosted += priority_boosted
+                total_timeout_removed += timeout_removed
+                total_unrecognized_removed += unrecognized_removed
+                total_error_removed += error_removed
+                total_moved_removed += moved_removed
+                
+                # 收集重新下载失败信息
+                all_failed_torrents.extend(zero_seed_failed)
+                all_failed_torrents.extend(timeout_failed)
+                all_failed_torrents.extend(error_failed)
+                
+                logger.info(f"【QB种子优化】{downloader_name} 优化完成:")
+                logger.info(f"  - 清理下载中无人做种: {zero_seed_removed}个")
+                logger.info(f"  - 综合评分优化: {priority_boosted}个")
+                logger.info(f"  - 清理慢速下载: {timeout_removed}个")
+                logger.info(f"  - 清理识别不到媒体信息: {unrecognized_removed}个")
 
             except Exception as e:
                 logger.error(f"【QB种子优化】处理下载器 {downloader_name} 时发生异常：{str(e)}")
@@ -1405,6 +1361,13 @@ class QbOptimizerPlus(_PluginBase):
         drop_if_missing=True 时（无人做种且几乎没下载），找不到替代资源直接删除原种子。
         未开启自动重新下载时直接删除。返回 (是否删除了原种子, 失败记录或None)。
         """
+        if getattr(self, '_emergency_low_disk', False):
+            if drop_if_missing:
+                deleted = self._drop_dead_torrent(downloader_obj, torrent, all_torrents, reason, "磁盘空间告急直接清理死种", prefix)
+                return deleted, None
+            logger.info(f"{prefix}当前磁盘空间告急，暂不搜索替代资源，交由阈值控制暂停: {torrent.name}")
+            return False, None
+
         if not self._enable_auto_redownload or not self._search_sites:
             why = "自动重新下载已禁用" if not self._enable_auto_redownload else "未配置搜索站点"
             logger.info(f"{prefix}{why}，直接删除: {torrent.name}")
@@ -1721,6 +1684,13 @@ class QbOptimizerPlus(_PluginBase):
         kept = set(t.hash for t in self._filter_excluded([t for t, _, _ in timeout_torrents], prefix))
         timeout_torrents = [item for item in timeout_torrents if item[0].hash in kept]
         logger.info(f"{prefix}检查完成，发现{len(timeout_torrents)}个慢速任务")
+        cooling = self._replacement_cooling_hashes(torrents)
+        waiting = [item for item in timeout_torrents
+                   if item[0].hash in cooling and not self._droppable_dead(item[0])]
+        if waiting:
+            logger.info(f"{prefix}{len(waiting)}个慢速任务在替代资源搜索冷却中，本轮跳过、不占处理名额")
+            waiting_hashes = {item[0].hash for item in waiting}
+            timeout_torrents = [item for item in timeout_torrents if item[0].hash not in waiting_hashes]
         if len(timeout_torrents) > self._max_timeout_process:
             logger.info(f"{prefix}超过每次处理上限{self._max_timeout_process}，只处理前{self._max_timeout_process}个")
             timeout_torrents = timeout_torrents[:self._max_timeout_process]
@@ -1919,6 +1889,8 @@ class QbOptimizerPlus(_PluginBase):
         for torrent in torrents:
             state_lower = (getattr(torrent, 'state', '') or '').lower()
             if state_lower not in ('downloading', 'stalleddl', 'metadl'):
+                if getattr(torrent, 'progress', 0) < 1 and torrent.hash in seen_before:
+                    seen_now[torrent.hash] = seen_before[torrent.hash]
                 continue
             torrent_name = getattr(torrent, 'name', '') or ''
             if not torrent_name or torrent_name.lower() == torrent.hash.lower():
@@ -1934,6 +1906,8 @@ class QbOptimizerPlus(_PluginBase):
                 mediainfo = media_chain.recognize_by_meta(MetaInfo(torrent_name))
             except Exception as e:
                 logger.warning(f"{prefix}识别异常，本次跳过: {torrent_name}, 错误: {e}")
+                if torrent.hash in seen_before:
+                    seen_now[torrent.hash] = seen_before[torrent.hash]
                 continue
             if mediainfo or self._ai_recognize(torrent_name):
                 self._recognized_cache.add(torrent.hash)
@@ -2038,7 +2012,7 @@ class QbOptimizerPlus(_PluginBase):
     def _moved_by_mp(self, downloader_obj, torrent) -> bool:
         """MoviePilot 已用“移动”方式成功整理过该种子的文件（下载目录里的文件已不在）"""
         try:
-            files = downloader_obj.get_files(tid=torrent.hash) or []
+            files = self._get_torrent_files(downloader_obj, torrent.hash)
         except Exception:
             files = []
         return any(getattr(r, 'status', False) and (getattr(r, 'mode', '') or '') == 'move'
@@ -2070,9 +2044,14 @@ class QbOptimizerPlus(_PluginBase):
 
     @staticmethod
     def _missing_file_indexes(torrent, files) -> set:
-        """需要下载的文件中，硬盘上已不存在的（含 .!qB 未完成后缀）；保存目录在本机不可见时返回空，避免路径映射不同导致误判"""
+        """需要下载的文件中，硬盘上已不存在的（含 .!qB 未完成后缀）；保存目录在本机不可见或为空目录（疑似掉盘）时返回空，避免误判"""
         save_path = getattr(torrent, 'save_path', '') or ''
         if not save_path or not os.path.isdir(save_path):
+            return set()
+        try:
+            if not os.listdir(save_path):
+                return set()
+        except OSError:
             return set()
         missing = set()
         for position, file in enumerate(files or []):
@@ -2083,6 +2062,67 @@ class QbOptimizerPlus(_PluginBase):
             if not (os.path.exists(path) or os.path.exists(path + '.!qB')):
                 missing.add(QbOptimizerPlus._file_index(file, position))
         return missing
+
+    # 前置去重窗口：同源路径近期已入库且片库文件仍在时，拦截 RSS 回灌的 <1% 新种
+    RECENT_LIBRARY_DEDUPE_SECONDS = 14 * 24 * 3600
+
+    def _clean_already_in_library_new_torrents(self, downloader_obj, torrents) -> int:
+        """
+        前置拦截“刚删完又被 RSS 重新塞回 qB”的完全同名新种子：
+        仅处理进度 <1%、未命中过滤设置、且来自自动订阅（非手动工单）的新种；
+        当 MP 整理历史中存在最近14天同源路径的成功整理（且目标文件在片库真实存在）或「媒体库存在同名文件」记录时，
+        直接删除避免反复白下几十GB。若片库目标文件已被用户删除，则放行正常重新下载。
+        """
+        prefix = "【功能8-前置防重】"
+        try:
+            from app.db.transferhistory_oper import TransferHistoryOper
+            oper = TransferHistoryOper()
+        except Exception:
+            return 0
+        now = time.time()
+        removed = 0
+        for torrent in list(torrents):
+            if getattr(torrent, 'progress', 0) >= 0.01:
+                continue
+            if self._get_exclude_reason(torrent):
+                continue
+            hist = self._get_download_history(torrent.hash)
+            source_user = str(getattr(hist, 'username', '') or '') if hist else ''
+            # 仅拦截自动订阅/插件自动来源，保留用户在 Telegram/Web 主动发起的手动下载
+            if source_user and not any(k in source_user.lower() for k in ('rss', '订阅', 'subscribe', 'rank', '榜单', 'popular', 'qb种子优化')):
+                continue
+            save_path = (getattr(torrent, 'save_path', '') or '').replace('\\', '/').rstrip('/')
+            roots = list(dict.fromkeys(self._mp_download_roots() + ([save_path] if save_path else [])))
+            matched_reason = None
+            for root in roots:
+                path = f"{root}/{torrent.name}"
+                try:
+                    found = [r for r in [oper.get_by_src(path)] if r]
+                except Exception:
+                    found = []
+                for r in found:
+                    ts = self._record_ts(r)
+                    if ts is not None and now - ts > self.RECENT_LIBRARY_DEDUPE_SECONDS:
+                        continue
+                    dest = str(getattr(r, 'dest', '') or '')
+                    errmsg = str(getattr(r, 'errmsg', '') or '')
+                    if getattr(r, 'status', False) and dest and os.path.exists(dest):
+                        matched_reason = f"片库已存在该文件（{dest}）"
+                        break
+                    if '媒体库存在同名文件' in errmsg and (not dest or os.path.exists(dest)):
+                        matched_reason = "近期整理已确认媒体库存在同名文件"
+                        break
+                if matched_reason:
+                    break
+            if not matched_reason:
+                continue
+            if self._delete_torrent(downloader_obj, torrent, torrents, prefix):
+                removed += 1
+                logger.info(f"{prefix}拦截重复回灌新种（{matched_reason}）: {torrent.name}")
+                self._events['moved'].append(
+                    f"• {self._name(torrent.name)}\n  {StringUtils.str_filesize(getattr(torrent, 'size', 0))} · "
+                    f"前置拦截重复回灌（{matched_reason}）")
+        return removed
 
     def _sync_moved_files(self, downloader_obj, torrents):
         """
@@ -2104,7 +2144,7 @@ class QbOptimizerPlus(_PluginBase):
             if getattr(torrent, 'progress', 0) >= 1:
                 continue
             try:
-                files = downloader_obj.get_files(tid=torrent.hash) or []
+                files = self._get_torrent_files(downloader_obj, torrent.hash)
             except Exception as e:
                 logger.debug(f"{prefix}获取文件列表失败 {torrent.name}: {e}")
                 continue
@@ -2152,6 +2192,7 @@ class QbOptimizerPlus(_PluginBase):
             try:
                 if to_skip:
                     downloader_obj.qbc.torrents_file_priority(torrent_hash=torrent.hash, file_ids=to_skip, priority=0)
+                    self._files_cache.pop(torrent.hash, None)
                 if need_recheck:
                     downloader_obj.qbc.torrents_recheck(torrent_hashes=torrent.hash)
                     self._rechecked_this_run = True
@@ -2186,7 +2227,7 @@ class QbOptimizerPlus(_PluginBase):
         if getattr(torrent, 'progress', 0) >= 1:
             return False, None
         try:
-            files = downloader_obj.get_files(tid=torrent.hash) or []
+            files = self._get_torrent_files(downloader_obj, torrent.hash)
         except Exception:
             files = []
         records = self._get_transfer_records(torrent, files)
@@ -2230,7 +2271,7 @@ class QbOptimizerPlus(_PluginBase):
             if self._get_exclude_reason(torrent):
                 continue
             try:
-                files = downloader_obj.get_files(tid=torrent.hash) or []
+                files = self._get_torrent_files(downloader_obj, torrent.hash)
             except Exception:
                 files = []
             records = self._get_transfer_records(torrent, files)
@@ -2296,11 +2337,10 @@ class QbOptimizerPlus(_PluginBase):
                 if signature is not None and len(members) > 1:
                     self._dedupe_same_files(downloader_obj, members, prefix)
 
-    @staticmethod
-    def _files_signature(downloader_obj, torrent):
+    def _files_signature(self, downloader_obj, torrent):
         """种子内文件的（路径，大小）集合，用于判断同名种子是否真的是同一份内容"""
         try:
-            files = downloader_obj.get_files(tid=torrent.hash)
+            files = self._get_torrent_files(downloader_obj, torrent.hash)
         except Exception:
             return None
         if not files:
@@ -2309,11 +2349,17 @@ class QbOptimizerPlus(_PluginBase):
 
     def _dedupe_same_files(self, downloader_obj, members, prefix):
         members.sort(key=lambda t: (bool(self._get_exclude_reason(t)), getattr(t, 'progress', 0) >= 1,
+                                    self._first_int_attr(t, ['seeding_time']),
                                     self._first_int_attr(t, ['downloaded', 'completed']), getattr(t, 'progress', 0)),
                      reverse=True)
         keeper = members[0]
         for dup in members[1:]:
-            if getattr(dup, 'progress', 0) >= 1 or self._get_exclude_reason(dup):
+            if self._get_exclude_reason(dup):
+                continue
+            # 已完成且仍在积极做种（uploading/stalledUP/queuedUP/forcedUP）的辅种保留；
+            # 若已停止（stoppedUP/pausedUP/error）且同目录同文件已有 keeper，删除多余种子记录避免多 owner 死锁
+            dup_state = (getattr(dup, 'state', '') or '').lower()
+            if getattr(dup, 'progress', 0) >= 1 and not any(k in dup_state for k in ('stopped', 'paused', 'error', 'missing')):
                 continue
             try:
                 downloader_obj.qbc.torrents_delete(delete_files=False, torrent_hashes=dup.hash)
@@ -2355,7 +2401,7 @@ class QbOptimizerPlus(_PluginBase):
                 category = 'nospace'
             elif 'No such file' in message:
                 category = 'missing'
-            elif 'I/O error' in message or 'Input/output error' in message:
+            elif 'I/O error' in message or 'Input/output error' in message or 'Bad file descriptor' in message or 'partfile_' in message:
                 category = 'io'
             elif 'error' in message.lower():
                 category = 'other'
@@ -2500,7 +2546,11 @@ class QbOptimizerPlus(_PluginBase):
 
         removed = 0
         redownload_failed = []
-        for torrent, hours in to_delete[:self._max_zero_seed_process]:
+        cooling = self._replacement_cooling_hashes(torrents)
+        eligible_delete = [(t, h) for t, h in to_delete if t.hash not in cooling]
+        if len(eligible_delete) < len(to_delete):
+            logger.info(f"{prefix}{len(to_delete) - len(eligible_delete)}个长期报错种子在替代资源搜索冷却中，本轮跳过")
+        for torrent, hours in eligible_delete[:self._max_zero_seed_process]:
             ok, failed = self._replace_torrent(
                 downloader_obj, torrent, torrents, f'报错{hours:.1f}小时（{getattr(torrent, "state", "")}）', prefix)
             if ok:
@@ -2530,12 +2580,31 @@ class QbOptimizerPlus(_PluginBase):
         except Exception as e:
             logger.debug(f"【功能7-错误种子】保存记录失败: {e}")
 
-    @staticmethod
-    def _get_free_space_gb(downloader_obj) -> Optional[float]:
+    def _fetch_qb_server_state(self, qb_client) -> dict:
+        """增量拉取 qB maindata 的 server_state，避免每次传 rid=0 让 qB 序列化返回全量种子列表"""
+        key = id(qb_client)
+        rid = self._maindata_rid.get(key, 0)
+        cached = dict(self._maindata_state.get(key) or {})
+        response = qb_client._request(http_method='POST', api_namespace='sync',
+                                       api_method='maindata', data={'rid': rid})
         try:
-            response = downloader_obj.qbc._request(http_method='POST', api_namespace='sync',
-                                                   api_method='maindata', data={'rid': 0})
-            free = (response.json().get('server_state') or {}).get('free_space_on_disk')
+            response_data = response.json()
+        except Exception:
+            response_data = json.loads(response.text)
+        if not isinstance(response_data, dict):
+            return cached
+        if response_data.get('full_update'):
+            cached = {}
+        cached.update(response_data.get('server_state') or {})
+        if 'rid' in response_data:
+            self._maindata_rid[key] = int(response_data['rid'])
+        self._maindata_state[key] = cached
+        return cached
+
+    def _get_free_space_gb(self, downloader_obj) -> Optional[float]:
+        try:
+            state = self._fetch_qb_server_state(downloader_obj.qbc)
+            free = state.get('free_space_on_disk')
             return float(free) / 1024 ** 3 if free is not None else None
         except Exception:
             return None
@@ -2547,26 +2616,9 @@ class QbOptimizerPlus(_PluginBase):
         :param check_disk_space: 是否检测磁盘空间（默认True，如果前面已检测过可设为False）
         """
         try:
-            # 调用qBittorrent API获取服务器状态
-            response = qb_client._request(
-                http_method='POST',
-                api_namespace='sync',
-                api_method='maindata',
-                data={'rid': 0}
-            )
-            
-            # 解析响应数据
-            try:
-                response_data = response.json()
-            except:
-                # 如果response.json()不可用，尝试用json.loads
-                import json
-                response_data = json.loads(response.text)
-            
-            if 'server_state' not in response_data:
+            server_state = self._fetch_qb_server_state(qb_client)
+            if not server_state:
                 return None
-            
-            server_state = response_data['server_state']
             
             # 获取各项指标
             free_space_gb = server_state.get('free_space_on_disk', 0) / (1024**3) if check_disk_space else 0  # 转换为GB
@@ -2595,13 +2647,14 @@ class QbOptimizerPlus(_PluginBase):
             logger.debug(f"【功能4-磁盘监控】单次检查异常: {str(e)}")
             return None
 
-    def _continuous_monitor_system(self, qb_client, monitor_duration=30, monitor_interval=3, check_disk_space=True):
+    def _continuous_monitor_system(self, qb_client, monitor_duration=30, monitor_interval=3, check_disk_space=True, fast_idle=False):
         """
         持续监测系统状态，确保决策稳定性
         :param qb_client: qBittorrent客户端实例
         :param monitor_duration: 监测时长（秒）
         :param monitor_interval: 监测间隔（秒）
         :param check_disk_space: 是否检测磁盘空间（默认True，如果前面已检测过可设为False）
+        :param fast_idle: 当前未限速且首次采样负载远低于阈值一半时，直接快返不再阻塞等待
         """
         # 计算监测次数
         monitor_count = max(1, monitor_duration // monitor_interval)
@@ -2624,12 +2677,16 @@ class QbOptimizerPlus(_PluginBase):
                     logger.debug(f"【功能4-磁盘监控】第 {i+1} 次检查结果: 磁盘{result['free_space_gb']:.1f}GB, I/O缓存{result['write_cache_overload']:.1f}%, I/O队列{result['queued_io_jobs']}, 需要限速: {result['should_limit']}")
                 else:
                     logger.debug(f"【功能4-磁盘监控】第 {i+1} 次检查结果: I/O缓存{result['write_cache_overload']:.1f}%, I/O队列{result['queued_io_jobs']}, 需要限速: {result['should_limit']}")
+                if (fast_idle and i == 0 and not result['should_limit']
+                        and result['write_cache_overload'] < self._io_cache_threshold * 0.5
+                        and result['queued_io_jobs'] < self._io_queue_threshold * 0.5):
+                    logger.info(f"【功能4-磁盘监控】首次采样I/O负载极低（缓存{result['write_cache_overload']:.1f}%，队列{result['queued_io_jobs']}），跳过持续等待")
+                    break
             else:
                 logger.warning(f"【功能4-磁盘监控】第 {i+1} 次检查失败")
             
             # 如果不是最后一次检查，等待指定间隔
             if i < monitor_count - 1:
-                import time
                 time.sleep(monitor_interval)
         
         if not monitor_results:
@@ -2741,7 +2798,7 @@ class QbOptimizerPlus(_PluginBase):
             return False
 
         should_limit, data, _ = self._continuous_monitor_system(
-            qb_client, self._monitor_duration, self._monitor_interval, check_disk_space=False)
+            qb_client, self._monitor_duration, self._monitor_interval, check_disk_space=False, fast_idle=not bool(io_limit))
         if should_limit is None:
             return False
         avg_speed_kbps = (data.get('avg_dl_speed') or 0) / 1024
@@ -2927,6 +2984,11 @@ class QbOptimizerPlus(_PluginBase):
     SWITCH_COOLDOWN = 1800
     # 被暂停的种子每等待1小时增加的价值（相当于MB/s），保证慢种子最终也能轮到并下载完
     WAIT_CREDIT_PER_HOUR = 1.0
+    # 等待补偿封顶与运行期间每小时衰减量，避免慢种子恢复一次后永久压制高速新种子
+    MAX_WAIT_CREDIT = 6.0
+    WAIT_CREDIT_DECAY_PER_HOUR = 2.0
+    # 跨挂载点移动整理（如 /media/downloads -> FUSE spool）会产生单文件瞬时双倍占盘，对即将完成的任务预留缓冲上限
+    MAX_MOVE_HEADROOM_BYTES = 15 * 1024 ** 3
     # 从未测到速度的种子（新添加的）按此速度估计，让新种子有机会试速，测到真实速度后以实测为准
     UNKNOWN_SPEED_PRIOR = 1.0
     # 平滑速度不超过此值（MB/s）且无人做种的视为死种
@@ -2967,27 +3029,37 @@ class QbOptimizerPlus(_PluginBase):
         info = self._remaining_download_info(downloader_obj, torrent)
         return info[0] if info else None
 
-    def _remaining_download_info(self, downloader_obj, torrent) -> Optional[Tuple[float, float, int]]:
-        """(还需下载总量, 单个未完成文件的最大剩余量, 未完成文件数)，只统计需要下载（优先级不为0）的文件"""
+    def _remaining_download_info(self, downloader_obj, torrent) -> Optional[Tuple[float, float, int, int, float]]:
+        """(还需下载总量, 单个未完成文件的最大剩余量, 未完成文件数, 本地仍驻留的已完成文件数, 已完成驻留字节)，只统计优先级不为0的文件"""
         try:
-            files = downloader_obj.get_files(tid=torrent.hash)
+            files = self._get_torrent_files(downloader_obj, torrent.hash)
         except Exception as e:
             logger.debug(f"【功能5-下载阈值控制】获取文件列表失败 {torrent.name}: {e}")
             return None
         if not files:
             return None
+        save_path = getattr(torrent, 'save_path', '') or ''
+        local_visible = bool(save_path and os.path.isdir(save_path))
         remaining, largest, count = 0.0, 0.0, 0
+        completed_on_disk, largest_completing = 0, 0.0
         for file in files:
             if getattr(file, 'priority', 0) == 0:
                 continue
-            progress = getattr(file, 'progress', 0)
+            fsize = float(getattr(file, 'size', 0) or 0)
+            progress = float(getattr(file, 'progress', 0) or 0)
             if progress >= 1.0:
+                if local_visible:
+                    fpath = os.path.join(save_path, getattr(file, 'name', '') or '')
+                    if os.path.exists(fpath):
+                        completed_on_disk += 1
                 continue
-            left = getattr(file, 'size', 0) * (1 - progress)
+            left = fsize * (1 - progress)
             remaining += left
             largest = max(largest, left)
+            if progress >= 0.85:
+                largest_completing = max(largest_completing, fsize)
             count += 1
-        return remaining, largest, count
+        return remaining, largest, count, completed_on_disk, largest_completing
 
     @staticmethod
     def _knapsack_select(items: List[Tuple[str, float, float]], budget_bytes: float) -> set:
@@ -3022,9 +3094,7 @@ class QbOptimizerPlus(_PluginBase):
     def _manage_download_threshold_core(self, downloader_obj, torrents, paused_by_plugin: set, speed_ema: dict,
                                         wait_credit: dict, oversize_notified: set, prefix: str) -> bool:
         try:
-            response = downloader_obj.qbc._request(http_method='POST', api_namespace='sync',
-                                                   api_method='maindata', data={'rid': 0})
-            server_state = response.json().get('server_state') or {}
+            server_state = self._fetch_qb_server_state(downloader_obj.qbc)
         except Exception as e:
             logger.error(f"{prefix}获取磁盘空间失败: {e}")
             return False
@@ -3032,7 +3102,7 @@ class QbOptimizerPlus(_PluginBase):
         if free_bytes <= 0:
             logger.warning(f"{prefix}未获取到磁盘剩余空间，跳过")
             return False
-        budget_bytes = free_bytes - self._min_disk_space_threshold * 1024 ** 3
+        raw_budget_bytes = free_bytes - self._min_disk_space_threshold * 1024 ** 3
         preallocate = self._qb_preallocate_enabled(downloader_obj)
 
         running, paused = [], []
@@ -3059,12 +3129,15 @@ class QbOptimizerPlus(_PluginBase):
         info = {}
         oversize = []
         dead_count = 0
+        move_headroom = 0.0
         for torrent in running + paused:
             rinfo = self._remaining_download_info(downloader_obj, torrent)
             if not rinfo or rinfo[0] <= 0:
                 continue
-            remaining, largest_file, files_left = rinfo
+            remaining, largest_file, files_left, completed_on_disk, largest_completing = rinfo
             is_running = torrent.hash in running_hashes
+            if is_running and largest_completing > 0:
+                move_headroom = max(move_headroom, min(largest_completing, self.MAX_MOVE_HEADROOM_BYTES))
             if is_running:
                 current = (getattr(torrent, 'dlspeed', 0) or 0) / 1024 ** 2
                 previous = speed_ema.get(torrent.hash)
@@ -3082,12 +3155,15 @@ class QbOptimizerPlus(_PluginBase):
             queued = 'queued' in (getattr(torrent, 'state', '') or '').lower()
             dead = (not queued and seeders <= 0 and torrent.hash in speed_ema and speed <= self.DEAD_SPEED_MBPS
                     and self._first_int_attr(torrent, ['time_active']) >= self._seed_check_grace_minutes * 60)
-            # 等待补偿：暂停期间按小时累积，恢复后保留到下载完成，避免慢种子永远轮不到
+            # 等待补偿：暂停期间按小时累积（带上限），恢复下载且有速度时逐步衰减，防止慢种恢复后永久压制快种
             record = wait_credit.get(torrent.hash) or {'credit': 0.0, 'ts': now}
+            dt_hours = max(now - record.get('ts', now), 0) / 3600
             if dead:
                 record['credit'] = 0.0
             elif not is_running:
-                record['credit'] += self.WAIT_CREDIT_PER_HOUR * max(now - record.get('ts', now), 0) / 3600
+                record['credit'] = min(self.MAX_WAIT_CREDIT, record['credit'] + self.WAIT_CREDIT_PER_HOUR * dt_hours)
+            elif speed > self.DEAD_SPEED_MBPS:
+                record['credit'] = max(0.0, record['credit'] - self.WAIT_CREDIT_DECAY_PER_HOUR * dt_hours)
             record['ts'] = now
             wait_credit[torrent.hash] = {'credit': round(record['credit'], 3), 'ts': now}
             # 没有速度数据的种子给一个很小的价值，让剩余预算可以分给它们去试速度
@@ -3096,24 +3172,29 @@ class QbOptimizerPlus(_PluginBase):
                 value = value * self.RUNNING_BONUS + self.RUNNING_MARGIN
             # qB 开启预分配时，启动过的种子已经占好了磁盘空间，继续下载不再消耗剩余空间
             weight = 0.0 if preallocate and self._first_int_attr(torrent, ['time_active']) > 0 else remaining
-            if weight and self._enable_moved_clean and files_left > 1:
-                # 目录监控+顺序下载：季包下完一集就被 MP 移走，同时占用的空间约为正在下载的一两集
-                weight = min(weight, largest_file * 2)
+            # 季包单集移走折算：必须实际开启了顺序下载(seq_dl)，且本地没有堆积多集未移走的已完成文件
+            # （若 MP overwrite_mode=never 遇到库内已有同名集不移走，后续集也会全部留在本地，不能折算低估！）
+            seq_dl = bool(getattr(torrent, 'seq_dl', False))
+            if weight and self._enable_moved_clean and files_left > 1 and seq_dl and completed_on_disk <= 1:
+                weight = min(weight, largest_file * 3)
             if dead:
                 # 死种保持运行、不占空间预算：暂停后功能1（只查下载中的种子）就清理不到它们了；
                 # 一旦有人做种或测到速度，下一轮就不再算死种，按真实剩余量重新计入预算
                 weight = 0.0
                 dead_count += 1
             keep_reason = self._get_exclude_reason(torrent)
-            if weight > max(budget_bytes, 0):
+            if weight > max(raw_budget_bytes, 0):
                 oversize.append((torrent, remaining))
             items.append((torrent.hash, weight, value))
             info[torrent.hash] = (torrent, remaining, speed, is_running, weight, keep_reason)
 
+        # 预留即将完成文件的跨挂载 move 瞬时双倍占盘缓冲（仅压缩放行新任务的预算上限，已高进度在跑的本身已在 move_headroom 保护内）
+        budget_bytes = raw_budget_bytes - move_headroom if raw_budget_bytes > move_headroom else raw_budget_bytes
         total_running = sum(info[h][4] for h in info if info[h][3])
         logger.info(f"{prefix}剩余空间 {StringUtils.str_filesize(free_bytes)}，最小阈值 {self._min_disk_space_threshold}GB，"
-                    f"可用预算 {StringUtils.str_filesize(max(budget_bytes, 0))}；下载中{len(running)}个"
-                    f"（还需{StringUtils.str_filesize(total_running)}），插件暂停{len(paused)}个"
+                    f"可用预算 {StringUtils.str_filesize(max(budget_bytes, 0))}"
+                    f"{f'（已预留跨挂载整理缓冲 {StringUtils.str_filesize(move_headroom)}）' if move_headroom and raw_budget_bytes > move_headroom else ''}；"
+                    f"下载中{len(running)}个（还需{StringUtils.str_filesize(total_running)}），插件暂停{len(paused)}个"
                     f"{'，qB已开启预分配（已启动过的种子不再计入）' if preallocate else ''}"
                     f"{f'；{dead_count}个无人做种的死种保持运行、不计入预算（交给功能1清理）' if dead_count else ''}")
         new_oversize = [(t, r) for t, r in oversize if t.hash not in oversize_notified]
@@ -3213,14 +3294,16 @@ class QbOptimizerPlus(_PluginBase):
         except Exception:
             pass
 
-        # 试速放在调度动作之后，且失败不影响已完成的暂停/恢复
-        try:
-            probed_names = self._probe_new_torrents(
-                downloader_obj, [info[h][0] for h in info if not info[h][3] and h not in chosen and self._never_started(info[h][0])],
-                speed_ema, paused_by_plugin, prefix)
-        except Exception as e:
-            logger.warning(f"{prefix}新种子试速失败: {e}")
-            probed_names = []
+        # 试速放在调度动作之后，且失败不影响已完成的暂停/恢复；紧急低盘或无可用预算时不试速
+        probed_names = []
+        if not getattr(self, '_emergency_low_disk', False) and budget_bytes > 0:
+            try:
+                probed_names = self._probe_new_torrents(
+                    downloader_obj, [info[h][0] for h in info if not info[h][3] and h not in chosen and self._never_started(info[h][0])],
+                    speed_ema, paused_by_plugin, prefix)
+            except Exception as e:
+                logger.warning(f"{prefix}新种子试速失败: {e}")
+                probed_names = []
 
         if paused_names or resumed_names or probed_names:
             title = f"⚖️ {self._notify_prefix}｜下载调度：暂停 {len(paused_names)} · 恢复 {len(resumed_names)}"
@@ -3455,30 +3538,54 @@ class QbOptimizerPlus(_PluginBase):
                    or getattr(meta, 'name', None) or '').strip()
         return keyword or torrent_name
 
+    FULL_DISC_RE = re.compile(
+        r'(?:\b(?:BDMV|BDISO|UHD[\s._-]*Disc|Blu-?ray[\s._-]*Disc|Full[\s._-]*Disc|COMPLETE[\s._-]*(?:BLURAY|UHD)|BD25|BD50|BD66|BD100|DVD5|DVD9)\b|\.iso\s*$)',
+        re.I
+    )
+    CHINESE_SUB_RE = re.compile(r'(?:中字|中文字幕|简繁|双语字幕|简体|繁体|国粤|特效字幕|\b(?:CHS|CHT|chi|zh[-_]?cn|zh[-_]?tw)\b)', re.I)
+
+    @staticmethod
+    def _parse_resolution_rank(text: str) -> int:
+        if re.search(r'(?:2160p|4k|uhd)', text or '', re.I):
+            return 2160
+        m = re.search(r'(?<!\d)(1080|720|480)[pi](?![a-z0-9])', text or '', re.I)
+        return int(m.group(1)) if m else 0
+
     def _select_best_torrent(self, search_results, original_torrent_info, original_meta) -> Tuple[Optional[Context], str]:
         """
-        过滤：做种数达标、季集与原种子一致、大小在允许偏差内；
-        排序：做种数优先，其次大小与原种子越接近越好。
+        过滤：排除原种子自身、默认排除原盘（BDMV/ISO）、做种数达标、季集一致、大小在允许偏差内；
+        排序：不低于原分辨率优先 → 中文字幕优先 → 做种数优先 → 大小与原种子接近。
         """
         prefix = "【重新下载】"
         min_seeders = max(self._redownload_min_seeders, self._zero_seed_threshold + 1)
         original_size = original_torrent_info.get('size', 0) or 0
+        orig_name = (original_torrent_info.get('name') or '').strip()
+        orig_is_disc = bool(self.FULL_DISC_RE.search(orig_name))
+        orig_res = self._parse_resolution_rank(orig_name)
         orig_seasons = set(getattr(original_meta, 'season_list', None) or [])
         orig_episodes = set(getattr(original_meta, 'episode_list', None) or [])
         tolerance = self._redownload_size_tolerance / 100 if self._redownload_size_tolerance > 0 else None
 
-        stats = {'seeders': 0, 'season': 0, 'size': 0}
+        stats = {'seeders': 0, 'season': 0, 'size': 0, 'disc': 0, 'same': 0}
         qualified = []
         for result in search_results:
             ti = getattr(result, 'torrent_info', None)
             if not ti:
+                continue
+            title = str(getattr(ti, 'title', '') or '').strip()
+            desc = str(getattr(ti, 'description', '') or '')
+            if orig_name and title.lower() == orig_name.lower():
+                stats['same'] += 1
+                continue
+            if not orig_is_disc and self.FULL_DISC_RE.search(f"{title} {desc}"):
+                stats['disc'] += 1
                 continue
             seeders = self._to_int(getattr(ti, 'seeders', 0), 0)
             size = getattr(ti, 'size', 0) or 0
             if seeders < min_seeders:
                 stats['seeders'] += 1
                 continue
-            cand_meta = getattr(result, 'meta_info', None) or MetaInfo(ti.title, getattr(ti, 'description', None))
+            cand_meta = getattr(result, 'meta_info', None) or MetaInfo(title, desc)
             cand_seasons = set(getattr(cand_meta, 'season_list', None) or [])
             cand_episodes = set(getattr(cand_meta, 'episode_list', None) or [])
             if (orig_seasons or orig_episodes) and (cand_seasons != orig_seasons or cand_episodes != orig_episodes):
@@ -3487,19 +3594,24 @@ class QbOptimizerPlus(_PluginBase):
             if tolerance is not None and original_size > 0 and abs(size - original_size) / original_size > tolerance:
                 stats['size'] += 1
                 continue
-            qualified.append((seeders, abs(size - original_size), result))
+            cand_res = self._parse_resolution_rank(title)
+            res_ok = 1 if (not orig_res or cand_res >= orig_res) else 0
+            has_cn_sub = 1 if self.CHINESE_SUB_RE.search(f"{title} {desc}") else 0
+            qualified.append((res_ok, has_cn_sub, seeders, -abs(size - original_size), result))
 
         summary = (f"候选{len(search_results)}个：做种<{min_seeders} {stats['seeders']}个，"
-                   f"季集不一致 {stats['season']}个，大小偏差>{self._redownload_size_tolerance}% {stats['size']}个")
+                   f"原盘排除 {stats['disc']}个，季集不一致 {stats['season']}个，"
+                   f"大小偏差>{self._redownload_size_tolerance}% {stats['size']}个")
         logger.info(f"{prefix}{summary}，符合条件{len(qualified)}个")
         if not qualified:
             return None, summary
 
-        qualified.sort(key=lambda x: (-x[0], x[1]))
-        for idx, (seeders, _, result) in enumerate(qualified[:5], 1):
+        qualified.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+        for idx, (res_ok, has_cn_sub, seeders, _, result) in enumerate(qualified[:5], 1):
             ti = result.torrent_info
-            logger.info(f"{prefix}  {idx}. 做种{seeders} | {StringUtils.str_filesize(ti.size)} | {getattr(ti, 'site_name', '')} | {ti.title}")
-        best = qualified[0][2]
+            logger.info(f"{prefix}  {idx}. 做种{seeders} | {'中字' if has_cn_sub else '无中字标'} | "
+                        f"{StringUtils.str_filesize(ti.size)} | {getattr(ti, 'site_name', '')} | {ti.title}")
+        best = qualified[0][4]
         logger.info(f"{prefix}选择: {best.torrent_info.title}")
         return best, ""
 
