@@ -40,7 +40,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.11.0"
+    plugin_version = "1.11.1"
     # 插件作者
     plugin_author = "Chilledwatermelon"
     # 作者主页
@@ -2094,26 +2094,44 @@ class QbOptimizerPlus(_PluginBase):
             save_path = (getattr(torrent, 'save_path', '') or '').replace('\\', '/').rstrip('/')
             roots = list(dict.fromkeys(self._mp_download_roots() + ([save_path] if save_path else [])))
             matched_reason = None
-            for root in roots:
-                path = f"{root}/{torrent.name}"
+            def _src_already_in_lib(src_path: str) -> Optional[str]:
                 try:
-                    found = [r for r in [oper.get_by_src(path)] if r]
+                    rec = oper.get_by_src(src_path)
                 except Exception:
-                    found = []
-                for r in found:
-                    ts = self._record_ts(r)
-                    if ts is not None and now - ts > self.RECENT_LIBRARY_DEDUPE_SECONDS:
-                        continue
-                    dest = str(getattr(r, 'dest', '') or '')
-                    errmsg = str(getattr(r, 'errmsg', '') or '')
-                    if getattr(r, 'status', False) and dest and os.path.exists(dest):
-                        matched_reason = f"片库已存在该文件（{dest}）"
-                        break
-                    if '媒体库存在同名文件' in errmsg and (not dest or os.path.exists(dest)):
-                        matched_reason = "近期整理已确认媒体库存在同名文件"
-                        break
+                    rec = None
+                if not rec:
+                    return None
+                ts = self._record_ts(rec)
+                if ts is not None and now - ts > self.RECENT_LIBRARY_DEDUPE_SECONDS:
+                    return None
+                dest = str(getattr(rec, 'dest', '') or '')
+                errmsg = str(getattr(rec, 'errmsg', '') or '')
+                if getattr(rec, 'status', False) and dest and os.path.exists(dest):
+                    return f"片库已存在该文件（{dest}）"
+                if ('媒体库存在同名文件' in errmsg or '质量更好' in errmsg) and (not dest or os.path.exists(dest)):
+                    return "近期整理已确认媒体库存在同名或更优文件"
+                return None
+
+            for root in roots:
+                matched_reason = _src_already_in_lib(f"{root}/{torrent.name}")
                 if matched_reason:
                     break
+            if not matched_reason:
+                try:
+                    t_files = self._get_torrent_files(downloader_obj, torrent.hash)
+                except Exception:
+                    t_files = []
+                video_exts = ('.mkv', '.mp4', '.ts', '.avi', '.mov', '.m2ts', '.iso', '.webm', '.flv')
+                vid_files = [
+                    f for f in t_files
+                    if getattr(f, 'priority', 1) != 0
+                    and str(getattr(f, 'name', '') or '').lower().endswith(video_exts)
+                ]
+                if vid_files and all(
+                    any(_src_already_in_lib(f"{root}/{getattr(vf, 'name', '')}") for root in roots)
+                    for vf in vid_files
+                ):
+                    matched_reason = f"整包 {len(vid_files)} 个视频近期均已在片库中"
             if not matched_reason:
                 continue
             if self._delete_torrent(downloader_obj, torrent, torrents, prefix):
@@ -2137,6 +2155,7 @@ class QbOptimizerPlus(_PluginBase):
         current = {t.hash for t in torrents}
         handled = {h: v for h, v in handled.items() if h in current}
         rechecks_done = 0
+        qb_reasons = self._refresh_qb_error_reasons(downloader_obj, getattr(self, '_current_downloader', '') or 'default')
         # 报错的种子优先处理；每轮整包重新校验的数量有上限，避免同时校验多个大季包造成 I/O 过载
         ordered = sorted(torrents, key=lambda t: (getattr(t, 'state', '') or '').lower() not in ('error', 'missingfiles'))
 
@@ -2174,6 +2193,13 @@ class QbOptimizerPlus(_PluginBase):
             to_skip = sorted(i for i in moved if priorities.get(i, 0) != 0)
             state = (getattr(torrent, 'state', '') or '').lower()
             errored = state in ('error', 'missingfiles')
+            err_info = qb_reasons.get(torrent.name) or {}
+            if errored and rechecks_done < self.MAX_RECHECK_PER_RUN and 'partfile_' in str(err_info.get('op') or ''):
+                all_skip = sorted(moved | {i for i, p in priorities.items() if p == 0})
+                if self._rebuild_corrupt_partfile_torrent(downloader_obj, torrent, files, all_skip, prefix):
+                    rechecks_done += 1
+                    handled[torrent.hash] = {'moved': sorted(moved), 'recheck_ts': time.time()}
+                    continue
             entry = handled.get(torrent.hash)
             if isinstance(entry, list):
                 entry = {'moved': entry, 'recheck_ts': 0}
@@ -2407,14 +2433,118 @@ class QbOptimizerPlus(_PluginBase):
                 category = 'other'
             else:
                 continue
-            detail = re.search(r'(file_\w+)\s*\((.+?)\)\s*error:\s*([^”"]+)', message)
+            detail = re.search(r'((?:part)?file_\w+)\s*\((.+?)\)\s*error:\s*([^”"]+)', message)
             reasons[name.group(1)] = {
                 'category': category,
                 'op': detail.group(1) if detail else '',
                 'file': detail.group(2) if detail else '',
+                'err': detail.group(3).strip() if detail else '',
                 'ts': get('timestamp', 0),
             }
         return reasons
+
+    PARTFILE_REBUILD_COOLDOWN = 6 * 3600
+
+    def _rebuild_corrupt_partfile_torrent(self, downloader_obj, torrent, files, skip_indexes: list, prefix: str) -> bool:
+        """
+        自愈 libtorrent 2.x 经典的 partfile_read/partfile_write Bad file descriptor 死锁：
+        当磁盘曾满或分集移走导致内存中的 part_file 句柄损坏时，单纯 torrents_recheck 仍会报错中止。
+        通过内存导出 .torrent -> 仅删会话记录(保留全部已下文件) -> 暂停态重加 -> 设已移走文件 priority=0 -> 重新校验恢复。
+        """
+        now_ts = time.time()
+        try:
+            rebuilt = dict(self.get_data('partfile_rebuilt') or {})
+        except Exception:
+            rebuilt = {}
+        rebuilt = {k: v for k, v in rebuilt.items() if now_ts - float(v or 0) < 7 * 86400}
+        if now_ts - float(rebuilt.get(torrent.hash, 0) or 0) < self.PARTFILE_REBUILD_COOLDOWN:
+            return False
+        if not hasattr(downloader_obj.qbc, 'torrents_export'):
+            return False
+        try:
+            raw_bytes = downloader_obj.qbc.torrents_export(torrent_hash=torrent.hash)
+        except Exception as e:
+            logger.warning(f"{prefix}导出种子元数据失败，放弃重建 partfile: {torrent.name}, 错误: {e}")
+            return False
+        if not isinstance(raw_bytes, (bytes, bytearray)) or len(raw_bytes) < 200 or bytes(raw_bytes[:1]) != b'd':
+            logger.warning(f"{prefix}导出的种子数据无效，放弃重建: {torrent.name}")
+            return False
+
+        save_path = getattr(torrent, 'save_path', '') or ''
+        category = getattr(torrent, 'category', '') or ''
+        tags = getattr(torrent, 'tags', '') or ''
+        seq_dl = bool(getattr(torrent, 'seq_dl', False))
+        bak_path = f"/tmp/qbp_partfile_{torrent.hash}.torrent"
+        try:
+            with open(bak_path, 'wb') as bf:
+                bf.write(raw_bytes)
+        except Exception:
+            bak_path = ''
+
+        # 清理跳过文件可能残留的 0 字节 .!qB 空壳
+        if save_path and os.path.isdir(save_path) and files and skip_indexes:
+            skip_set = set(skip_indexes)
+            for idx, f in enumerate(files):
+                if self._file_index(f, idx) in skip_set:
+                    fp_qb = os.path.join(save_path, (getattr(f, 'name', '') or '') + '.!qB')
+                    try:
+                        if os.path.isfile(fp_qb) and os.path.getsize(fp_qb) == 0:
+                            os.remove(fp_qb)
+                    except OSError:
+                        pass
+
+        try:
+            downloader_obj.qbc.torrents_delete(delete_files=False, torrent_hashes=torrent.hash)
+            time.sleep(0.8)
+            add_kwargs = {
+                'torrent_files': bytes(raw_bytes),
+                'save_path': save_path or None,
+                'category': category or None,
+                'tags': tags or None,
+                'is_paused': True,
+                'is_stopped': True,
+                'is_sequential_download': seq_dl,
+            }
+            downloader_obj.qbc.torrents_add(**add_kwargs)
+            added_ok = False
+            for _ in range(8):
+                time.sleep(0.5)
+                found = downloader_obj.qbc.torrents_info(torrent_hashes=torrent.hash) or []
+                if found:
+                    added_ok = True
+                    break
+            if not added_ok:
+                logger.error(f"{prefix}重建种子后未查询到新会话（备份保留于 {bak_path}）: {torrent.name}")
+                return False
+            if skip_indexes:
+                downloader_obj.qbc.torrents_file_priority(torrent_hash=torrent.hash, file_ids=sorted(set(skip_indexes)), priority=0)
+            self._files_cache.pop(torrent.hash, None)
+            downloader_obj.qbc.torrents_recheck(torrent_hashes=torrent.hash)
+            self._rechecked_this_run = True
+            paused_by_plugin = set((self.get_data('paused_by_plugin') or {}).keys())
+            if torrent.hash not in paused_by_plugin:
+                time.sleep(1.0)
+                downloader_obj.start_torrents(ids=[torrent.hash])
+            rebuilt[torrent.hash] = now_ts
+            self.save_data('partfile_rebuilt', rebuilt)
+            try:
+                setattr(torrent, 'state', 'checkingDL')
+            except Exception:
+                pass
+            dl_key = getattr(self, '_current_downloader', '') or 'default'
+            (self._qb_error_reasons.get(dl_key) or {}).pop(torrent.name, None)
+            if bak_path and os.path.isfile(bak_path):
+                try:
+                    os.remove(bak_path)
+                except OSError:
+                    pass
+            logger.info(f"{prefix}检测到 qB partfile 句柄损坏，已无损重建会话并启动重新校验: {torrent.name}")
+            self._events['synced'].append(
+                f"• {self._name(torrent.name)}\n  检测到 qB partfile 句柄损坏，已无损重建会话并恢复下载")
+            return True
+        except Exception as e:
+            logger.error(f"{prefix}无损重建 partfile 会话异常（备份: {bak_path}）: {torrent.name}, 错误: {e}")
+            return False
 
     def _handle_error_torrents(self, downloader_obj, torrents, downloader_name):
         """
@@ -2500,6 +2630,14 @@ class QbOptimizerPlus(_PluginBase):
             if now < record.get('next_retry', 0):
                 logger.info(f"{prefix}{reason_text}，{(record['next_retry'] - now) / 60:.0f}分钟后再重试: {torrent.name}")
             elif space_ok:
+                if 'partfile_' in str(reason.get('op') or '') and not completed:
+                    t_files = self._get_torrent_files(downloader_obj, torrent.hash)
+                    skip_idx = [self._file_index(f, i) for i, f in enumerate(t_files) if getattr(f, 'priority', 1) == 0]
+                    if self._rebuild_corrupt_partfile_torrent(downloader_obj, torrent, t_files, skip_idx, prefix):
+                        record['retries'] += 1
+                        record['next_retry'] = now + 900
+                        records[torrent.hash] = record
+                        continue
                 if self._retry_error_torrent(downloader_obj, torrent, 'io' if stale_mmap else record['reason']):
                     if stale_mmap:
                         record['nospace_recheck'] = True
