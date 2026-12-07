@@ -1,4 +1,6 @@
+import errno
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -10,6 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pytz
+from fastapi import Depends
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
 
@@ -21,6 +24,7 @@ except ImportError:
 from app.core.config import settings
 from app.core.event import Event, eventmanager
 from app.core.security import verify_apikey
+from app.helper.downloader import DownloaderHelper
 from app.log import logger
 from app.plugins import _PluginBase
 from app.schemas import NotificationType
@@ -32,10 +36,10 @@ lock = threading.Lock()
 
 class DownloadResidueCleaner(_PluginBase):
     plugin_name = "下载残留目录清理"
-    plugin_desc = "清理下载目录中转移后留下的空目录、字幕、NFO、压缩分卷、截图、过期临时文件等残留目录。"
+    plugin_desc = "清理下载目录中转移后留下的空目录、字幕、NFO、截图、过期临时文件等残留目录。"
     plugin_icon = "refresh2.png"
     plugin_color = "#607D8B"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.1"
     plugin_author = "leGO9"
     author_url = "https://github.com/leG09"
     plugin_config_prefix = "downloadresiduecleaner"
@@ -82,7 +86,6 @@ class DownloadResidueCleaner(_PluginBase):
 
     # 附属残留文件后缀：转移后常被遗留的说明/校验/图片/文本类文件
     RESIDUE_SUFFIXES = {
-        ".rar",
         ".sfv",
         ".srr",
         ".srs",
@@ -180,9 +183,6 @@ class DownloadResidueCleaner(_PluginBase):
         ".temporary*",
         ".zfile*",
     ]
-
-    # r00-r99 之类的分卷压缩包
-    _RAR_PART_RE = re.compile(r"\.r\d{2}$")
 
     _enabled = False
     _onlyonce = False
@@ -361,10 +361,10 @@ class DownloadResidueCleaner(_PluginBase):
             mtype=NotificationType.Plugin,
         )
 
-    def api_clean(self, request_data: Dict[str, Any], apikey: Annotated[str, verify_apikey]) -> Dict[str, Any]:
+    def api_clean(self, request_data: Dict[str, Any], apikey: Annotated[str, Depends(verify_apikey)]) -> Dict[str, Any]:
         return {"success": True, "result": self.clean()}
 
-    def api_preview(self, request_data: Dict[str, Any], apikey: Annotated[str, verify_apikey]) -> Dict[str, Any]:
+    def api_preview(self, request_data: Dict[str, Any], apikey: Annotated[str, Depends(verify_apikey)]) -> Dict[str, Any]:
         return {"success": True, "result": self.clean(dry_run=True)}
 
     def get_form(self) -> tuple:
@@ -532,7 +532,7 @@ class DownloadResidueCleaner(_PluginBase):
                                         "model": "ignore_patterns",
                                         "label": "忽略目录名",
                                         "placeholder": ".recycle*,@eaDir,lost+found",
-                                        "hint": "跳过匹配的顶层目录名（glob），留空使用内置默认值",
+                                        "hint": "跳过任意层级匹配的目录名（glob），留空使用内置默认值",
                                         "persistent-hint": True,
                                     },
                                 }],
@@ -544,10 +544,12 @@ class DownloadResidueCleaner(_PluginBase):
                         "props": {
                             "type": "info",
                             "text": (
-                                "只检查下载目录的顶层子目录，并以目录内最近一次文件变动时间判断年龄。"
-                                "以下情况一律跳过：目录内含媒体文件、含 .!qB/.!ut/.aria2 等下载中标记、"
+                                "递归清理各层级空目录，即使同一分类目录内还有视频或下载任务，也能清理独立的空子目录。"
+                                "空目录只使用 rmdir 删除，并按清理前的修改时间判断年龄，跳过隐藏、忽略、符号链接、挂载及在役下载目录。"
+                                "附属残留仍按顶层目录整体检查，以内部最近变动时间判断年龄。"
+                                "残留清理遇到以下情况一律跳过：目录属在役种子/重建租约、含媒体文件或 RAR 压缩分卷、含 .!qB/.!ut/.aria2 等下载中标记、"
                                 "含未超时的 .tmp/.part 临时文件、含无法识别的文件、含符号链接或以 . 开头的隐藏目录。"
-                                "可清理的残留类型：空目录（含只剩空子目录）、附属残留（nfo/sfv/图片/txt/rar 分卷等）、"
+                                "可清理的残留类型：空目录（含只剩空子目录）、附属残留（nfo/sfv/图片/txt 等）、"
                                 "残留字幕（srt/ass/sub/idx/sup 等）、过期临时文件。"
                             ),
                         },
@@ -578,12 +580,87 @@ class DownloadResidueCleaner(_PluginBase):
         with lock:
             return self.__clean(self._dry_run if dry_run is None else bool(dry_run))
 
+    @staticmethod
+    def _protected_downloads(root: Path, now: float) -> Tuple[Set[str], bool]:
+        protected = set()
+        complete = True
+        try:
+            for lease in (root / ".qbp-inflight").glob("*.json"):
+                try:
+                    data = json.loads(lease.read_text())
+                    if now - float(data["ts"]) < 900:
+                        protected.update(data["tops"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    complete = False
+        except OSError:
+            complete = False
+        try:
+            helper = DownloaderHelper()
+            services = helper.get_services() or {}
+            configs = {
+                k: cfg for k, cfg in (helper.get_configs() or {}).items()
+                if (cfg.get("enabled", True) if isinstance(cfg, dict) else getattr(cfg, "enabled", True))
+            }
+            missing = set(configs) - set(services)
+            if missing:
+                logger.warning(f"启用的下载器未就绪：{', '.join(sorted(missing))}")
+                complete = False
+            for name, service in services.items():
+                try:
+                    instance = service.instance
+                    if not instance or instance.is_inactive():
+                        raise RuntimeError("未连接")
+                    torrents, error = instance.get_torrents()
+                    if error or torrents is None:
+                        raise RuntimeError(error or "没有返回种子列表")
+                    for torrent in torrents:
+                        fields = torrent if hasattr(torrent, 'get') else vars(torrent)
+                        if str(service.type).lower() == 'transmission':
+                            fields = getattr(torrent, 'fields', fields)
+                        paths = [fields.get("content_path")]
+                        save_path = fields.get("save_path") or fields.get("download_dir") or fields.get("downloadDir")
+                        if save_path and fields.get("name"):
+                            paths.append(Path(save_path) / fields["name"])
+                        if not any(paths):
+                            complete = False
+                        for path in filter(None, paths):
+                            try:
+                                parts = Path(path).resolve().relative_to(root).parts
+                            except ValueError:
+                                continue
+                            if parts:
+                                protected.add(parts[0])
+                        content = fields.get("content_path")
+                        if save_path and content and Path(content).resolve() == Path(save_path).resolve():
+                            files = instance.get_files(tid=fields.get("hash"))
+                            if not files:
+                                complete = False
+                            for file in files or ():
+                                relative = file.get("name") if hasattr(file, "get") else getattr(file, "name", None)
+                                if relative:
+                                    try:
+                                        parts = (Path(save_path) / relative).resolve().relative_to(root).parts
+                                    except ValueError:
+                                        continue
+                                    if parts:
+                                        protected.add(parts[0])
+                except Exception as error:
+                    complete = False
+                    logger.warning(f"查询下载器 {name} 失败：{error}")
+        except Exception as error:
+            complete = False
+            logger.warning(f"读取下载器配置失败：{error}")
+        return protected, complete
+
     def __clean(self, dry_run: bool) -> Dict[str, Any]:
         root = Path(self._download_root).resolve()
         result = {
             "root": str(root),
             "dry_run": dry_run,
             "scanned": 0,
+            "empty_scanned": 0,
+            "empty_removed": 0,
+            "empty_would_remove": 0,
             "removed": 0,
             "would_remove": 0,
             "skipped_young": 0,
@@ -603,6 +680,9 @@ class DownloadResidueCleaner(_PluginBase):
             return result
 
         now = time.time()
+        protected, complete = self._protected_downloads(root, now)
+        if not complete and not dry_run:
+            logger.warning("下载器或租约状态未能完整核实，本轮仅清理纯空目录")
         min_age_seconds = self._min_age_minutes * 60
         temp_age_seconds = self._temp_age_minutes * 60
 
@@ -623,14 +703,25 @@ class DownloadResidueCleaner(_PluginBase):
             except OSError:
                 continue
 
-            # 隐藏目录与忽略名单
-            if child.name.startswith(".") or self.__is_ignored(child.name):
+            # 隐藏目录、在役保护与忽略名单
+            if child.name in protected or child.name.startswith(".") or self.__is_ignored(child.name):
+                result["skipped_ignored"] += 1
+                continue
+
+            if child.is_mount():
                 result["skipped_ignored"] += 1
                 continue
 
             files, latest_mtime, unsafe = self.__walk(child)
             if unsafe:
                 logger.debug(f"跳过无法安全判定的目录：{child}")
+                continue
+
+            # 空目录由独立流程处理，避免预览重复计数或绕过空目录年龄限制。
+            if not files:
+                continue
+
+            if not complete and not dry_run:
                 continue
 
             try:
@@ -664,7 +755,7 @@ class DownloadResidueCleaner(_PluginBase):
                 continue
 
             try:
-                # 统一使用 rmtree，兼容「目录内只剩空子目录」的场景（rmdir 会报 Directory not empty）
+                # 这里只处理通过分类检查且下载器状态已完整核实的非空残留目录。
                 shutil.rmtree(child)
             except Exception as e:
                 result["failed"] += 1
@@ -678,6 +769,9 @@ class DownloadResidueCleaner(_PluginBase):
                 result["items"].append(item)
                 logger.info(f"已清理 [{kind}] {len(files)} 个文件 {self._human_size(size)}：{child}")
 
+        if self._clean_empty:
+            self.__clean_empty_tree(root, now - min_age_seconds, dry_run, result, protected)
+
         summary = self._format_result(result)
         logger.info(summary)
         if self._notify and (result["removed"] or result["would_remove"] or result["failed"]):
@@ -688,6 +782,84 @@ class DownloadResidueCleaner(_PluginBase):
             )
         return result
 
+    def __clean_empty_tree(self, root: Path, cutoff: float, dry_run: bool,
+                           result: Dict[str, Any], protected: Set[str]):
+        """先快照、再自底向上清理；预览模拟子目录删除，父目录年龄不受本轮删除影响。"""
+        records = []
+        stack = [root]
+        root_device = root.stat().st_dev
+        residue_paths = {Path(item["path"]) for item in result["items"] if item["kind"] != "empty"}
+        while stack:
+            current = stack.pop()
+            try:
+                if current != root and not self.__safe_directory(root, current, protected):
+                    continue
+                before = current.lstat()
+                if not stat_module.S_ISDIR(before.st_mode) or before.st_dev != root_device:
+                    continue
+                with os.scandir(current) as entries:
+                    children = list(entries)
+                records.append((current, before, [Path(entry.path) for entry in children]))
+                for entry in children:
+                    path = Path(entry.path)
+                    if (path in residue_paths or entry.name.startswith(".") or self.__is_ignored(entry.name)
+                            or (current == root and entry.name in protected)
+                            or not entry.is_dir(follow_symlinks=False) or path.is_mount()):
+                        continue
+                    stack.append(path)
+            except OSError as e:
+                result["failed"] += 1
+                result["errors"].append(f"扫描空目录失败 {current}: {e}")
+
+        removed = set()
+        for path, before, children in reversed(records):
+            if path == root:
+                continue
+            result["empty_scanned"] += 1
+            if any(child not in removed for child in children):
+                continue
+            if before.st_mtime > cutoff:
+                result["skipped_young"] += 1
+                continue
+            try:
+                # 删除前再次确认身份和父路径，避免扫描期间目录被替换。
+                if not self.__safe_directory(root, path, protected):
+                    continue
+                current = path.lstat()
+                if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino):
+                    continue
+                if not children and current.st_mtime > cutoff:
+                    continue
+                if not dry_run:
+                    # rmdir 原子检查是否为空；新文件出现时保留整个目录。
+                    path.rmdir()
+            except FileNotFoundError:
+                continue
+            except OSError as e:
+                if e.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                    continue
+                result["failed"] += 1
+                result["errors"].append(f"清理空目录失败 {path}: {e}")
+                continue
+            removed.add(path)
+            result["would_remove" if dry_run else "removed"] += 1
+            result["empty_would_remove" if dry_run else "empty_removed"] += 1
+            result["kinds"]["empty"] = result["kinds"].get("empty", 0) + 1
+            result["items"].append({"path": str(path), "kind": "empty", "files": 0, "bytes": 0})
+            logger.info(f"{'预览清理' if dry_run else '已清理'} [empty]：{path}")
+
+    def __safe_directory(self, root: Path, path: Path, protected: Set[str]) -> bool:
+        for current in (path, *path.parents):
+            if current == root:
+                return True
+            if current.parent == root and current.name in protected:
+                return False
+            st = current.lstat()
+            if (not stat_module.S_ISDIR(st.st_mode) or current.is_mount()
+                    or current.name.startswith(".") or self.__is_ignored(current.name)):
+                return False
+        return False
+
     def __is_ignored(self, name: str) -> bool:
         lowered = name.lower()
         for pattern in self._ignore_patterns:
@@ -695,8 +867,7 @@ class DownloadResidueCleaner(_PluginBase):
                 return True
         return False
 
-    @staticmethod
-    def __walk(path: Path) -> Tuple[List[Tuple[Path, int, float]], float, bool]:
+    def __walk(self, path: Path) -> Tuple[List[Tuple[Path, int, float]], float, bool]:
         """
         非递归跟随符号链接地遍历目录。
         返回（普通文件列表[(路径, 大小, 修改时间)], 内部条目最近修改时间, 是否存在无法安全判定的条目）
@@ -728,6 +899,10 @@ class DownloadResidueCleaner(_PluginBase):
                 if st.st_mtime > latest:
                     latest = st.st_mtime
                 if stat_module.S_ISDIR(st.st_mode):
+                    if (entry.name.startswith(".") or self.__is_ignored(entry.name)
+                            or Path(entry.path).is_mount()):
+                        unsafe = True
+                        continue
                     stack.append(Path(entry.path))
                 else:
                     files.append((Path(entry.path), st.st_size, st.st_mtime))
@@ -778,13 +953,13 @@ class DownloadResidueCleaner(_PluginBase):
         return lowered.endswith(".!qb") or lowered.endswith(".aria2") or lowered.endswith(".!ut")
 
     def __is_residue(self, suffix: str, name: str) -> bool:
+        if suffix == ".rar" or re.fullmatch(r"\.r\d{2}", suffix):
+            return False
         if suffix in self.RESIDUE_SUFFIXES:
             return True
         if suffix in self._extra_suffixes:
             return True
         lowered = name.lower()
-        if self._RAR_PART_RE.search(lowered):
-            return True
         # 无后缀的常见残留说明文件
         if not suffix and lowered in {"sample", "proof", "thumbs", "covers", "subs", "subtitles", "nfo", "sfv"}:
             return True
@@ -823,6 +998,8 @@ class DownloadResidueCleaner(_PluginBase):
             f"目录：{result.get('root')}",
             f"模式：{'预览' if dry_run else '删除'}",
             f"扫描：{result.get('scanned', 0)}",
+            f"递归检查目录：{result.get('empty_scanned', 0)}",
+            f"{'预计清理空目录' if dry_run else '已清理空目录'}：{result.get('empty_would_remove' if dry_run else 'empty_removed', 0)}",
             f"{'预计清理' if dry_run else '已清理'}：{result.get(action_key, 0)}",
             f"{'预计释放' if dry_run else '已释放'}：{DownloadResidueCleaner._human_size(result.get('freed_bytes', 0))}",
             f"跳过新目录：{result.get('skipped_young', 0)}",
