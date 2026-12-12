@@ -3,10 +3,11 @@ import fnmatch
 import json
 import os
 import re
-import shutil
 import stat as stat_module
+import subprocess
 import threading
 import time
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -39,7 +40,7 @@ class DownloadResidueCleaner(_PluginBase):
     plugin_desc = "清理下载目录中转移后留下的空目录、字幕、NFO、截图、过期临时文件等残留目录。"
     plugin_icon = "refresh2.png"
     plugin_color = "#607D8B"
-    plugin_version = "1.2.1"
+    plugin_version = "1.2.2"
     plugin_author = "leGO9"
     author_url = "https://github.com/leG09"
     plugin_config_prefix = "downloadresiduecleaner"
@@ -182,6 +183,7 @@ class DownloadResidueCleaner(_PluginBase):
         ".qbittorrent*",
         ".temporary*",
         ".zfile*",
+        ".drc-quarantine*",
     ]
 
     _enabled = False
@@ -195,6 +197,10 @@ class DownloadResidueCleaner(_PluginBase):
     _download_root = "/media/downloads"
     _min_age_minutes = 30
     _temp_age_minutes = 1440
+    _clean_orphan_qb = False
+    _orphan_qb_age_minutes = 1440
+    _quarantine_hours = 24
+    _spool_receipts_file = ""
     _cron = "17 * * * *"
     _extra_suffixes: List[str] = []
     _ignore_patterns: List[str] = []
@@ -215,9 +221,15 @@ class DownloadResidueCleaner(_PluginBase):
         self._download_root = str(config.get("download_root") or "/media/downloads").strip()
         self._min_age_minutes = self._to_int(config.get("min_age_minutes"), 30)
         self._temp_age_minutes = self._to_int(config.get("temp_age_minutes"), 1440)
+        self._clean_orphan_qb = bool(config.get("clean_orphan_qb", False))
+        self._orphan_qb_age_minutes = max(1440, self._to_int(config.get("orphan_qb_age_minutes"), 1440))
+        self._quarantine_hours = max(24, self._to_int(config.get("quarantine_hours"), 24))
+        self._spool_receipts_file = str(config.get("spool_receipts_file") or "").strip()
         self._cron = str(config.get("cron") or "17 * * * *").strip()
         self._extra_suffixes = self._split_list(config.get("extra_suffixes"))
         self._ignore_patterns = self._split_list(config.get("ignore_patterns")) or list(self.DEFAULT_IGNORE_PATTERNS)
+        if ".drc-quarantine*" not in self._ignore_patterns:
+            self._ignore_patterns.append(".drc-quarantine*")
 
         if self._min_age_minutes < 0:
             self._min_age_minutes = 30
@@ -284,6 +296,10 @@ class DownloadResidueCleaner(_PluginBase):
             "download_root": self._download_root,
             "min_age_minutes": self._min_age_minutes,
             "temp_age_minutes": self._temp_age_minutes,
+            "clean_orphan_qb": self._clean_orphan_qb,
+            "orphan_qb_age_minutes": self._orphan_qb_age_minutes,
+            "quarantine_hours": self._quarantine_hours,
+            "spool_receipts_file": self._spool_receipts_file,
             "cron": self._cron,
             "extra_suffixes": ",".join(self._extra_suffixes),
             "ignore_patterns": ",".join(self._ignore_patterns),
@@ -540,14 +556,28 @@ class DownloadResidueCleaner(_PluginBase):
                         ],
                     },
                     {
+                        "component": "VRow",
+                        "content": [
+                            {"component": "VCol", "props": {"cols": 12, "md": 6},
+                             "content": [{"component": component, "props": {"model": key, "label": label}}]}
+                            for component, key, label in (
+                                ("VSwitch", "clean_orphan_qb", "回收已二次确认的孤儿 .!qB 文件"),
+                                ("VTextField", "orphan_qb_age_minutes", "孤儿文件最小年龄（至少 1440 分钟）"),
+                                ("VTextField", "quarantine_hours", "隔离观察时间（至少 24 小时）"),
+                                ("VTextField", "spool_receipts_file", "字幕上传回执 JSON 路径（可选）"),
+                            )
+                        ],
+                    },
+                    {
                         "component": "VAlert",
                         "props": {
                             "type": "info",
                             "text": (
                                 "递归清理各层级空目录，即使同一分类目录内还有视频或下载任务，也能清理独立的空子目录。"
                                 "空目录只使用 rmdir 删除，并按清理前的修改时间判断年龄，跳过隐藏、忽略、符号链接、挂载及在役下载目录。"
-                                "附属残留仍按顶层目录整体检查，以内部最近变动时间判断年龄。"
-                                "残留清理遇到以下情况一律跳过：目录属在役种子/重建租约、含媒体文件或 RAR 压缩分卷、含 .!qB/.!ut/.aria2 等下载中标记、"
+                                "附属残留按顶层目录整体检查，先移入 .drc-quarantine，观察期满后重新核验再清算。"
+                                "字幕须逐个确认整理成功。默认保留 .!qB，启用回收时需两轮完整扫描间隔至少 60 分钟。"
+                                "跳过在役种子、重建租约、媒体文件、压缩分卷、.!ut/.aria2 等下载中标记、"
                                 "含未超时的 .tmp/.part 临时文件、含无法识别的文件、含符号链接或以 . 开头的隐藏目录。"
                                 "可清理的残留类型：空目录（含只剩空子目录）、附属残留（nfo/sfv/图片/txt 等）、"
                                 "残留字幕（srt/ass/sub/idx/sup 等）、过期临时文件。"
@@ -568,6 +598,10 @@ class DownloadResidueCleaner(_PluginBase):
             "download_root": "/media/downloads",
             "min_age_minutes": 30,
             "temp_age_minutes": 1440,
+            "clean_orphan_qb": False,
+            "orphan_qb_age_minutes": 1440,
+            "quarantine_hours": 24,
+            "spool_receipts_file": "",
             "cron": "17 * * * *",
             "extra_suffixes": "",
             "ignore_patterns": ",".join(self.DEFAULT_IGNORE_PATTERNS),
@@ -581,76 +615,372 @@ class DownloadResidueCleaner(_PluginBase):
             return self.__clean(self._dry_run if dry_run is None else bool(dry_run))
 
     @staticmethod
-    def _protected_downloads(root: Path, now: float) -> Tuple[Set[str], bool]:
+    def _field(item, key, default=None):
+        return item.get(key, default) if isinstance(item, Mapping) else getattr(item, key, default)
+
+    @staticmethod
+    def _alias(name):
+        return re.sub(r'\.!qb$', '', name, flags=re.I)
+
+    @classmethod
+    def _protected_downloads(cls, root: Path, now: float) -> Tuple[Set[str], bool]:
         protected = set()
         complete = True
+        def protect(path):
+            nonlocal complete
+            path = Path(path)
+            if not path.is_absolute():
+                complete = False
+                return
+            resolved = path.resolve()
+            if resolved == root or resolved in root.parents:
+                complete = False
+                return
+            for candidate in (path, resolved):
+                if root in candidate.parents:
+                    top = cls._alias(candidate.relative_to(root).parts[0])
+                    protected.update((top, top + '.!qB'))
+        leases = root / '.qbp-inflight'
+        pending = set()
         try:
-            for lease in (root / ".qbp-inflight").glob("*.json"):
+            if leases.is_symlink():
+                raise ValueError('租约目录为符号链接')
+            for lease in leases.iterdir() if os.path.lexists(leases) else []:
+                if lease.suffix != '.json':
+                    continue
+                if not lease.is_file() or lease.is_symlink():
+                    complete = False
+                    continue
                 try:
-                    data = json.loads(lease.read_text())
-                    if now - float(data["ts"]) < 900:
-                        protected.update(data["tops"])
+                    data = json.loads(lease.read_text(encoding='utf-8'))
+                    age = now - float(data['ts'])
+                    tops = data['tops']
+                    if (not 0 <= age < now or not isinstance(tops, list) or not tops
+                            or any(not isinstance(top, str) or top in ('', '.', '..') or '/' in top for top in tops)):
+                        raise ValueError('租约格式错误')
+                    if age < 900:
+                        pending.add(data.get('hash') or lease.stem)
+                        if data.get('new_hash'):
+                            pending.add(data['new_hash'])
+                        for top in tops:
+                            protect(root / top)
                 except (OSError, ValueError, KeyError, TypeError):
                     complete = False
-        except OSError:
+        except (OSError, ValueError):
             complete = False
         try:
             helper = DownloaderHelper()
             services = helper.get_services() or {}
-            configs = {
-                k: cfg for k, cfg in (helper.get_configs() or {}).items()
-                if (cfg.get("enabled", True) if isinstance(cfg, dict) else getattr(cfg, "enabled", True))
-            }
-            missing = set(configs) - set(services)
-            if missing:
-                logger.warning(f"启用的下载器未就绪：{', '.join(sorted(missing))}")
+            configs = {key for key, cfg in (helper.get_configs() or {}).items() if cls._field(cfg, 'enabled', True)}
+            if not configs or not services or configs - set(services):
                 complete = False
             for name, service in services.items():
                 try:
                     instance = service.instance
                     if not instance or instance.is_inactive():
-                        raise RuntimeError("未连接")
+                        raise RuntimeError('下载器未连接')
                     torrents, error = instance.get_torrents()
                     if error or torrents is None:
-                        raise RuntimeError(error or "没有返回种子列表")
-                    for torrent in torrents:
-                        fields = torrent if hasattr(torrent, 'get') else vars(torrent)
-                        if str(service.type).lower() == 'transmission':
-                            fields = getattr(torrent, 'fields', fields)
-                        paths = [fields.get("content_path")]
-                        save_path = fields.get("save_path") or fields.get("download_dir") or fields.get("downloadDir")
-                        if save_path and fields.get("name"):
-                            paths.append(Path(save_path) / fields["name"])
-                        if not any(paths):
-                            complete = False
-                        for path in filter(None, paths):
-                            try:
-                                parts = Path(path).resolve().relative_to(root).parts
-                            except ValueError:
-                                continue
-                            if parts:
-                                protected.add(parts[0])
-                        content = fields.get("content_path")
-                        if save_path and content and Path(content).resolve() == Path(save_path).resolve():
-                            files = instance.get_files(tid=fields.get("hash"))
-                            if not files:
+                        raise RuntimeError('未取得全量种子列表')
+                    transmission = str(service.type).lower().endswith('transmission')
+                    temporary = None
+                    if not transmission:
+                        prefs = instance.qbc.app_preferences()
+                        if prefs.get('temp_path_enabled'):
+                            temporary = prefs.get('temp_path')
+                            if not temporary or not os.path.isabs(temporary):
                                 complete = False
-                            for file in files or ():
-                                relative = file.get("name") if hasattr(file, "get") else getattr(file, "name", None)
-                                if relative:
-                                    try:
-                                        parts = (Path(save_path) / relative).resolve().relative_to(root).parts
-                                    except ValueError:
-                                        continue
-                                    if parts:
-                                        protected.add(parts[0])
+                    for torrent in torrents:
+                        fields = getattr(torrent, 'fields', torrent) if transmission else torrent
+                        def field(key):
+                            return cls._field(fields, key, cls._field(torrent, key))
+                        torrent_hash = field('hash') or field('hashString') or field('hash_string')
+                        save = field('save_path') or field('downloadDir') or field('download_dir')
+                        content = field('content_path')
+                        roots = {Path(value) for value in (save, temporary, field('temp_path'), field('download_path')) if value}
+                        if not save or not torrent_hash or not all(path.is_absolute() for path in roots):
+                            complete = False
+                            continue
+                        payload = bool(content and Path(content).resolve() not in {path.resolve() for path in roots})
+                        if payload:
+                            protect(content)
+                        for directory in roots:
+                            if root in directory.parents:
+                                protect(directory)
+                            if field('name'):
+                                protect(directory / field('name'))
+                        if transmission:
+                            files = field('files')
+                            if callable(files):
+                                files = files()
+                            if not files and hasattr(instance, 'get_files'):
+                                files = instance.get_files(tid=torrent_hash)
+                            if isinstance(files, dict):
+                                files = files.values()
+                        else:
+                            files = instance.qbc.torrents_files(torrent_hash=torrent_hash)
+                        if files is None or isinstance(files, (str, bytes, dict)):
+                            complete = False
+                            continue
+                        files = list(files)
+                        if not files:
+                            counts = (field('downloaded'), field('completed'))
+                            if (transmission or str(field('state')).lower() != 'metadl' or payload
+                                    or torrent_hash in pending or field('replacement_pending') or field('partfile_pending')
+                                    or not all(type(value) in (int, float) and value == 0 for value in counts)):
+                                complete = False
+                        for file in files:
+                            relative = (cls._field(file, 'name') or '').replace('\\', '/')
+                            if not Path(relative).parts or Path(relative).is_absolute() or '..' in Path(relative).parts:
+                                complete = False
+                                continue
+                            for directory in roots:
+                                protect(directory / relative)
                 except Exception as error:
                     complete = False
-                    logger.warning(f"查询下载器 {name} 失败：{error}")
+                    logger.warning(f'查询下载器 {name} 失败: {error}')
         except Exception as error:
             complete = False
-            logger.warning(f"读取下载器配置失败：{error}")
+            logger.warning(f'读取下载器配置失败: {error}')
         return protected, complete
+
+    @staticmethod
+    def _timestamp(value):
+        if isinstance(value, datetime):
+            return value.timestamp()
+        try:
+            stamp = float(value)
+            return stamp / 1000 if stamp > 1e11 else stamp
+        except (TypeError, ValueError):
+            return datetime.fromisoformat(str(value).replace('Z', '+00:00')).timestamp()
+
+    def _subtitle_confirmed(self, source, size):
+        try:
+            from app.db import ScopedSession
+            from app.db.models.transferhistory import TransferHistory
+            from app.db.transferhistory_oper import TransferHistoryOper
+            oper = TransferHistoryOper()
+            paths = {str(source), self._alias(str(source))}
+            with ScopedSession() as session:
+                rows = session.query(TransferHistory).filter(TransferHistory.src.in_(paths)).all()
+            for path in paths:
+                rows.extend(oper.list_success_by_src(src=path, recursive=False) or [])
+                row = oper.get_by_src(path)
+                if row:
+                    rows.append(row)
+            rows = [row for row in rows if self._field(row, 'src') in paths]
+            if not rows or any(self._field(row, 'status') not in (True, 1) for row in rows):
+                return False
+            latest = max(rows, key=lambda row: (self._timestamp(self._field(row, 'date') or self._field(row, 'ts')),
+                                                int(self._field(row, 'id', 0) or 0)))
+            src = self._field(latest, 'src_fileitem') or {}
+            if isinstance(src, str):
+                src = json.loads(src)
+            expected = self._field(src, 'size') or self._field(latest, 'size') or self._field(latest, 'total_size')
+            if expected is not None and int(expected) != size:
+                return False
+            if not self._spool_receipts_file:
+                return True
+            def _norm_target(val):
+                text = str(val or '').replace('\\', '/').strip()
+                while '//' in text:
+                    text = text.replace('//', '/')
+                if text.startswith('/mnt/media/'):
+                    text = text[len('/mnt/media/'):]
+                return text.lstrip('/')
+            rpath = Path(self._spool_receipts_file)
+            rstat = rpath.stat()
+            rkey = (rstat.st_ino, rstat.st_mtime_ns, rstat.st_size)
+            cache = getattr(self, '_receipts_cache', None)
+            if not cache or cache[0] != rkey:
+                loaded = json.loads(rpath.read_text(encoding='utf-8'))
+                raw_receipts = loaded['receipts']
+                records = raw_receipts.values() if isinstance(raw_receipts, dict) else raw_receipts
+                index: Dict[Tuple[str, str], list] = {}
+                for row in records:
+                    if not isinstance(row, Mapping):
+                        continue
+                    acct = str(row['account_id'])
+                    tpath = row['target_path']
+                    index.setdefault((acct, _norm_target(tpath)), []).append(row)
+                self._receipts_cache = (rkey, loaded, index)
+            _, data, index = self._receipts_cache
+            sample = self._timestamp(data.get('sampled_at') or data.get('generated_at'))
+            if not 0 <= time.time() - sample <= 90 or data.get('complete', True) is not True:
+                return False
+            dest = self._field(latest, 'dest_fileitem') or {}
+            if isinstance(dest, str):
+                dest = json.loads(dest)
+            account = self._field(latest, 'account_id') or self._field(dest, 'account_id') or data.get('account_id')
+            target = self._field(latest, 'target_path') or self._field(dest, 'path') or self._field(latest, 'dest')
+            norm_target = _norm_target(target)
+            matches = index.get((str(account), norm_target), [])
+            if not account or not target or not matches or any(row.get('task_status') in ('WAITING', 'RUNNING') for row in matches):
+                return False
+            receipt = max(matches, key=lambda row: self._timestamp(row.get('updated_at') or row['uploaded_at']))
+            return (receipt['status'] == 'DONE' and receipt['phase'] == 'COMPLETED' and receipt['task_status'] == 'SUCCEEDED'
+                    and receipt['bytes_uploaded'] == receipt['size'] == size > 0
+                    and self._timestamp(self._field(latest, 'date') or self._field(latest, 'ts')) - 60
+                    <= self._timestamp(receipt['uploaded_at']) <= sample + 5)
+        except Exception as error:
+            logger.warning(f'字幕整理证据不可用，保留 {source}: {error}')
+            return False
+
+    def _subtitles_safe(self, original, directory, files):
+        return all(self._subtitle_confirmed(original / path.relative_to(directory), size)
+                   for path, size, _ in files if self.__suffix_of(self._alias(path.name)) in self.SUBTITLE_SUFFIXES)
+
+    @staticmethod
+    def _open_handles(directory, fingerprint):
+        try:
+            if Path('/proc/self/fd').is_dir():
+                objects = {(item[1], item[2]) for item in fingerprint}
+                for process in Path('/proc').iterdir():
+                    if not process.name.isdigit():
+                        continue
+                    try:
+                        for handle in (process / 'fd').iterdir():
+                            try:
+                                info = handle.stat()
+                            except FileNotFoundError:
+                                continue
+                            if (info.st_dev, info.st_ino) in objects:
+                                return True
+                    except FileNotFoundError:
+                        continue
+                return False
+            result = subprocess.run(['lsof', '-nP', '-Fn'], capture_output=True, timeout=20, text=True)
+            if result.returncode or result.stderr or not result.stdout:
+                return True
+            return any(line == f'n{directory}' or line.startswith(f'n{directory}/')
+                       for line in result.stdout.splitlines())
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return True
+
+    @staticmethod
+    def _quarantine_root(root, create=False):
+        folder = root / '.drc-quarantine'
+        if create:
+            folder.mkdir(mode=0o700, exist_ok=True)
+        if not os.path.lexists(folder):
+            return None
+        info = folder.lstat()
+        if (not stat_module.S_ISDIR(info.st_mode) or info.st_dev != root.stat().st_dev
+                or folder.is_mount() or info.st_mode & 0o022):
+            raise OSError('隔离目录权限、类型或设备异常')
+        return folder
+
+    @classmethod
+    def _protected(cls, path, names):
+        return path.name in names or cls._alias(path.name) in names
+
+    def _quarantine(self, root, child, fingerprint, kind, now):
+        folder = self._quarantine_root(root, create=True)
+        target = folder / f'{int(now * 1000000)}_{child.name}'
+        manifest = folder / (target.name + '.manifest.json')
+        protected, complete = self._protected_downloads(root, time.time())
+        if not complete or self._protected(child, protected) or os.path.lexists(target):
+            return False
+        files, _, current = self.__walk(child)
+        if (not current or current != fingerprint or not self._subtitles_safe(child, child, files)
+                or child.lstat().st_dev != folder.lstat().st_dev):
+            return False
+        with manifest.open('x', encoding='utf-8') as stream:
+            json.dump({'source': child.name, 'target': target.name, 'ts': now, 'kind': kind,
+                       'fingerprint': current}, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.path.lexists(target) or self.__walk(child)[2] != current:
+            return False
+        os.rename(child, target)
+        if self.__walk(target)[2] != current:
+            logger.warning(f'隔离时文件变动，保留待复核 {target}')
+            return False
+        return True
+
+    @staticmethod
+    def _purge_files(directory, fingerprint):
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        def remove_tree(parent, name, relative):
+            expected = records[relative]
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] != expected:
+                raise OSError('清单指纹变化')
+            if stat_module.S_ISREG(info.st_mode):
+                os.unlink(name, dir_fd=parent)
+                return
+            if not stat_module.S_ISDIR(info.st_mode):
+                raise OSError('清单外文件类型')
+            handle = os.open(name, flags, dir_fd=parent)
+            try:
+                actual = os.fstat(handle)
+                if (actual.st_dev, actual.st_ino) != (info.st_dev, info.st_ino):
+                    raise OSError('清算目录已替换')
+                for child in os.listdir(handle):
+                    child_path = str(Path(relative) / child)
+                    if child_path not in records:
+                        raise OSError('清算目录新增文件')
+                    remove_tree(handle, child, child_path)
+            finally:
+                os.close(handle)
+            if os.stat(name, dir_fd=parent, follow_symlinks=False).st_ino != info.st_ino:
+                raise OSError('清算目录身份变化')
+            os.rmdir(name, dir_fd=parent)
+        records = {item[0]: item[1:] for item in fingerprint}
+        parent = os.open(directory.parent, flags)
+        try:
+            remove_tree(parent, directory.name, '.')
+        finally:
+            os.close(parent)
+
+    def _settle_quarantine(self, root, now, dry_run, result):
+        folder = self._quarantine_root(root)
+        if not folder:
+            return
+        for manifest in folder.glob('*.manifest.json'):
+            try:
+                if manifest.is_symlink() or not manifest.is_file():
+                    continue
+                data = json.loads(manifest.read_text(encoding='utf-8'))
+                name, target = data['source'], data['target']
+                if (not name or name.startswith('.') or Path(name).name != name or self.__is_ignored(name)
+                        or target != f"{int(data['ts'] * 1000000)}_{name}"
+                        or manifest.name != target + '.manifest.json' or not 0 < data['ts'] <= now - self._quarantine_hours * 3600):
+                    continue
+                original = root / name
+                directory = folder / target
+                protected, complete = self._protected_downloads(root, time.time())
+                if (not complete or self._protected(original, protected) or os.path.lexists(original)
+                        or os.path.lexists(root / self._alias(name)) or os.path.lexists(root / (name + '.!qB'))):
+                    result['skipped_protected'] += 1
+                    continue
+                files, _, fingerprint = self.__walk(directory)
+                if (not fingerprint or fingerprint != data['fingerprint'] or not files
+                        or self._open_handles(directory, fingerprint)):
+                    result['skipped_protected'] += 1
+                    continue
+                categories, blocked = self.__categorize(files, now, self._temp_age_minutes * 60)
+                if (blocked or not self.__resolve_kind(categories, files)[1]
+                        or not self._subtitles_safe(original, directory, files)):
+                    result['skipped_protected'] += 1
+                    continue
+                if dry_run:
+                    result['would_purge'] += 1
+                    continue
+                protected, complete = self._protected_downloads(root, time.time())
+                if (not complete or self._protected(original, protected) or os.path.lexists(original)
+                        or os.path.lexists(root / self._alias(name)) or os.path.lexists(root / (name + '.!qB'))
+                        or self.__walk(directory)[2] != fingerprint or self._open_handles(directory, fingerprint)):
+                    result['skipped_protected'] += 1
+                    continue
+                self._purge_files(directory, fingerprint)
+                manifest.unlink()
+                result['freed_bytes'] += sum(size for _, size, _ in files)
+                result['purged'] += 1
+                logger.info(f'隔离观察结束，已清算 {original}')
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
+                result['failed'] += 1
+                result['errors'].append(f'清算失败 {manifest.name}: {error}')
 
     def __clean(self, dry_run: bool) -> Dict[str, Any]:
         root = Path(self._download_root).resolve()
@@ -666,6 +996,10 @@ class DownloadResidueCleaner(_PluginBase):
             "skipped_young": 0,
             "skipped_ignored": 0,
             "skipped_disabled": 0,
+            "skipped_protected": 0,
+            "quarantined": 0,
+            "purged": 0,
+            "would_purge": 0,
             "failed": 0,
             "freed_bytes": 0,
             "kinds": {},
@@ -680,7 +1014,15 @@ class DownloadResidueCleaner(_PluginBase):
             return result
 
         now = time.time()
+        try:
+            self._settle_quarantine(root, now, dry_run, result)
+        except OSError as error:
+            result['errors'].append(f'隔离目录不可用: {error}')
+            result['failed'] += 1
+            return result
         protected, complete = self._protected_downloads(root, now)
+        previous = self.get_data('orphan_qb_seen') or {}
+        seen = {}
         if not complete and not dry_run:
             logger.warning("下载器或租约状态未能完整核实，本轮仅清理纯空目录")
         min_age_seconds = self._min_age_minutes * 60
@@ -704,7 +1046,7 @@ class DownloadResidueCleaner(_PluginBase):
                 continue
 
             # 隐藏目录、在役保护与忽略名单
-            if child.name in protected or child.name.startswith(".") or self.__is_ignored(child.name):
+            if self._protected(child, protected) or child.name.startswith(".") or self.__is_ignored(child.name):
                 result["skipped_ignored"] += 1
                 continue
 
@@ -712,8 +1054,8 @@ class DownloadResidueCleaner(_PluginBase):
                 result["skipped_ignored"] += 1
                 continue
 
-            files, latest_mtime, unsafe = self.__walk(child)
-            if unsafe:
+            files, latest_mtime, fingerprint = self.__walk(child)
+            if not fingerprint:
                 logger.debug(f"跳过无法安全判定的目录：{child}")
                 continue
 
@@ -721,7 +1063,8 @@ class DownloadResidueCleaner(_PluginBase):
             if not files:
                 continue
 
-            if not complete and not dry_run:
+            if not complete:
+                result['skipped_protected'] += 1
                 continue
 
             try:
@@ -736,6 +1079,23 @@ class DownloadResidueCleaner(_PluginBase):
             categories, blocked = self.__categorize(files, now, temp_age_seconds)
             if blocked:
                 continue
+
+            if not self._subtitles_safe(child, child, files):
+                result['skipped_protected'] += 1
+                continue
+
+            if 'orphan' in categories:
+                minimum = max(self._temp_age_minutes, self._orphan_qb_age_minutes, 1440) * 60
+                if now - max(dir_mtime, latest_mtime) < minimum:
+                    result['skipped_young'] += 1
+                    continue
+                observation = previous.get(str(child), {})
+                if observation.get('fingerprint') != fingerprint:
+                    observation = {'ts': now, 'fingerprint': fingerprint}
+                seen[str(child)] = observation
+                if now - observation['ts'] < 3600:
+                    result['skipped_protected'] += 1
+                    continue
 
             kind, enabled = self.__resolve_kind(categories, files)
             if not enabled:
@@ -755,8 +1115,10 @@ class DownloadResidueCleaner(_PluginBase):
                 continue
 
             try:
-                # 这里只处理通过分类检查且下载器状态已完整核实的非空残留目录。
-                shutil.rmtree(child)
+                if not self._quarantine(root, child, fingerprint, kind, now):
+                    result['skipped_protected'] += 1
+                    result['kinds'][kind] -= 1
+                    continue
             except Exception as e:
                 result["failed"] += 1
                 result["kinds"][kind] -= 1
@@ -764,17 +1126,19 @@ class DownloadResidueCleaner(_PluginBase):
                 result["errors"].append(f"{child}: {e}")
                 logger.error(f"清理 [{kind}] 失败：{child} - {e}")
             else:
-                result["removed"] += 1
-                result["freed_bytes"] += size
+                seen.pop(str(child), None)
+                result["quarantined"] += 1
                 result["items"].append(item)
-                logger.info(f"已清理 [{kind}] {len(files)} 个文件 {self._human_size(size)}：{child}")
+                logger.info(f"已隔离 [{kind}] {len(files)} 个文件 {self._human_size(size)}：{child}")
 
+        if not dry_run:
+            self.save_data('orphan_qb_seen', seen)
         if self._clean_empty:
             self.__clean_empty_tree(root, now - min_age_seconds, dry_run, result, protected)
 
         summary = self._format_result(result)
         logger.info(summary)
-        if self._notify and (result["removed"] or result["would_remove"] or result["failed"]):
+        if self._notify and any(result[key] for key in ('removed', 'would_remove', 'failed', 'purged', 'quarantined')):
             self.post_message(
                 mtype=NotificationType.Plugin,
                 title="下载残留目录清理",
@@ -867,46 +1231,32 @@ class DownloadResidueCleaner(_PluginBase):
                 return True
         return False
 
-    def __walk(self, path: Path) -> Tuple[List[Tuple[Path, int, float]], float, bool]:
-        """
-        非递归跟随符号链接地遍历目录。
-        返回（普通文件列表[(路径, 大小, 修改时间)], 内部条目最近修改时间, 是否存在无法安全判定的条目）
-        """
-        files: List[Tuple[Path, int, float]] = []
+    def __walk(self, path: Path):
+        files, fingerprint = [], []
         latest = 0.0
-        unsafe = False
         stack = [path]
-        while stack:
-            current = stack.pop()
-            try:
-                with os.scandir(current) as it:
-                    entries = list(it)
-            except OSError:
-                unsafe = True
-                continue
-            for entry in entries:
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    unsafe = True
-                    continue
-                if entry.is_symlink() or (
-                    not stat_module.S_ISREG(st.st_mode) and not stat_module.S_ISDIR(st.st_mode)
-                ):
-                    # 符号链接、管道、套接字、设备文件等一律视为不安全
-                    unsafe = True
-                    continue
-                if st.st_mtime > latest:
-                    latest = st.st_mtime
-                if stat_module.S_ISDIR(st.st_mode):
-                    if (entry.name.startswith(".") or self.__is_ignored(entry.name)
-                            or Path(entry.path).is_mount()):
-                        unsafe = True
-                        continue
-                    stack.append(Path(entry.path))
+        try:
+            device = path.parent.stat().st_dev
+            while stack:
+                current = stack.pop()
+                info = current.lstat()
+                if info.st_dev != device or current.is_symlink():
+                    raise OSError('跨设备或符号链接')
+                fingerprint.append([str(current.relative_to(path)), info.st_dev, info.st_ino,
+                                    info.st_size, info.st_mtime_ns])
+                latest = max(latest, info.st_mtime)
+                if stat_module.S_ISDIR(info.st_mode):
+                    if (current.is_mount() or (current != path and
+                            (current.name.startswith('.') or self.__is_ignored(current.name)))):
+                        raise OSError('挂载或受保护目录')
+                    stack.extend(current.iterdir())
+                elif current != path and stat_module.S_ISREG(info.st_mode):
+                    files.append((current, info.st_size, info.st_mtime))
                 else:
-                    files.append((Path(entry.path), st.st_size, st.st_mtime))
-        return files, latest, unsafe
+                    raise OSError('非常规文件')
+        except OSError:
+            return [], 0, None
+        return files, latest, sorted(fingerprint)
 
     def __categorize(
         self,
@@ -916,11 +1266,24 @@ class DownloadResidueCleaner(_PluginBase):
     ) -> Tuple[Set[str], bool]:
         """把文件归类，返回（可清理类别集合, 是否应整体跳过）"""
         categories: Set[str] = set()
-        for path, _size, mtime in files:
-            suffix = self.__suffix_of(path.name)
-            if suffix in self.ACTIVE_SUFFIXES or self.__is_active_name(path.name):
+        for path, size, mtime in files:
+            name = self._alias(path.name)
+            orphan = name != path.name
+            if orphan:
+                if not self._clean_orphan_qb or now - mtime < max(86400, self._orphan_qb_age_minutes * 60, temp_age_seconds):
+                    return set(), True
+                categories.add('orphan')
+            suffix = self.__suffix_of(name)
+            if (suffix in self.ACTIVE_SUFFIXES or self.__is_active_name(name)
+                    or re.search(r'(?i)\.(?:rar|r\d{2,3}|zip|z\d{2,3}|7z|\d{3,4}|tar|gz|bz2|xz)(?:\.|$)', name)):
                 return set(), True
+            if suffix in self.TEMP_SUFFIXES or suffix in self._extra_suffixes:
+                inner = {part.lower() for part in Path(name).suffixes[:-1]}
+                if inner & (self.MEDIA_SUFFIXES | self.SUBTITLE_SUFFIXES | self.ACTIVE_SUFFIXES):
+                    return set(), True
             if suffix in self.MEDIA_SUFFIXES:
+                if orphan and size == 0:
+                    continue
                 return set(), True
             if suffix in self.TEMP_SUFFIXES:
                 # 未超时的临时文件说明仍在写入，整个目录跳过
@@ -931,7 +1294,9 @@ class DownloadResidueCleaner(_PluginBase):
             if suffix in self.SUBTITLE_SUFFIXES:
                 categories.add("subtitle")
                 continue
-            if self.__is_residue(suffix, path.name):
+            if orphan and suffix not in self.RESIDUE_SUFFIXES:
+                return set(), True
+            if self.__is_residue(suffix, name):
                 categories.add("residue")
                 continue
             # 存在无法识别的文件，保守跳过
@@ -971,13 +1336,14 @@ class DownloadResidueCleaner(_PluginBase):
             return "empty", self._clean_empty
 
         allowed = {
+            "orphan": self._clean_orphan_qb,
             "temp": self._clean_temp,
             "subtitle": self._clean_subtitle,
             "residue": self._clean_residue,
         }
         enabled = all(allowed.get(category, False) for category in categories)
         # 展示顺序：temp > subtitle > residue
-        order = ["temp", "subtitle", "residue"]
+        order = ["orphan", "temp", "subtitle", "residue"]
         kind = "+".join(category for category in order if category in categories)
         return kind, enabled
 
@@ -996,11 +1362,13 @@ class DownloadResidueCleaner(_PluginBase):
         action_key = "would_remove" if dry_run else "removed"
         lines = [
             f"目录：{result.get('root')}",
-            f"模式：{'预览' if dry_run else '删除'}",
+            f"模式：{'预览' if dry_run else '隔离与清算'}",
             f"扫描：{result.get('scanned', 0)}",
             f"递归检查目录：{result.get('empty_scanned', 0)}",
             f"{'预计清理空目录' if dry_run else '已清理空目录'}：{result.get('empty_would_remove' if dry_run else 'empty_removed', 0)}",
-            f"{'预计清理' if dry_run else '已清理'}：{result.get(action_key, 0)}",
+            f"预计处理目录：{result.get(action_key, 0)}" if dry_run else f"已隔离：{result.get('quarantined', 0)}",
+            f"{'预计清算' if dry_run else '已清算'}：{result.get('would_purge' if dry_run else 'purged', 0)}",
+            f"受保护跳过：{result.get('skipped_protected', 0)}",
             f"{'预计释放' if dry_run else '已释放'}：{DownloadResidueCleaner._human_size(result.get('freed_bytes', 0))}",
             f"跳过新目录：{result.get('skipped_young', 0)}",
             f"失败：{result.get('failed', 0)}",
