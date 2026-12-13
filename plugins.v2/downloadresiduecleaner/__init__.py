@@ -1,13 +1,16 @@
 import errno
 import fnmatch
 import json
+import math
 import os
 import re
 import stat as stat_module
 import subprocess
 import threading
 import time
+from collections import UserList
 from collections.abc import Mapping
+from contextvars import ContextVar
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -33,6 +36,7 @@ from app.schemas.types import EventType
 
 
 lock = threading.Lock()
+_scan_context = ContextVar('download_residue_scan', default=None)
 
 
 class DownloadResidueCleaner(_PluginBase):
@@ -40,12 +44,13 @@ class DownloadResidueCleaner(_PluginBase):
     plugin_desc = "清理下载目录中转移后留下的空目录、字幕、NFO、截图、过期临时文件等残留目录。"
     plugin_icon = "refresh2.png"
     plugin_color = "#607D8B"
-    plugin_version = "1.2.2"
+    plugin_version = "1.2.3"
     plugin_author = "leGO9"
     author_url = "https://github.com/leG09"
     plugin_config_prefix = "downloadresiduecleaner"
     plugin_order = 30
     auth_level = 1
+    MAX_VANISHED_PER_SCAN = 5
 
     # 媒体文件后缀：目录中出现任意一个即视为有效下载，整个目录跳过
     MEDIA_SUFFIXES = {
@@ -622,127 +627,31 @@ class DownloadResidueCleaner(_PluginBase):
     def _alias(name):
         return re.sub(r'\.!qb$', '', name, flags=re.I)
 
+    @staticmethod
+    def _is_not_found_error(exc):
+        return (type(exc).__name__ == 'NotFound404Error' or getattr(exc, 'http_status_code', None) == 404
+                or getattr(exc, 'status_code', None) == 404)
+
+    @staticmethod
+    def _is_sequence_list(value):
+        # 按实际类型判断，避免仅伪装 __class__ 的代理对象被当成空列表。
+        return issubclass(type(value), (list, UserList))
+
     @classmethod
     def _protected_downloads(cls, root: Path, now: float) -> Tuple[Set[str], bool]:
-        protected = set()
-        complete = True
-        def protect(path):
-            nonlocal complete
-            path = Path(path)
-            if not path.is_absolute():
-                complete = False
-                return
-            resolved = path.resolve()
-            if resolved == root or resolved in root.parents:
-                complete = False
-                return
-            for candidate in (path, resolved):
-                if root in candidate.parents:
-                    top = cls._alias(candidate.relative_to(root).parts[0])
-                    protected.update((top, top + '.!qB'))
-        leases = root / '.qbp-inflight'
-        pending = set()
+        stage, stats = _scan_context.get() or ('scan', _scan_stats())
+        return _ProtectionScan(cls, root, stage, stats).run(now)
+
+    def _snapshot(self, root, now, stage, result):
+        # 保留两参数入口，复核阶段和统计仅在本次调用中可见。
+        token = _scan_context.set((stage, result['scan_stats']))
         try:
-            if leases.is_symlink():
-                raise ValueError('租约目录为符号链接')
-            for lease in leases.iterdir() if os.path.lexists(leases) else []:
-                if lease.suffix != '.json':
-                    continue
-                if not lease.is_file() or lease.is_symlink():
-                    complete = False
-                    continue
-                try:
-                    data = json.loads(lease.read_text(encoding='utf-8'))
-                    age = now - float(data['ts'])
-                    tops = data['tops']
-                    if (not 0 <= age < now or not isinstance(tops, list) or not tops
-                            or any(not isinstance(top, str) or top in ('', '.', '..') or '/' in top for top in tops)):
-                        raise ValueError('租约格式错误')
-                    if age < 900:
-                        pending.add(data.get('hash') or lease.stem)
-                        if data.get('new_hash'):
-                            pending.add(data['new_hash'])
-                        for top in tops:
-                            protect(root / top)
-                except (OSError, ValueError, KeyError, TypeError):
-                    complete = False
-        except (OSError, ValueError):
-            complete = False
-        try:
-            helper = DownloaderHelper()
-            services = helper.get_services() or {}
-            configs = {key for key, cfg in (helper.get_configs() or {}).items() if cls._field(cfg, 'enabled', True)}
-            if not configs or not services or configs - set(services):
-                complete = False
-            for name, service in services.items():
-                try:
-                    instance = service.instance
-                    if not instance or instance.is_inactive():
-                        raise RuntimeError('下载器未连接')
-                    torrents, error = instance.get_torrents()
-                    if error or torrents is None:
-                        raise RuntimeError('未取得全量种子列表')
-                    transmission = str(service.type).lower().endswith('transmission')
-                    temporary = None
-                    if not transmission:
-                        prefs = instance.qbc.app_preferences()
-                        if prefs.get('temp_path_enabled'):
-                            temporary = prefs.get('temp_path')
-                            if not temporary or not os.path.isabs(temporary):
-                                complete = False
-                    for torrent in torrents:
-                        fields = getattr(torrent, 'fields', torrent) if transmission else torrent
-                        def field(key):
-                            return cls._field(fields, key, cls._field(torrent, key))
-                        torrent_hash = field('hash') or field('hashString') or field('hash_string')
-                        save = field('save_path') or field('downloadDir') or field('download_dir')
-                        content = field('content_path')
-                        roots = {Path(value) for value in (save, temporary, field('temp_path'), field('download_path')) if value}
-                        if not save or not torrent_hash or not all(path.is_absolute() for path in roots):
-                            complete = False
-                            continue
-                        payload = bool(content and Path(content).resolve() not in {path.resolve() for path in roots})
-                        if payload:
-                            protect(content)
-                        for directory in roots:
-                            if root in directory.parents:
-                                protect(directory)
-                            if field('name'):
-                                protect(directory / field('name'))
-                        if transmission:
-                            files = field('files')
-                            if callable(files):
-                                files = files()
-                            if not files and hasattr(instance, 'get_files'):
-                                files = instance.get_files(tid=torrent_hash)
-                            if isinstance(files, dict):
-                                files = files.values()
-                        else:
-                            files = instance.qbc.torrents_files(torrent_hash=torrent_hash)
-                        if files is None or isinstance(files, (str, bytes, dict)):
-                            complete = False
-                            continue
-                        files = list(files)
-                        if not files:
-                            counts = (field('downloaded'), field('completed'))
-                            if (transmission or str(field('state')).lower() != 'metadl' or payload
-                                    or torrent_hash in pending or field('replacement_pending') or field('partfile_pending')
-                                    or not all(type(value) in (int, float) and value == 0 for value in counts)):
-                                complete = False
-                        for file in files:
-                            relative = (cls._field(file, 'name') or '').replace('\\', '/')
-                            if not Path(relative).parts or Path(relative).is_absolute() or '..' in Path(relative).parts:
-                                complete = False
-                                continue
-                            for directory in roots:
-                                protect(directory / relative)
-                except Exception as error:
-                    complete = False
-                    logger.warning(f'查询下载器 {name} 失败: {error}')
-        except Exception as error:
-            complete = False
-            logger.warning(f'读取下载器配置失败: {error}')
-        return protected, complete
+            protected, complete = self._protected_downloads(root, now)
+            if not complete:
+                result['complete'] = False
+            return protected, complete
+        finally:
+            _scan_context.reset(token)
 
     @staticmethod
     def _timestamp(value):
@@ -806,7 +715,7 @@ class DownloadResidueCleaner(_PluginBase):
                 self._receipts_cache = (rkey, loaded, index)
             _, data, index = self._receipts_cache
             sample = self._timestamp(data.get('sampled_at') or data.get('generated_at'))
-            if not 0 <= time.time() - sample <= 90 or data.get('complete', True) is not True:
+            if not 0 <= time.time() - sample <= 90 or data.get('complete') is not True:
                 return False
             dest = self._field(latest, 'dest_fileitem') or {}
             if isinstance(dest, str):
@@ -874,16 +783,16 @@ class DownloadResidueCleaner(_PluginBase):
     def _protected(cls, path, names):
         return path.name in names or cls._alias(path.name) in names
 
-    def _quarantine(self, root, child, fingerprint, kind, now):
+    def _quarantine(self, root, child, fingerprint, kind, now, result):
         folder = self._quarantine_root(root, create=True)
         target = folder / f'{int(now * 1000000)}_{child.name}'
         manifest = folder / (target.name + '.manifest.json')
-        protected, complete = self._protected_downloads(root, time.time())
+        protected, complete = self._snapshot(root, time.time(), 'quarantine', result)
         if not complete or self._protected(child, protected) or os.path.lexists(target):
             return False
         files, _, current = self.__walk(child)
         if (not current or current != fingerprint or not self._subtitles_safe(child, child, files)
-                or child.lstat().st_dev != folder.lstat().st_dev):
+                or child.lstat().st_dev != folder.lstat().st_dev or self._open_handles(child, current)):
             return False
         with manifest.open('x', encoding='utf-8') as stream:
             json.dump({'source': child.name, 'target': target.name, 'ts': now, 'kind': kind,
@@ -949,7 +858,7 @@ class DownloadResidueCleaner(_PluginBase):
                     continue
                 original = root / name
                 directory = folder / target
-                protected, complete = self._protected_downloads(root, time.time())
+                protected, complete = self._snapshot(root, time.time(), 'settle', result)
                 if (not complete or self._protected(original, protected) or os.path.lexists(original)
                         or os.path.lexists(root / self._alias(name)) or os.path.lexists(root / (name + '.!qB'))):
                     result['skipped_protected'] += 1
@@ -960,22 +869,27 @@ class DownloadResidueCleaner(_PluginBase):
                     result['skipped_protected'] += 1
                     continue
                 categories, blocked = self.__categorize(files, now, self._temp_age_minutes * 60)
-                if (blocked or not self.__resolve_kind(categories, files)[1]
+                kind, enabled = self.__resolve_kind(categories, files)
+                if blocked or not enabled or not self._subtitles_safe(original, directory, files):
+                    result['skipped_protected'] += 1
+                    continue
+                protected, complete = self._snapshot(root, time.time(), 'purge', result)
+                if (not complete or self._protected(original, protected) or os.path.lexists(original)
+                        or os.path.lexists(root / self._alias(name)) or os.path.lexists(root / (name + '.!qB'))
+                        or self.__walk(directory)[2] != fingerprint or self._open_handles(directory, fingerprint)
                         or not self._subtitles_safe(original, directory, files)):
                     result['skipped_protected'] += 1
                     continue
+                size = sum(size for _, size, _ in files)
                 if dry_run:
                     result['would_purge'] += 1
-                    continue
-                protected, complete = self._protected_downloads(root, time.time())
-                if (not complete or self._protected(original, protected) or os.path.lexists(original)
-                        or os.path.lexists(root / self._alias(name)) or os.path.lexists(root / (name + '.!qB'))
-                        or self.__walk(directory)[2] != fingerprint or self._open_handles(directory, fingerprint)):
-                    result['skipped_protected'] += 1
+                    result['would_purge_items'].append({
+                        'path': str(original), 'kind': kind, 'files': len(files), 'bytes': size,
+                    })
                     continue
                 self._purge_files(directory, fingerprint)
                 manifest.unlink()
-                result['freed_bytes'] += sum(size for _, size, _ in files)
+                result['freed_bytes'] += size
                 result['purged'] += 1
                 logger.info(f'隔离观察结束，已清算 {original}')
             except (OSError, ValueError, KeyError, TypeError, OverflowError) as error:
@@ -987,6 +901,9 @@ class DownloadResidueCleaner(_PluginBase):
         result = {
             "root": str(root),
             "dry_run": dry_run,
+            "complete": True,
+            "scan_stats": _scan_stats(),
+            "would_purge_items": [],
             "scanned": 0,
             "empty_scanned": 0,
             "empty_removed": 0,
@@ -1008,6 +925,7 @@ class DownloadResidueCleaner(_PluginBase):
         }
 
         if not root.is_dir():
+            result['complete'] = False
             msg = f"下载目录不存在或不是目录：{root}"
             logger.warning(msg)
             result["errors"].append(msg)
@@ -1017,20 +935,20 @@ class DownloadResidueCleaner(_PluginBase):
         try:
             self._settle_quarantine(root, now, dry_run, result)
         except OSError as error:
+            result['complete'] = False
             result['errors'].append(f'隔离目录不可用: {error}')
             result['failed'] += 1
             return result
-        protected, complete = self._protected_downloads(root, now)
+        protected, complete = self._snapshot(root, time.time(), 'scan', result)
         previous = self.get_data('orphan_qb_seen') or {}
         seen = {}
-        if not complete and not dry_run:
-            logger.warning("下载器或租约状态未能完整核实，本轮仅清理纯空目录")
         min_age_seconds = self._min_age_minutes * 60
         temp_age_seconds = self._temp_age_minutes * 60
 
         try:
             children = sorted(root.iterdir(), key=lambda p: p.name.lower())
         except OSError as e:
+            result['complete'] = False
             msg = f"读取下载目录失败：{root} - {e}"
             logger.error(msg)
             result["errors"].append(msg)
@@ -1115,7 +1033,7 @@ class DownloadResidueCleaner(_PluginBase):
                 continue
 
             try:
-                if not self._quarantine(root, child, fingerprint, kind, now):
+                if not self._quarantine(root, child, fingerprint, kind, now, result):
                     result['skipped_protected'] += 1
                     result['kinds'][kind] -= 1
                     continue
@@ -1402,3 +1320,377 @@ class DownloadResidueCleaner(_PluginBase):
             except Exception as e:
                 logger.warning(f"停止下载残留目录清理调度器失败：{e}")
             self._scheduler = None
+
+
+def _scan_stats():
+    return dict(torrents_scanned=0, metadata_backoff=0, vanished=0, added_scanned=0, changed_rescanned=0)
+
+
+def _finite_number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _valid_component(value):
+    return (isinstance(value, str) and value not in ('', '.', '..')
+            and '/' not in value and '\\' not in value and '\x00' not in value)
+
+
+class _ProtectionScan:
+    """同一保护快照的所有下载器共享租约、持久化数据和路径并集。"""
+
+    def __init__(self, plugin, root, stage, stats):
+        self.plugin = plugin
+        self.root = root
+        self.stage = stage
+        self.stats = stats
+        self.protected = set()
+        self.reasons = []
+        self.leased = set()
+        self.pending = {}
+        self.exempt = set()
+        self.metadata_wait = None
+        self.optimizer_available = True
+
+    def fail(self, reason):
+        # 仅记录固定原因，异常文本可能含访问令牌、路径和种子名。
+        if len(self.reasons) < 5:
+            self.reasons.append(reason)
+
+    def protect(self, path):
+        path = Path(path)
+        if not path.is_absolute() or '..' in path.parts:
+            self.fail('保护路径无效')
+            return
+        resolved = path.resolve()
+        if resolved == self.root or resolved in self.root.parents:
+            self.fail('保护路径覆盖根目录')
+            return
+        for candidate in (path, resolved):
+            if self.root in candidate.parents:
+                top = self.plugin._alias(candidate.relative_to(self.root).parts[0])
+                self.protected.update((top, top + '.!qB'))
+
+    def _read_optimizer(self, key):
+        try:
+            from app.db.plugindata_oper import PluginDataOper
+        except ImportError:
+            self.optimizer_available = False
+            if key == 'metadata_wait':
+                self.fail('metadata_wait 不可用')
+            return {}
+        try:
+            data = PluginDataOper().get_data('QbOptimizerPlus', key)
+            if data is None and key != 'metadata_wait':
+                return {}
+            if isinstance(data, Mapping):
+                return data
+            self.fail(f'{key} 格式异常')
+        except Exception:
+            self.fail(f'{key} 读取失败')
+        return {}
+
+    def paused_at(self, name, torrent_hash, added_on):
+        if self.metadata_wait is None:
+            self.metadata_wait = self._read_optimizer('metadata_wait')
+        entries = self.metadata_wait.get(name)
+        if not isinstance(entries, Mapping):
+            return False
+        entry = entries.get(torrent_hash)
+        return (isinstance(entry, Mapping) and entry.get('paused') is True
+                and _finite_number(entry.get('added_on')) and entry['added_on'] == added_on)
+
+    def _protect_pending_path(self, path):
+        if (not path.is_relative_to(self.root) or '..' in path.parts
+                or not path.resolve().is_relative_to(self.root)):
+            raise ValueError
+        if path != self.root:
+            self.protect(path)
+
+    def _pending_entry(self, name, torrent_hash, entry):
+        if not _valid_component(torrent_hash) or not isinstance(entry, Mapping):
+            raise ValueError
+        if entry.get('downloader', name) != name:
+            raise ValueError
+        if name not in self.pending:
+            return
+        hashes = self.pending[name]
+        hashes.add(torrent_hash)
+        new_hash = entry.get('new_hash')
+        if new_hash is not None:
+            if not _valid_component(new_hash):
+                raise ValueError
+            hashes.add(new_hash)
+        for key in ('tops', 'old_tops'):
+            if key not in entry:
+                continue
+            tops = entry[key]
+            if not isinstance(tops, list) or not tops or not all(map(_valid_component, tops)):
+                raise ValueError
+            for top in tops:
+                self._protect_pending_path(self.root / top)
+        for key in ('save_path', 'old_save_path'):
+            if key in entry:
+                value = entry[key]
+                if not isinstance(value, str) or not value or '\\' in value:
+                    raise ValueError
+                self._protect_pending_path(Path(value))
+
+    def _load_pending(self, key):
+        for owner, entries in self._read_optimizer(key).items():
+            try:
+                if not isinstance(owner, str) or not owner or not isinstance(entries, Mapping):
+                    raise ValueError
+                # 兼容现有 QbOptimizerPlus 按哈希平铺、条目内标记 downloader 的记录。
+                if 'downloader' in entries and not isinstance(entries['downloader'], Mapping):
+                    name = entries['downloader']
+                    if not isinstance(name, str) or not name or owner in self.pending:
+                        raise ValueError
+                    self._pending_entry(name, owner, entries)
+                else:
+                    for torrent_hash, entry in entries.items():
+                        self._pending_entry(owner, torrent_hash, entry)
+            except Exception:
+                self.fail(f'{key} 条目异常')
+
+    def _load_leases(self, now):
+        folder = self.root / '.qbp-inflight'
+        try:
+            if folder.is_symlink():
+                raise ValueError
+            leases = list(folder.iterdir()) if os.path.lexists(folder) else []
+        except (OSError, ValueError):
+            self.fail('租约目录读取失败')
+            return
+        for lease in leases:
+            if lease.suffix != '.json':
+                continue
+            try:
+                if lease.is_symlink() or not lease.is_file():
+                    raise ValueError
+                data = json.loads(lease.read_text(encoding='utf-8'))
+                tops = data['tops']
+                stamp = data['ts']
+                old_hash = data.get('hash', lease.stem)
+                new_hash = data.get('new_hash')
+                if (not _finite_number(stamp) or not 0 < stamp <= now or not _valid_component(old_hash)
+                        or (new_hash is not None and not _valid_component(new_hash))
+                        or not isinstance(tops, list) or not tops or not all(map(_valid_component, tops))):
+                    raise ValueError
+                if now - stamp < 900:
+                    self.leased.add(old_hash)
+                    if new_hash:
+                        self.leased.add(new_hash)
+                    for top in tops:
+                        self._protect_pending_path(self.root / top)
+            except Exception:
+                self.fail('租约条目异常')
+
+    def _refresh_pending(self):
+        # 每阶段各读一次，尾核验刷新两个 pending 表并保留初扫保护。
+        for key in ('replacement_pending', 'partfile_pending'):
+            self._load_pending(key)
+        for hashes in self.pending.values():
+            hashes.update(self.leased)
+        if any(key in self.pending[name] for name, key in self.exempt):
+            self.fail('空文件种子进入 pending')
+
+    def run(self, now):
+        try:
+            self._load_leases(now)
+            helper = DownloaderHelper()
+            services = helper.get_services() or {}
+            self.pending = {name: set() for name in services}
+            self._refresh_pending()
+            configs = {key for key, cfg in (helper.get_configs() or {}).items()
+                       if self.plugin._field(cfg, 'enabled', True)}
+            if not configs or not services or configs - set(services):
+                self.fail('下载器配置不完整')
+            rechecks = []
+            for name, service in services.items():
+                try:
+                    downloader = _DownloaderScan(self, name, service)
+                    downloader.scan()
+                    if self.stage in ('quarantine', 'purge') or downloader.vanished_hashes:
+                        rechecks.append(downloader)
+                except Exception:
+                    self.fail('下载器初扫失败')
+            if rechecks:
+                self._load_leases(time.time())
+                self._refresh_pending()
+                for downloader in rechecks:
+                    try:
+                        downloader.scan(final=True)
+                    except Exception:
+                        self.fail('下载器尾核验失败')
+        except Exception:
+            self.fail('下载器配置或保护数据读取失败')
+        if self.reasons:
+            logger.warning(f"下载保护降级 stage={self.stage} 原因={'，'.join(self.reasons)}")
+        return self.protected, not self.reasons
+
+
+class _DownloaderScan:
+    """保留初扫时的归属字段值，尾核验只查询新增或归属发生变化的文件列表。"""
+
+    def __init__(self, protection, name, service):
+        self.protection = protection
+        self.plugin = protection.plugin
+        self.name = name
+        self.instance = service.instance
+        self.transmission = str(service.type).lower().endswith('transmission')
+        self.temporary = None
+        self.seen_snapshots: Dict[str, tuple] = {}
+        self.vanished_hashes = set()
+        self.vanished_checks = 0
+        self.initial_count = 0
+
+    def scan(self, final=False):
+        if not self.instance or self.instance.is_inactive():
+            self.protection.fail('下载器未连接')
+            return
+        torrents, error = self.instance.get_torrents()
+        if error or not self.plugin._is_sequence_list(torrents):
+            self.protection.fail('种子列表不可用')
+            return
+        if final:
+            if self.initial_count >= 10 and not torrents:
+                self.protection.fail('尾核验种子列表异常清空')
+                return
+        else:
+            self.initial_count = len(torrents)
+            if not self.transmission:
+                prefs = self.instance.qbc.app_preferences()
+                if prefs.get('temp_path_enabled'):
+                    self.temporary = prefs.get('temp_path')
+                    if not self.temporary or not os.path.isabs(self.temporary):
+                        self.protection.fail('临时目录无效')
+        for torrent in torrents:
+            try:
+                self._inspect(torrent, final)
+            except Exception:
+                self.protection.fail('尾核验种子查询失败' if final else '初扫种子查询失败')
+
+    def _inspect(self, torrent, final):
+        fields = getattr(torrent, 'fields', torrent) if self.transmission else torrent
+
+        def field(key, default=None):
+            if fields is torrent:
+                return self.plugin._field(torrent, key, default)
+            return self.plugin._field(fields, key, self.plugin._field(torrent, key, default))
+
+        torrent_hash = field('hash') or field('hashString') or field('hash_string')
+        save = field('save_path') or field('downloadDir') or field('download_dir')
+        if not save or not _valid_component(torrent_hash):
+            self.protection.fail('种子归属字段缺失')
+            return
+        content = field('content_path')
+        state = str(field('state')).lower()
+        state_kind = state if state in ('metadl', 'forcedmetadl', 'stoppeddl', 'pauseddl') else 'other'
+        ownership_snapshot = (field('added_on'), save, content, field('download_path'), field('temp_path'),
+                              field('name'), field('has_metadata'), state_kind)
+        stats = self.protection.stats
+        if final:
+            if torrent_hash in self.vanished_hashes:
+                self.protection.fail('已消失种子重新出现')
+                return
+            previous = self.seen_snapshots.get(torrent_hash)
+            if previous is None:
+                stats['added_scanned'] += 1
+            elif previous[0] != ownership_snapshot[0]:
+                self.protection.fail('同哈希种子重新添加')
+                return
+            elif previous != ownership_snapshot:
+                stats['changed_rescanned'] += 1
+            else:
+                # 即使路径未变，空文件例外仍须满足最新计数和 pending 标记。
+                if (self.name, torrent_hash) in self.protection.exempt:
+                    self._check_empty(torrent_hash, field, state, payload=False)
+                return
+        else:
+            self.seen_snapshots[torrent_hash] = ownership_snapshot
+        stats['torrents_scanned'] += 1
+        roots = {Path(value) for value in (save, self.temporary, field('temp_path'), field('download_path')) if value}
+        if not all(path.is_absolute() and '..' not in path.parts for path in roots):
+            self.protection.fail('种子路径无效')
+            return
+        payload = bool(content and Path(content).resolve() not in {path.resolve() for path in roots})
+        if payload:
+            self.protection.protect(content)
+        for directory in roots:
+            if self.protection.root in directory.parents:
+                self.protection.protect(directory)
+            if field('name'):
+                self.protection.protect(directory / field('name'))
+        if self.transmission:
+            files = field('files')
+            if callable(files):
+                files = files()
+            if not files and hasattr(self.instance, 'get_files'):
+                files = self.instance.get_files(tid=torrent_hash)
+            if isinstance(files, Mapping):
+                files = files.values()
+            if files is None or isinstance(files, (str, bytes)):
+                self.protection.fail('Transmission 文件列表无效')
+                return
+            files = list(files)
+        else:
+            try:
+                files = self.instance.qbc.torrents_files(torrent_hash=torrent_hash)
+            except Exception as exc:
+                if not final and self.plugin._is_not_found_error(exc):
+                    self._verify_vanished(torrent_hash)
+                else:
+                    self.protection.fail('尾核验文件列表查询失败' if final else '文件列表查询失败')
+                return
+        if not self.plugin._is_sequence_list(files):
+            self.protection.fail('文件列表格式无效')
+            return
+        if not files:
+            self._check_empty(torrent_hash, field, state, payload)
+        for file in files:
+            relative = Path((self.plugin._field(file, 'name') or '').replace('\\', '/'))
+            if not relative.parts or relative.is_absolute() or '..' in relative.parts:
+                self.protection.fail('文件相对路径无效')
+                continue
+            for directory in roots:
+                self.protection.protect(directory / relative)
+
+    def _verify_vanished(self, torrent_hash):
+        self.vanished_checks += 1
+        if self.vanished_checks > self.plugin.MAX_VANISHED_PER_SCAN:
+            self.protection.fail('404 复核次数超限')
+            return
+        info = self.instance.qbc.torrents_info(torrent_hashes=torrent_hash)
+        if not self.plugin._is_sequence_list(info) or len(info) != 0:
+            self.protection.fail('404 未确认消失')
+            return
+        self.vanished_hashes.add(torrent_hash)
+        self.protection.stats['vanished'] += 1
+
+    def _check_empty(self, torrent_hash, field, state, payload):
+        paused = state in ('stoppeddl', 'pauseddl')
+        has_metadata = field('has_metadata', False)
+        # 旧环境无法交叉核验 pending 时，已报正容量的强制下载须明确尚无元数据。
+        if (state == 'forcedmetadl' and not self.protection.optimizer_available
+                and field('has_metadata') is None and _finite_number(field('size')) and field('size') > 0):
+            self.protection.fail('强制元数据下载缺少核验证据')
+            return
+        if (self.transmission or payload or torrent_hash in self.protection.pending[self.name]
+                or field('replacement_pending') or field('partfile_pending')
+                or not all(_finite_number(value) and value == 0 for value in (field('downloaded'), field('completed')))
+                or (state not in ('metadl', 'forcedmetadl') and not paused)
+                or (has_metadata is not False and not (paused and has_metadata is None))):
+            self.protection.fail('空文件种子未通过元数据核验')
+            return
+        identity = (self.name, torrent_hash)
+        if paused:
+            size, total, added = field('size'), field('total_size'), field('added_on')
+            if (not _finite_number(size) or size != 0
+                    or (total is not None and (not _finite_number(total) or total not in (-1, 0)))
+                    or not _finite_number(added) or added <= 0
+                    or not self.protection.paused_at(self.name, torrent_hash, added)):
+                self.protection.fail('退避磁力未通过 metadata_wait 核验')
+                return
+            if identity not in self.protection.exempt:
+                self.protection.stats['metadata_backoff'] += 1
+        self.protection.exempt.add(identity)
