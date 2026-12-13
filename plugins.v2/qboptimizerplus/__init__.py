@@ -45,7 +45,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.4"
+    plugin_version = "1.12.5"
     # 插件作者
     plugin_author = "Chilledwatermelon"
     # 作者主页
@@ -146,6 +146,24 @@ class QbOptimizerPlus(_PluginBase):
     # qB 中表示“无限”的 ETA 值
     QB_ETA_INFINITY = 8640000
     PROBE_CACHE_TTL = 6 * 3600
+    BACKLOG_DRAIN_ENTER = 50
+    BACKLOG_DRAIN_EXIT = 35
+    PROBE_BACKLOG_PER_RUN = 8
+    PROBE_BACKLOG_MIN_SECONDS = 12
+    PROBE_BACKLOG_MAX_ITEM_BYTES = 5 * 1024 ** 3
+    PROBE_BACKLOG_BUDGET_BYTES = 5 * 1024 ** 3
+    SLOW_DRAIN_SPEED_MBPS = 0.5
+    SLOW_RECOVER_SPEED_MBPS = 0.8
+    SLOW_MIN_ACTIVE_SECONDS = 1800
+    SLOW_ENTER_ROUNDS = 3
+    SLOW_EXIT_ROUNDS = 2
+    SLOW_BACKLOG_MAX_WAIT_CREDIT = 1.0
+    SLOW_RUNNING_BONUS = 1.05
+    SLOW_RUNNING_MARGIN = 0.10
+    SLOW_BUDGET_SHARE = 0.35
+    SLOW_FAIR_INTERVAL = 6
+    ROUND_TIME_BUDGET_SECONDS = 240
+    _round_deadline = math.inf
     MAX_ADD_STOPPED_ADMIT_PER_RUN = 15
     MAX_ADD_STOPPED_CHECKS = 30
     MAX_METADATA_CHECKS = 20
@@ -195,12 +213,16 @@ class QbOptimizerPlus(_PluginBase):
         self._qb_add_stopped = False
         self._mp_sources = {}
         self._new_starts = 0
+        self._lightweight_starts = 0
+        self._probe_ownership_dirty = False
         self._checked_new = set()
         self._history_checks = set()
         self._window_records = {}
         self._attempted_starts = set()
         self._uncertain_start = False
         self._backoff_table = None
+        self._schedule_tables = {}
+        self._tracker_fallback = set()
 
     def init_plugin(self, config: dict = None):
         logger.info(f"【QB种子优化】开始初始化 QbOptimizerPlus {self.plugin_version}")
@@ -696,7 +718,28 @@ class QbOptimizerPlus(_PluginBase):
                 return
             self._optimize_torrents_locked()
 
+    def _schedule_entries(self, key):
+        if key not in self._schedule_tables:
+            self._schedule_tables[key] = self.get_data(key) or {}
+        return self._schedule_tables[key].setdefault(self._current_downloader, {})
+
+    def _save_schedule_entries(self, key):
+        if self.save_data(key, self._schedule_tables[key]) is False:
+            raise RuntimeError(f'保存调度状态失败 {key}')
+        if key == 'probe_paused':
+            self._probe_ownership_dirty = False
+
+    @staticmethod
+    def _unfinished_pause(torrent):
+        return (str(getattr(torrent, 'state', '')).lower() in ('stoppeddl', 'pauseddl')
+                and getattr(torrent, 'progress', 1) < 1)
+
+    def _probe_owned(self, torrent):
+        entry = self._schedule_entries('probe_paused').get(torrent.hash)
+        return bool(entry and entry.get('added_on') == torrent.added_on and self._unfinished_pause(torrent))
+
     def _prune_downloader_state(self, downloader_name, torrents):
+        self._schedule_tables.clear()
         known = dict(self.get_data('downloader_hashes') or {})
         current = {torrent.hash for torrent in torrents}
         current.update(torrent_hash for torrent_hash, metadata in (self.get_data('partfile_pending') or {}).items()
@@ -705,7 +748,10 @@ class QbOptimizerPlus(_PluginBase):
                   if name != downloader_name for torrent_hash in hashes}
         added = {t.hash: getattr(t, 'added_on', 0) for t in torrents}
         rebuilt = self.get_data('partfile_rebuilt') or {}
-        for key in ('recovery_state_v2', 'file_upload_guard', 'metadata_wait', 'oversize_state', 'add_stopped_backoff'):
+        paused = {t.hash for t in torrents if self._unfinished_pause(t)}
+        now = time.time()
+        for key in ('recovery_state_v2', 'file_upload_guard', 'metadata_wait', 'oversize_state', 'add_stopped_backoff',
+                    'probe_paused', 'probe_pause_pending', 'probed_seeders', 'probe_speed_meta', 'slow_backlog_state'):
             data = self.get_data(key) or {}
             entries = data.get(downloader_name, {})
             kept = {}
@@ -718,10 +764,23 @@ class QbOptimizerPlus(_PluginBase):
                     value = dict(value)
                     self._clear_guard_pause(value)
                     value['added_on'] = added[h]
-                if key == 'add_stopped_backoff' and value.get('until', 0) <= time.time():
+                if key == 'add_stopped_backoff' and value.get('until', 0) <= now:
+                    continue
+                if key == 'probe_paused' and h not in paused:
+                    continue
+                if key == 'probe_pause_pending' and now - value.get('ts', 0) >= self.GUARD_PAUSE_PENDING_TTL:
+                    continue
+                if key in ('probed_seeders', 'probe_speed_meta') and now - value.get('ts', 0) >= self.PROBE_CACHE_TTL:
                     continue
                 kept[h] = value
             if kept != entries:
+                if key == 'probe_speed_meta':
+                    # 兼容初测值也曾写入 speed_ema 的数据，避免过期的零值永久阻止重测。
+                    ema = self.get_data('speed_ema') or {}
+                    expired = {h for h in entries.keys() - kept.keys() - shared
+                               if h in ema and ema[h] == entries[h].get('speed')}
+                    if expired:
+                        self.save_data('speed_ema', {h: v for h, v in ema.items() if h not in expired})
                 data[downloader_name] = kept
                 self.save_data(key, data)
         owners = self.get_data('threshold_paused_owners') or {}
@@ -744,6 +803,7 @@ class QbOptimizerPlus(_PluginBase):
         self._backoff_table = None
 
     def _optimize_torrents_locked(self):
+        self._round_deadline = time.monotonic() + self.ROUND_TIME_BUDGET_SECONDS
         logger.info("【QB种子优化】开始执行种子优化任务...")
         logger.info(f"【QB种子优化】配置的下载器: {self._downloaders}")
         
@@ -791,8 +851,9 @@ class QbOptimizerPlus(_PluginBase):
                     continue
 
                 self._ownership_torrents = list(all_ownership_torrents)
-                self._cache_mp_sources(self._ownership_torrents)
                 self._prune_downloader_state(downloader_name, self._ownership_torrents)
+                self._recheck_probe_paused(self._ownership_torrents)
+                self._cache_mp_sources(self._ownership_torrents)
                 self._recheck_upload_guard_paused(downloader_obj, self._ownership_torrents)
                 self._apply_spool_guard(downloader_obj, self._ownership_torrents)
                 self._schedule_metadata(downloader_obj, self._ownership_torrents)
@@ -805,6 +866,7 @@ class QbOptimizerPlus(_PluginBase):
                 logger.info(f"【QB种子优化】{downloader_name} qB总计 {total} 个（可操作 {len(all_torrents)}，"
                             f"添加即停止待调度 {schedulable - len(all_torrents)}，受保护/排除 {total - schedulable}）")
                 if not schedulable:
+                    self._backlog_mode(0)
                     total_moved_removed += self._clean_moved_shells(downloader_obj)
                     logger.info(f"【QB种子优化】下载器:{downloader_name}没有可操作种子")
                     if self._ownership_torrents and not emergency_low_disk:
@@ -1122,7 +1184,9 @@ class QbOptimizerPlus(_PluginBase):
             return 0
         if not any((getattr(torrent, 'state', '') or '').lower() == 'queueddl' for torrent in torrents):
             return 0
-        deadline = time.monotonic() + self.PRIORITY_SECONDS
+        deadline = min(self._round_deadline, time.monotonic() + self.PRIORITY_SECONDS)
+        if time.monotonic() >= deadline:
+            return 0
             
         logger.info(f"【功能3-综合评分】检查条件: 最低综合评分阈值={self._min_score_threshold}")
 
@@ -1327,6 +1391,9 @@ class QbOptimizerPlus(_PluginBase):
             return
         if deadline is None:
             deadline = time.monotonic() + self.PRIORITY_SECONDS
+        deadline = min(deadline, self._round_deadline)
+        if time.monotonic() >= deadline:
+            return
         prefix = "【功能3-排队探测】"
         cache = self._load_probe_cache()
         now = int(time.time())
@@ -1351,6 +1418,8 @@ class QbOptimizerPlus(_PluginBase):
             eligible = []
             claimed = set()
             for torrent in batch:
+                if time.monotonic() >= deadline:
+                    break
                 self._get_torrent_files(downloader_obj, torrent.hash)
                 paths = self._schedule_paths(torrent)
                 occupied = self._occupied_paths(downloader_obj, self._ownership_torrents, torrent.hash)
@@ -1430,6 +1499,7 @@ class QbOptimizerPlus(_PluginBase):
     def _poll_tracker_seeders(self, downloader_obj, hashes: List[str], deadline=math.inf) -> Dict[str, Optional[int]]:
         """轮询直到 tracker 返回做种数或超时。tracker 正常但不提供统计时，退回使用刷新后的 num_complete"""
         results: Dict[str, Optional[int]] = {h: None for h in hashes}
+        self._tracker_fallback.clear()
         working_without_stats = set()
         pending = set(hashes)
         deadline = min(deadline, time.monotonic() + max(self._probe_wait_seconds, 5))
@@ -1451,6 +1521,7 @@ class QbOptimizerPlus(_PluginBase):
             refreshed, error = downloader_obj.get_torrents(ids=list(working_without_stats))
             if not error:
                 for torrent in refreshed or []:
+                    self._tracker_fallback.add(torrent.hash)
                     results[torrent.hash] = self._get_seeder_count(torrent)
         return results
 
@@ -1579,9 +1650,9 @@ class QbOptimizerPlus(_PluginBase):
             blocked.update(self._recovering_hashes)
         paused = set(self._threshold_paused_hashes() or [])
         return [torrent for torrent in torrents if torrent.hash not in blocked
-                and (not self._is_paused_state(torrent) or torrent.hash in paused
+                and (not self._is_paused_state(torrent) or (torrent.hash in paused and not self._probe_owned(torrent))
                      or self._field(torrent, 'progress') == 1
-                     or include_add_stopped and self._is_add_stopped_new(torrent))
+                     or include_add_stopped and (self._probe_owned(torrent) or self._is_add_stopped_new(torrent)))
                 and str(getattr(torrent, 'state', '')).lower() not in ('metadl', 'forcedmetadl')]
 
     @staticmethod
@@ -4051,7 +4122,7 @@ class QbOptimizerPlus(_PluginBase):
         return self._spool_frozen or self._spool_admit_bytes <= 0
 
     def _start_guarded(self, downloader_obj, torrent, weight=None, metadata=False, *,
-                       disk_available=None, occupied=None, paused_by_plugin=None):
+                       disk_available=None, occupied=None, paused_by_plugin=None, probing=False, deadline=math.inf):
         key = torrent.hash
         self._last_start_status = 'rejected'
         self._last_start_reason = 'guard'
@@ -4062,7 +4133,12 @@ class QbOptimizerPlus(_PluginBase):
                 or key in self._removed_hashes or key in self._pending_hashes()
                 or self._spool_blocked() or self._spool_thaw_slots == 0):
             return False
+        probe_owned = self._probe_owned(torrent)
+        new_start = not metadata and key not in (paused_by_plugin or ()) and (
+            probe_owned or self._is_add_stopped_new(torrent))
         own = self._occupied_cache.get(key, (None, set()))[1]
+        if probe_owned and not own:
+            own = self._owner_paths(downloader_obj, torrent)
         if not metadata:
             # 超预算季包在预筛已查询历史。启动时重新取 qB 快照并复核本地文件、目标和回执。
             prefetched = self._window_records.pop(key, None)
@@ -4088,7 +4164,8 @@ class QbOptimizerPlus(_PluginBase):
             if not info or not math.isfinite(info[0]) or info[0] <= 0:
                 self._last_start_reason = 'all_moved' if guard['moved'] else 'no_demand'
                 return False
-            weight = self._effective_download_weight(downloader_obj, torrent, info, paused_by_plugin or set())
+            weight = info[0] if probing else self._effective_download_weight(
+                downloader_obj, torrent, info, paused_by_plugin or set())
             if disk_available is None:
                 free = self._get_free_space_gb(downloader_obj)
                 if free is None or not math.isfinite(free):
@@ -4103,6 +4180,11 @@ class QbOptimizerPlus(_PluginBase):
             others.update(occupied - own)
         if (not paths and not metadata) or self._overlap(paths, others):
             self._last_start_reason = 'path_conflict'
+            return False
+        if probing and self._spool_thaw_slots is not None:
+            return False
+        if time.monotonic() >= deadline:
+            self._last_start_reason = 'deadline'
             return False
         try:
             accepted = downloader_obj.start_torrents(ids=[key])
@@ -4128,9 +4210,12 @@ class QbOptimizerPlus(_PluginBase):
         self._occupied_cache.pop(key, None)
         if occupied is not None:
             occupied.update(paths)
-        if not metadata and self._is_add_stopped_new(torrent) and key not in (paused_by_plugin or ()):
+        if new_start:
             self._new_starts += 1
         self._spool_reserved += weight or 0
+        if probe_owned and accepted:
+            self._schedule_entries('probe_paused').pop(key, None)
+            self._probe_ownership_dirty = True
         return bool(accepted)
 
     def _apply_spool_guard(self, downloader_obj, torrents):
@@ -4315,7 +4400,11 @@ class QbOptimizerPlus(_PluginBase):
         finally:
             try:
                 self._save_threshold_paused(paused_by_plugin, torrents)
-                self.save_data('speed_ema', speed_ema)
+                if self._probe_ownership_dirty:
+                    self._save_schedule_entries('probe_paused')
+                # 试速初值仅持久化在按下载器和添加时间隔离的记录中。
+                initial = self._schedule_entries('probe_speed_meta')
+                self.save_data('speed_ema', {h: speed for h, speed in speed_ema.items() if h not in initial})
                 self.save_data('wait_credit', wait_credit)
                 self.save_data('oversize_notified', sorted(oversize_notified))
             except Exception as e:
@@ -4377,7 +4466,7 @@ class QbOptimizerPlus(_PluginBase):
 
     def _cache_mp_sources(self, torrents):
         hashes = [t.hash for t in torrents if t.hash and t.hash not in self._mp_sources
-                  and self._add_stopped_candidate(t) and not self._mp_tagged(t)]
+                  and self._add_stopped_candidate(t) and not self._mp_tagged(t) and not self._probe_owned(t)]
         if not hashes:
             return
         self._mp_sources.update(dict.fromkeys(hashes, False))
@@ -4452,7 +4541,7 @@ class QbOptimizerPlus(_PluginBase):
     def _effective_download_weight(self, downloader_obj, torrent, info, paused_by_plugin):
         remaining, largest, count, resident, _ = info
         state = torrent.state.lower()
-        new = self._is_add_stopped_new(torrent)
+        new = self._probe_owned(torrent) or self._is_add_stopped_new(torrent)
         if new and torrent.hash not in self._evidence_cache:
             return remaining
         eligible = state in ('downloading', 'stalleddl', 'forceddl', 'queueddl') or (
@@ -4477,6 +4566,15 @@ class QbOptimizerPlus(_PluginBase):
         if not active and state in ('pauseddl', 'stoppeddl'):
             # 初次接管队列不能逐条查询文件。具体路径已有数据时仍按本地文件核验。
             content = getattr(torrent, 'content_path', '')
+            if self._probe_owned(torrent):
+                paths = self._schedule_paths(torrent)
+                top = self._alias(os.path.basename(content) if content else getattr(torrent, 'name', ''))
+                if self._safe_relative(top):
+                    paths.update(os.path.join(root, top) for root in self._roots(torrent))
+                if (any(getattr(torrent, field, 0) for field in ('downloaded', 'completed', 'progress'))
+                        or any(os.path.lexists(p) or os.path.lexists(p + '.!qB') for p in paths)):
+                    return paths or self._roots(torrent)
+                return set()
             if (self._first_int_attr(torrent, ['size']) <= 0 and not getattr(torrent, 'downloaded', 0)
                     and not getattr(torrent, 'completed', 0) and not getattr(torrent, 'progress', 0)):
                 return set()
@@ -4514,7 +4612,7 @@ class QbOptimizerPlus(_PluginBase):
         return occupied
 
     def _other_paths(self, downloader_obj, torrent, occupied):
-        if self._occupied_cache.get(torrent.hash, (None, set()))[1]:
+        if self._probe_owned(torrent) or self._occupied_cache.get(torrent.hash, (None, set()))[1]:
             return self._occupied_paths(downloader_obj, self._ownership_torrents, exclude_hash=torrent.hash)
         return occupied
 
@@ -4552,7 +4650,74 @@ class QbOptimizerPlus(_PluginBase):
             self._defer_new(torrent, 'history')
         return None
 
-    def _new_window(self, downloader_obj, candidates, wait_credit, occupied, budget, quota):
+    def _backlog_mode(self, count):
+        name = self._current_downloader
+        modes = self.get_data('backlog_drain_state') or {}
+        active = count >= self.BACKLOG_DRAIN_ENTER or (
+            modes.get(name, False) and count > self.BACKLOG_DRAIN_EXIT)
+        if modes.get(name) != active:
+            modes[name] = active
+            self.save_data('backlog_drain_state', modes)
+        counters = self.get_data('slow_fair_counter') or {}
+        self._fair_round = (counters.get(name, 0) + 1) if active else 0
+        if counters.get(name, 0) != self._fair_round:
+            counters[name] = self._fair_round
+            self.save_data('slow_fair_counter', counters)
+        logger.info(f'【下载调度】{name} 高积压快清{"开启" if active else "关闭"}，待调度 {count} 个')
+        return active
+
+    def _probe_sample(self, table, torrent):
+        entry = self._schedule_entries(table).get(torrent.hash)
+        if (entry and entry.get('added_on') == torrent.added_on
+                and 0 <= time.time() - entry['ts'] < self.PROBE_CACHE_TTL):
+            return entry
+        return {}
+
+    def _schedule_seeders(self, torrent):
+        cached = self._probe_sample('probed_seeders', torrent)
+        return max(0, self._get_seeder_count(torrent), cached.get('seeders', 0))
+
+    @staticmethod
+    def _seeder_bonus(seeders):
+        return min(math.log1p(max(0, seeders)) * 0.8, 4.0)
+
+    def _candidate_size(self, torrent):
+        if self._probe_owned(torrent):
+            return self._first_int_attr(torrent, ['amount_left', 'size'])
+        return self._first_int_attr(torrent, ['size', 'amount_left'])
+
+    def _backlog_order(self, candidates, budget, quota, alerts):
+        cutoff = time.time() - self._new_first_hours * 3600
+
+        def rank(torrent):
+            key = torrent.hash
+            size = self._candidate_size(torrent)
+            if size > budget:
+                return (3, alerts.get(key, {}).get('ts') or 0, key)
+            cached = self._probe_sample('probed_seeders', torrent)
+            speed = self._probe_sample('probe_speed_meta', torrent).get('speed', 0)
+            if speed <= 0 and cached.get('source') == 'tracker' and cached.get('seeders') == 0:
+                return (2, size, key)
+            seeds = self._schedule_seeders(torrent)
+            if speed > 0 or cached.get('seeders', 0) > 0 or (self._probe_owned(torrent) and seeds > 0):
+                return (0, -speed - self._seeder_bonus(seeds), size, key)
+            fresh = self._new_first_hours > 0 and torrent.added_on >= cutoff
+            return (1, size > self.PROBE_BACKLOG_MAX_ITEM_BYTES, not fresh,
+                    -torrent.added_on if fresh else 0, key)
+
+        ranks = {t.hash: rank(t) for t in candidates}
+        ordered = sorted(candidates, key=lambda t: ranks[t.hash])
+        # 只在窗口确实拥挤时给最早入队的普通候选留位，同龄任务沿用稳定顺序。
+        if len(ordered) > quota and quota > 2:
+            split = quota - 2
+            waiting = [t for t in ordered[split:] if ranks[t.hash][0] == 1 and not self._deferred(t)
+                       and t.hash not in self._checked_new and t.hash not in self._attempted_starts]
+            oldest = sorted(waiting, key=lambda t: (t.added_on, t.hash))[:2]
+            reserved = {t.hash for t in oldest}
+            ordered = ordered[:split] + oldest + [t for t in ordered[split:] if t.hash not in reserved]
+        return ordered
+
+    def _new_window(self, downloader_obj, candidates, wait_credit, occupied, budget, quota, backlog_drain=False):
         selected, oversize, measured = [], [], set()
         checks = 0
         if budget <= 0 or quota <= 0:
@@ -4561,12 +4726,25 @@ class QbOptimizerPlus(_PluginBase):
         guards = (self.get_data('file_upload_guard') or {}).get(self._current_downloader, {})
         legacy = self.get_data('moved_files_handled') or {}
         alerts = (self.get_data('oversize_state') or {}).get(self._current_downloader, {})
-        candidates.sort(key=lambda t: (-(wait_credit.get(t.hash) or {}).get('credit', 0),
-                                       alerts.get(t.hash, {}).get('ts') or 0,
-                                       self._first_int_attr(t, ['added_on']), t.hash))
+        if backlog_drain:
+            candidates = self._backlog_order(candidates, budget, quota, alerts)
+        else:
+            candidates.sort(key=lambda t: (-(wait_credit.get(t.hash) or {}).get('credit', 0),
+                                           alerts.get(t.hash, {}).get('ts') or 0,
+                                           self._first_int_attr(t, ['added_on']), t.hash))
         for torrent in candidates:
             key = torrent.hash
             if key in self._checked_new or key in self._attempted_starts or self._deferred(torrent):
+                continue
+            size = self._candidate_size(torrent)
+            if size <= budget and (len(selected) >= quota or len(self._checked_new) >= self.MAX_ADD_STOPPED_CHECKS):
+                continue
+            entry = guards.get(key, {})
+            history = (entry.get('prior_moved') or entry.get('skipped') or entry.get('guard_paused')
+                       or 'CONFIRMED' in entry.get('states', {}).values() or key in legacy
+                       or key in self._recovering_hashes)
+            if (backlog_drain and size > budget and not history and len(oversize) >= self.MAX_ADD_STOPPED_CHECKS
+                    and (len(self._history_checks) >= self.MAX_ADD_STOPPED_CHECKS or not self._content_directory(torrent))):
                 continue
             paths = self._schedule_paths(torrent)
             if self._overlap(paths, claimed):
@@ -4578,16 +4756,11 @@ class QbOptimizerPlus(_PluginBase):
                     checks += 1
                     self._defer_new(torrent, 'path_conflict')
                 continue
-            size = self._first_int_attr(torrent, ['size', 'amount_left'])
-            entry = guards.get(key, {})
-            history = (entry.get('prior_moved') or entry.get('skipped') or entry.get('guard_paused')
-                       or 'CONFIRMED' in entry.get('states', {}).values() or key in legacy
-                       or key in self._recovering_hashes)
             records = None
             if size > budget and not history:
                 records = self._oversize_pack_records(torrent)
                 if not records:
-                    if not self._deferred(torrent) and len(oversize) < self.MAX_ADD_STOPPED_CHECKS:
+                    if not self._deferred(torrent):
                         oversize.append((torrent, size))
                     continue
             if len(selected) >= quota or len(self._checked_new) >= self.MAX_ADD_STOPPED_CHECKS:
@@ -4692,6 +4865,67 @@ class QbOptimizerPlus(_PluginBase):
                 remaining -= weight
         return chosen
 
+    def _sample_slow(self, torrent, current):
+        entries = self._schedule_entries('slow_backlog_state')
+        entry = entries.get(torrent.hash, {})
+        if entry.get('added_on') != torrent.added_on:
+            entry = dict(added_on=torrent.added_on, slow_streak=0, fast_streak=0, confirmed_slow=False)
+        if current is not None and self._first_int_attr(torrent, ['time_active']) >= self.SLOW_MIN_ACTIVE_SECONDS:
+            entry['slow_streak'] = entry['slow_streak'] + 1 if current < self.SLOW_DRAIN_SPEED_MBPS else 0
+            entry['fast_streak'] = entry['fast_streak'] + 1 if current >= self.SLOW_RECOVER_SPEED_MBPS else 0
+            if entry['slow_streak'] >= self.SLOW_ENTER_ROUNDS:
+                entry['confirmed_slow'] = True
+            elif entry['fast_streak'] >= self.SLOW_EXIT_ROUNDS:
+                entry['confirmed_slow'] = False
+            entries[torrent.hash] = entry
+        return entry['confirmed_slow']
+
+    def _probe_allowed(self):
+        return (time.monotonic() < self._round_deadline and not self._uncertain_start
+                and not self._emergency_low_disk and not self._spool_blocked() and self._spool_thaw_slots is None)
+
+    def _drain_select(self, items, budget, forced, slow, blocked, wait_credit, switch_ts, probe_candidates,
+                      new_hashes, waiting_slow):
+        """先锁定冲刺、冷却和公平轮转，再依次放行普通任务、慢种和回填。"""
+        weights = {key: weight for key, weight, _ in items}
+        chosen = set(forced)
+
+        def remaining():
+            return max(0, budget - sum(weights[h] for h in chosen))
+
+        if self._fair_round % self.SLOW_FAIR_INTERVAL == 0:
+            available = remaining()
+            waiting = [h for h in waiting_slow - chosen - blocked if weights[h] <= available]
+            if waiting:
+                oldest = min(waiting, key=lambda h: (-wait_credit[h]['credit'], switch_ts.get(h, {}).get('ts', 0), h))
+                chosen.add(oldest)
+                logger.info(f'【下载调度】慢速公平轮转 {oldest}')
+        available = remaining()
+        fast = [item for item in items if item[0] not in slow and item[0] not in chosen and item[1] <= available]
+        chosen.update(self._knapsack_select([i for i in fast if i[0] not in blocked], available))
+        chosen.update(self._knapsack_select([i for i in fast if i[0] in blocked], remaining()))
+        reserve = 0
+        slots = min(self.PROBE_BACKLOG_PER_RUN - self._lightweight_starts,
+                    self.MAX_ADD_STOPPED_ADMIT_PER_RUN - self._new_starts - len(chosen & new_hashes))
+        if (budget >= 15 * 1024 ** 3 and probe_candidates and remaining() > 0 and slots > 0 and self._probe_allowed()):
+            limit = min(remaining(), self.PROBE_BACKLOG_BUDGET_BYTES, self._spool_admit_bytes)
+            for torrent in probe_candidates:
+                size = self._candidate_size(torrent)
+                if torrent.hash not in chosen and reserve + size <= limit:
+                    reserve += size
+                    slots -= 1
+                    if not slots or reserve == limit:
+                        break
+        quota = max(0, budget * self.SLOW_BUDGET_SHARE - sum(weights[h] for h in chosen & slow))
+        slow_items = [i for i in items if i[0] in slow and i[0] not in chosen]
+        quota_budget = min(max(0, remaining() - reserve), quota) if fast else max(0, remaining() - reserve)
+        chosen.update(self._knapsack_select([i for i in slow_items if i[0] not in blocked], quota_budget))
+        if all(key in chosen for key, _, _ in fast):
+            for cooling in (False, True):
+                refill = [i for i in slow_items if i[0] not in chosen and (i[0] in blocked) == cooling]
+                chosen.update(self._knapsack_select(refill, max(0, remaining() - reserve)))
+        return chosen
+
     def _manage_download_threshold_core(self, downloader_obj, torrents, paused_by_plugin: set, speed_ema: dict,
                                         wait_credit: dict, oversize_notified: set, prefix: str) -> bool:
         try:
@@ -4721,13 +4955,17 @@ class QbOptimizerPlus(_PluginBase):
                     or torrent.state.lower() in ('metadl', 'forcedmetadl')):
                 continue
             if self._is_paused_state(torrent):
-                if torrent.hash in paused_by_plugin:
+                if self._probe_owned(torrent):
+                    paused_by_plugin.discard(torrent.hash)
+                    new.append(torrent)
+                elif torrent.hash in paused_by_plugin:
                     paused.append(torrent)
                 elif self._is_add_stopped_new(torrent):
                     new.append(torrent)
             elif self._is_downloading_state(torrent):
                 running.append(torrent)
 
+        backlog_drain = self._backlog_mode(len(new) + len(paused))
         running_hashes = {t.hash for t in running}
         # 全局下载限速（如磁盘/IO监控触发）时速度失真，不更新平滑速度，沿用之前的记录
         try:
@@ -4748,7 +4986,7 @@ class QbOptimizerPlus(_PluginBase):
         if self._spool_thaw_slots is not None:
             quota = min(quota, self._spool_thaw_slots)
         window, oversize, measured, checks_used = self._new_window(
-            downloader_obj, new, wait_credit, occupied, raw_budget_bytes, quota)
+            downloader_obj, new, wait_credit, occupied, raw_budget_bytes, quota, backlog_drain)
         if new:
             logger.info(f"{prefix}添加即停止待调度 {len(new)} 个，本轮候选 {len(window)} 个，首次接管上限 {quota} 个")
         items = []
@@ -4756,6 +4994,10 @@ class QbOptimizerPlus(_PluginBase):
         dead_count = 0
         completing = {}
         dead_hashes = set()
+        slow = set()
+        initial = self._schedule_entries('probe_speed_meta')
+        slow_entries = self._schedule_entries('slow_backlog_state')
+        had_initial = len(initial)
         claimed = set()
         resume_slots = self._spool_thaw_slots
         for torrent in running + paused + window:
@@ -4772,29 +5014,44 @@ class QbOptimizerPlus(_PluginBase):
                     continue
             if is_running and largest_completing > 0:
                 completing[torrent.hash] = largest_completing
+            state = torrent.state.lower()
+            keep_reason = self._get_exclude_reason(torrent)
+            sampling = (is_running and state in ('downloading', 'stalleddl', 'forceddl') and not download_limited)
+            sample = self._probe_sample('probe_speed_meta', torrent)
+            if sample:
+                speed_ema[torrent.hash] = sample['speed']
+            current = (getattr(torrent, 'dlspeed', 0) or 0) / 1024 ** 2
             if is_running:
-                current = (getattr(torrent, 'dlspeed', 0) or 0) / 1024 ** 2
                 previous = speed_ema.get(torrent.hash)
-                if download_limited:
+                if not sampling:
                     speed = current if previous is None else previous
                 else:
                     speed = current if previous is None else 0.6 * current + 0.4 * previous
                     speed_ema[torrent.hash] = round(speed, 3)
+                    initial.pop(torrent.hash, None)
             else:
                 speed = speed_ema.get(torrent.hash, self.UNKNOWN_SPEED_PRIOR)
-            seeders = self._get_seeder_count(torrent)
+            eligible = (not keep_reason and torrent.hash not in self._protected_hashes
+                        and torrent.hash not in self._recovering_hashes)
+            evidence = self._evidence_cache.get(torrent.hash, {})
+            valid = (eligible and sampling and not largest_completing and not evidence.get('blocked')
+                     and not evidence.get('backlog') and not evidence.get('side_blocked'))
+            confirmed = self._sample_slow(torrent, current if valid else None)
+            if confirmed and eligible:
+                slow.add(torrent.hash)
+            seeders = self._schedule_seeders(torrent)
             # 死种：无人做种、测过速度且几乎为0。它们不累积等待补偿、也不享受下载中加分，
             # 否则等久了价值会超过真正在下的种子，把快种子挤成暂停、空间预算被死种占满
             # qB 自己排队的种子速度本来就是0、tracker 也没汇报，不能据此判成死种
             queued = 'queued' in (getattr(torrent, 'state', '') or '').lower()
-            state = (getattr(torrent, 'state', '') or '').lower()
             dead = (not queued and state not in ('metadl', 'checkingdl', 'checkingresumedata', 'allocating')
                     and seeders <= 0 and torrent.hash in speed_ema and speed <= self.DEAD_SPEED_MBPS
                     and self._first_int_attr(torrent, ['time_active']) >= self._seed_check_grace_minutes * 60)
             # 等待补偿：暂停期间按小时累积（带上限），恢复下载且有速度时逐步衰减，防止慢种恢复后永久压制快种
             record = wait_credit.get(torrent.hash) or {'credit': 0.0, 'ts': now}
             dt_hours = max(now - record.get('ts', now), 0) / 3600
-            if dead:
+            limited_slow = backlog_drain and torrent.hash in slow
+            if dead and not limited_slow:
                 record['credit'] = 0.0
             elif not is_running:
                 record['credit'] = min(self.MAX_WAIT_CREDIT, record['credit'] + self.WAIT_CREDIT_PER_HOUR * dt_hours)
@@ -4803,9 +5060,16 @@ class QbOptimizerPlus(_PluginBase):
             record['ts'] = now
             wait_credit[torrent.hash] = {'credit': round(record['credit'], 3), 'ts': now}
             # 没有速度数据的种子给一个很小的价值，让剩余预算可以分给它们去试速度
-            value = speed + record['credit'] + 0.001 * min(seeders, 100) + 0.0001
+            credit = min(record['credit'], self.SLOW_BACKLOG_MAX_WAIT_CREDIT) if limited_slow else record['credit']
+            bonus = self._seeder_bonus(seeders)
+            if torrent.hash in speed_ema and torrent.hash not in initial:
+                bonus *= 0.25
+            value = speed + credit + bonus + 0.0001
             if is_running and not dead:
-                value = value * self.RUNNING_BONUS + self.RUNNING_MARGIN
+                if limited_slow:
+                    value = value * self.SLOW_RUNNING_BONUS + self.SLOW_RUNNING_MARGIN
+                else:
+                    value = value * self.RUNNING_BONUS + self.RUNNING_MARGIN
             weight = self._effective_download_weight(downloader_obj, torrent, rinfo, paused_by_plugin)
             if not is_running and weight <= raw_budget_bytes:
                 claimed.update(paths)
@@ -4813,19 +5077,23 @@ class QbOptimizerPlus(_PluginBase):
                     resume_slots -= 1
             if dead:
                 dead_hashes.add(torrent.hash)
-            keep_reason = self._get_exclude_reason(torrent)
             if weight > raw_budget_bytes > 0:
                 oversize.append((torrent, remaining))
             items.append((torrent.hash, weight, value))
             info[torrent.hash] = (torrent, remaining, speed, is_running, weight, keep_reason)
 
+        if slow_entries:
+            self._save_schedule_entries('slow_backlog_state')
+        if len(initial) != had_initial:
+            self._save_schedule_entries('probe_speed_meta')
         # 预留即将完成文件的跨挂载 move 瞬时双倍占盘缓冲（仅压缩放行新任务的预算上限，已高进度在跑的本身已在 move_headroom 保护内）
         move_headroom = min(sum(sorted(completing.values(), reverse=True)[:3]), self.MAX_MOVE_HEADROOM_BYTES)
         disk_admit = max(0, disk_budget_bytes - move_headroom)
         admit_budget = min(disk_admit, max(0, self._spool_admit_bytes)) if self._enable_spool_guard else disk_admit
         for torrent_hash in dead_hashes:
             torrent, remaining, speed, is_running, weight, keep_reason = info[torrent_hash]
-            if not self._enable_spool_guard and is_running and raw_budget_bytes > 0 and remaining <= max(admit_budget, 8 * 1024 ** 3):
+            if (not backlog_drain and not self._enable_spool_guard and is_running
+                    and raw_budget_bytes > 0 and remaining <= max(admit_budget, 8 * 1024 ** 3)):
                 info[torrent_hash] = (torrent, remaining, speed, is_running, 0, keep_reason)
                 dead_count += 1
         items = [(torrent_hash, info[torrent_hash][4], value + (1000 if info[torrent_hash][5] else 0))
@@ -4835,6 +5103,8 @@ class QbOptimizerPlus(_PluginBase):
                   else self._knapsack_select(sprint_items, raw_budget_bytes))
         sprint_weight = sum(info[key][4] for key in sprint)
         budget_bytes = min(admit_budget, raw_budget_bytes - sprint_weight)
+        logger.info(f"{prefix}慢速确认 {len(slow)} 个，慢速软配额 "
+                    f"{StringUtils.str_filesize(budget_bytes * self.SLOW_BUDGET_SHARE) if backlog_drain else '关闭'}")
         total_running = sum(info[h][4] for h in info if info[h][3])
         logger.info(f"{prefix}剩余空间 {StringUtils.str_filesize(free_bytes)}，最小阈值 {self._min_disk_space_threshold}GB，"
                     f"可用预算 {StringUtils.str_filesize(max(budget_bytes, 0))}"
@@ -4888,16 +5158,23 @@ class QbOptimizerPlus(_PluginBase):
         if forced_weight > budget_bytes:
             logger.warning(f"{prefix}保持下载的种子共需{StringUtils.str_filesize(forced_weight)}，已超过可用预算，其它种子将全部暂停")
 
-        chosen = forced | self._knapsack_select([i for i in items if i[0] not in forced and i[0] not in blocked],
-                                                budget_bytes - forced_weight)
-        # 暂停冷却只用来防止和其它种子来回互换；选完之后预算还有空余时，冷却中的种子可以填进去，
-        # 否则刚暂停的种子要干等30分钟，预算空着、带宽也闲着
-        leftover = budget_bytes - sum(info[h][4] for h in chosen - sprint)
-        refill = self._knapsack_select([i for i in items if i[0] in blocked], leftover) if blocked else set()
-        if refill:
-            logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
-                        f"{len(refill)}个暂停冷却中的种子提前恢复")
-            chosen |= refill
+        probe_candidates = []
+        if backlog_drain and quota > 0:
+            probe_candidates = self._lightweight_candidates(new, speed_ema)
+        if backlog_drain and slow:
+            # budget_bytes 已扣除冲刺，分组背包把冲刺作为锁定项一次性计重。
+            chosen = self._drain_select(items, budget_bytes + sprint_weight, forced, slow, blocked, wait_credit,
+                                        switch_ts, probe_candidates, {t.hash for t in new}, slow - running_hashes)
+        else:
+            chosen = forced | self._knapsack_select([i for i in items if i[0] not in forced and i[0] not in blocked],
+                                                    budget_bytes - forced_weight)
+            # 暂停冷却只用来防止来回互换，选完还有空余时允许回填。
+            leftover = budget_bytes - sum(info[h][4] for h in chosen - sprint)
+            refill = self._knapsack_select([i for i in items if i[0] in blocked], leftover) if blocked else set()
+            if refill:
+                logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
+                            f"{len(refill)}个暂停冷却中的种子提前恢复")
+                chosen |= refill
         to_pause = [h for h in info if info[h][3] and h not in chosen]
         to_resume = [h for h in info if not info[h][3] and h in chosen]
         chosen_size = sum(info[h][4] for h in chosen - sprint)
@@ -4927,7 +5204,7 @@ class QbOptimizerPlus(_PluginBase):
         for torrent_hash in ([] if pause_failed else to_resume):
             torrent, remaining, speed = info[torrent_hash][:3]
             waited_credit = (wait_credit.get(torrent_hash) or {}).get('credit', 0)
-            if self._never_started(torrent, paused_by_plugin):
+            if not self._probe_owned(torrent) and self._never_started(torrent, paused_by_plugin):
                 speed_text = "新种子，首次开始下载"
             elif torrent_hash in speed_ema:
                 speed_text = f"上次平均 {speed:.2f}MB/s"
@@ -4972,7 +5249,8 @@ class QbOptimizerPlus(_PluginBase):
             if ready:
                 extra, ready = ready[:slots], ready[slots:]
             else:
-                extra, _, measured_extra, used = self._new_window(downloader_obj, new, wait_credit, occupied, spare, slots)
+                extra, _, measured_extra, used = self._new_window(
+                    downloader_obj, new, wait_credit, occupied, spare, slots, backlog_drain)
                 measured.update(measured_extra)
                 checks_used += used
             if not extra:
@@ -5000,11 +5278,18 @@ class QbOptimizerPlus(_PluginBase):
 
         # 试速放在调度动作之后，且失败不影响已完成的暂停/恢复；紧急低盘或无可用预算时不试速
         probed_names = []
-        if not pause_failed and not self._uncertain_start and not self._emergency_low_disk and spare >= 5 * 1024 ** 3:
+        if not pause_failed and spare > 0 and (backlog_drain or spare >= 5 * 1024 ** 3) and self._probe_allowed():
             try:
+                if backlog_drain:
+                    candidates = [t for t in probe_candidates if t.hash not in chosen]
+                    probe_budget = min(spare, max(0, self._spool_admit_bytes), self.PROBE_BACKLOG_BUDGET_BYTES)
+                else:
+                    candidates = [info[h][0] for h in info if not info[h][3] and h not in chosen
+                                  and not self._probe_owned(info[h][0])]
+                    probe_budget = spare
                 probed_names = self._probe_new_torrents(
-                    downloader_obj, [info[h][0] for h in info if not info[h][3] and h not in chosen],
-                    speed_ema, paused_by_plugin, prefix, spare, occupied)
+                    downloader_obj, candidates, speed_ema, paused_by_plugin, prefix, probe_budget, occupied,
+                    lightweight=backlog_drain, deadline=self._round_deadline)
             except Exception as e:
                 logger.warning(f"{prefix}新种子试速失败: {e}")
                 probed_names = []
@@ -5031,50 +5316,154 @@ class QbOptimizerPlus(_PluginBase):
     MAX_PROBE_CHECKS = 25
     PROBE_RETRY_SECONDS = 600
 
-    def _stop_probes(self, downloader_obj, hashes, paused_by_plugin, prefix):
+    def _recheck_probe_paused(self, torrents):
+        pending = self._schedule_entries('probe_pause_pending')
+        if not pending:
+            return
+        now = time.time()
+        light, ordinary = {}, set()
+        for torrent in torrents:
+            entry = pending.get(torrent.hash)
+            if (not entry or entry.get('added_on') != torrent.added_on or not self._unfinished_pause(torrent)
+                    or not 0 <= now - entry['ts'] < self.GUARD_PAUSE_PENDING_TTL):
+                continue
+            if entry.get('lightweight', True):
+                light[torrent.hash] = dict(added_on=torrent.added_on, ts=now)
+            else:
+                ordinary.add(torrent.hash)
+        if light:
+            self._schedule_entries('probe_paused').update(light)
+            self._save_schedule_entries('probe_paused')
+        if ordinary:
+            self._save_threshold_paused(set(self._threshold_paused_hashes() or ()) | ordinary, torrents)
+        pending.clear()
+        self._save_schedule_entries('probe_pause_pending')
+
+    def _probe_sessions(self, qbc, hashes):
+        try:
+            rows = qbc.torrents_info(torrent_hashes=hashes)
+            sessions = [SimpleNamespace(**row) if isinstance(row, dict) else row for row in rows]
+            if sessions and all(t.hash in hashes for t in sessions):
+                return {t.hash: t for t in sessions}
+        except Exception:
+            pass
+        result = {}
+        for key in hashes:
+            try:
+                result[key] = self._session(qbc, key)
+            except Exception as error:
+                logger.warning(f'试速停止回查失败 {key}: {error}')
+        return result
+
+    def _stop_probes(self, downloader_obj, added, paused_by_plugin, prefix, *, lightweight=False):
+        hashes = list(added)
         try:
             self._set_force_start(downloader_obj, hashes, False)
         except Exception as error:
             logger.warning(f"{prefix}试速后撤销强制启动失败: {error}")
+        accepted = False
         try:
-            if downloader_obj.stop_torrents(ids=hashes):
-                paused_by_plugin.update(hashes)
-                return
+            accepted = downloader_obj.stop_torrents(ids=hashes)
         except Exception as error:
             logger.warning(f"{prefix}试速后停止异常，回查 qB: {error}")
-        try:
-            snapshot = downloader_obj.qbc.torrents_info(torrent_hashes=hashes)
-            paused_by_plugin.update(t.hash for t in snapshot if t.hash in hashes and self._is_paused_state(t))
-        except Exception as error:
-            logger.warning(f"{prefix}试速后未能确认停止状态: {error}")
+        confirmed = set()
+        running = set()
+        for delay in (0, *self.GUARD_PAUSE_CONFIRM_DELAYS):
+            if delay:
+                time.sleep(delay)
+            sessions = self._probe_sessions(downloader_obj.qbc, hashes)
+            running.clear()
+            retry = []
+            for key in hashes:
+                torrent = sessions.get(key)
+                if key not in sessions:
+                    retry.append(key)
+                    continue
+                if (not torrent or getattr(torrent, 'added_on', None) != added[key]
+                        or getattr(torrent, 'progress', 1) >= 1):
+                    continue
+                if self._unfinished_pause(torrent):
+                    confirmed.add(key)
+                elif self._is_downloading_state(torrent):
+                    running.add(key)
+                    retry.append(key)
+            hashes = retry
+            if not hashes:
+                break
+        now = time.time()
+        if lightweight and confirmed:
+            self._schedule_entries('probe_paused').update({
+                h: dict(added_on=added[h], ts=now) for h in confirmed})
+            self._save_schedule_entries('probe_paused')
+        elif not lightweight:
+            paused_by_plugin.update(confirmed)
+        if accepted and running:
+            self._schedule_entries('probe_pause_pending').update({
+                h: dict(added_on=added[h], ts=now, lightweight=lightweight) for h in running})
+            self._save_schedule_entries('probe_pause_pending')
+
+    def _lightweight_candidates(self, torrents, speed_ema):
+        candidates = []
+        for torrent in torrents:
+            key = torrent.hash
+            if (key in self._attempted_starts or key in self._protected_hashes or key in self._metadata_hashes
+                    or key in self._recovering_hashes or key in self._moved_shells or self._deferred(torrent)
+                    or not 0 < self._candidate_size(torrent) <= self.PROBE_BACKLOG_MAX_ITEM_BYTES
+                    or self._probe_sample('probed_seeders', torrent) or self._probe_sample('probe_speed_meta', torrent)):
+                continue
+            old = self._schedule_entries('probe_speed_meta').get(key)
+            if key in speed_ema and not old:
+                continue
+            if self._probe_owned(torrent) or self._is_add_stopped_new(torrent):
+                candidates.append(torrent)
+        return sorted(candidates, key=lambda t: (-t.added_on, t.hash))
 
     def _probe_new_torrents(self, downloader_obj, torrents, speed_ema: dict, paused_by_plugin: set,
-                            prefix: str, disk_available=math.inf, occupied=None) -> list:
+                            prefix: str, disk_available=math.inf, occupied=None, *, lightweight=False,
+                            deadline=None) -> list:
         """只用本轮剩余空间试速，逐个核验启动，退出时收回实际启动的任务。"""
-        if (self._uncertain_start or self._emergency_low_disk or self._spool_blocked()
-                or self._spool_thaw_slots is not None or disk_available <= 0):
+        deadline = min(self._round_deadline, deadline if deadline is not None else math.inf)
+        if disk_available <= 0 or time.monotonic() >= deadline or not self._probe_allowed():
             return []
         now = time.time()
-        probed = {h: ts for h, ts in (self.get_data('probed_new') or {}).items() if now - ts < self.PROBE_CACHE_TTL}
-        retry = {h: ts for h, ts in (self.get_data('probe_retry') or {}).items() if now - ts < self.PROBE_RETRY_SECONDS}
+        limit = self.PROBE_NEW_PER_RUN
+        if lightweight:
+            limit = min(self.PROBE_BACKLOG_PER_RUN - self._lightweight_starts,
+                        self.MAX_ADD_STOPPED_ADMIT_PER_RUN - self._new_starts)
+            disk_available = min(disk_available, self._spool_admit_bytes, self.PROBE_BACKLOG_BUDGET_BYTES)
+            if limit <= 0 or disk_available <= 0:
+                return []
+            torrents = self._lightweight_candidates(torrents, speed_ema)
+            probed, retry = {}, {}
+        else:
+            probed = {h: ts for h, ts in (self.get_data('probed_new') or {}).items() if now - ts < self.PROBE_CACHE_TTL}
+            retry = {h: ts for h, ts in (self.get_data('probe_retry') or {}).items() if now - ts < self.PROBE_RETRY_SECONDS}
         if occupied is None:
             occupied = self._occupied_paths(downloader_obj, self._ownership_torrents)
-        started, lines = [], []
-        checks = 0
+        started, lines = {}, []
+        checks = discoveries = 0
+        probe_deadline = deadline
+        seed_cache = self._schedule_entries('probed_seeders')
+        initial = self._schedule_entries('probe_speed_meta')
         try:
             for torrent in torrents:
-                if len(started) >= self.PROBE_NEW_PER_RUN or checks >= self.MAX_PROBE_CHECKS:
+                if (len(started) >= limit or checks >= self.MAX_PROBE_CHECKS or disk_available <= 0
+                        or time.monotonic() >= probe_deadline):
                     break
                 key = torrent.hash
-                if (key in speed_ema or key in probed or key in retry or key in self._metadata_hashes
-                        or key in self._recovering_hashes or key in self._attempted_starts or self._deferred(torrent)
+                if lightweight and key in paused_by_plugin:
+                    continue
+                if not lightweight and (
+                        key in speed_ema and key not in initial or key in probed or key in retry
+                        or self._probe_sample('probe_speed_meta', torrent) or self._probe_owned(torrent)
+                        or key in self._metadata_hashes or key in self._recovering_hashes
+                        or key in self._attempted_starts or self._deferred(torrent)
                         or not self._never_started(torrent, paused_by_plugin)
                         or key not in paused_by_plugin and self._new_starts >= self.MAX_ADD_STOPPED_ADMIT_PER_RUN):
                     continue
                 available = min(disk_available, self._spool_admit_bytes)
                 others = self._other_paths(downloader_obj, torrent, occupied)
-                if (self._first_int_attr(torrent, ['size', 'amount_left']) > available
-                        or self._overlap(self._schedule_paths(torrent), others)):
+                if self._candidate_size(torrent) > available or self._overlap(self._schedule_paths(torrent), others):
                     continue
                 checks += 1
                 if key not in paused_by_plugin and key not in self._checked_new:
@@ -5084,57 +5473,87 @@ class QbOptimizerPlus(_PluginBase):
                 remaining = self._remaining_download_bytes(downloader_obj, torrent)
                 if not remaining or remaining > available or self._overlap(self._schedule_paths(torrent), others):
                     continue
+                if lightweight and not started:
+                    probe_deadline = min(probe_deadline, time.monotonic() + self.PROBE_BACKLOG_MIN_SECONDS)
+                if time.monotonic() >= probe_deadline:
+                    break
                 retry[key] = now
                 before = self._spool_reserved
+                added_on = torrent.added_on
                 try:
                     if self._start_guarded(downloader_obj, torrent, disk_available=available,
-                                           occupied=occupied, paused_by_plugin=paused_by_plugin):
-                        started.append(torrent)
+                                           occupied=occupied, paused_by_plugin=paused_by_plugin,
+                                           probing=True, deadline=probe_deadline):
+                        started[key] = added_on
+                        if lightweight:
+                            self._lightweight_starts += 1
+                        paused_by_plugin.discard(key)
                         disk_available -= self._spool_reserved - before
                     else:
+                        if self._last_start_reason == 'deadline':
+                            break
                         self._defer_new(torrent, self._last_start_reason)
                         if self._uncertain_start:
                             break
                 except Exception as error:
                     logger.warning(f"{prefix}试速启动失败 {key}: {error}")
-            if not started:
+            if not started or self._uncertain_start:
                 return []
-            hashes = [t.hash for t in started]
-            started_at = time.time()
-            if not self._set_force_start(downloader_obj, hashes, True):
+            hashes = list(started)
+            start_mono = time.monotonic()
+            if start_mono >= probe_deadline or not self._set_force_start(downloader_obj, hashes, True):
                 return []
             self._reannounce(downloader_obj, hashes)
-            seeders = self._poll_tracker_seeders(downloader_obj, hashes)
-            ramp_left = self.PROBE_MIN_SECONDS - (time.time() - started_at)
-            if ramp_left > 0 and any((n or 0) > 0 for n in seeders.values()):
+            self._tracker_fallback.clear()
+            seeders = self._poll_tracker_seeders(downloader_obj, hashes, deadline=probe_deadline)
+            ramp_end = probe_deadline if lightweight else min(probe_deadline, start_mono + self.PROBE_MIN_SECONDS)
+            ramp_left = ramp_end - time.monotonic()
+            if ramp_left > 0 and (lightweight or any((n or 0) > 0 for n in seeders.values())):
                 time.sleep(ramp_left)
             refreshed, error = downloader_obj.get_torrents(ids=hashes)
             if error:
                 return []
+            sampled_at = time.time()
             for torrent in refreshed or []:
                 key = torrent.hash
-                if key not in hashes:
+                if key not in started or torrent.added_on != started[key] or torrent.progress >= 1:
                     continue
                 n = seeders.get(key)
                 speed = (getattr(torrent, 'dlspeed', 0) or 0) / 1024 ** 2
-                if n is None and speed <= 0:
+                if n is None and speed <= 0 and not lightweight:
                     continue
-                if n == 0 or speed > 0:
+                source = 'fallback' if n is None or key in self._tracker_fallback else 'tracker'
+                if n is None:
+                    n = self._get_seeder_count(torrent)
+                seed_cache[key] = dict(added_on=torrent.added_on, ts=sampled_at, seeders=max(0, int(n)), source=source)
+                if n == 0 or speed > 0 or lightweight:
                     speed_ema[key] = round(speed, 3)
-                probed[key] = now
+                    initial[key] = dict(added_on=torrent.added_on, ts=sampled_at, speed=speed_ema[key])
+                probed[key] = sampled_at
                 retry.pop(key, None)
-                seed_text = "未知" if n is None else str(n)
-                logger.info(f"{prefix}试速: {torrent.name} 做种{seed_text}，初始速度{speed:.2f}MB/s")
-                lines.append(f"• {self._name(torrent.name)}\n  做种 {seed_text} · 初始 {speed:.2f}MB/s"
-                             + (" · ⚠️ 无人做种" if n == 0 else ""))
+                discoveries += int(n > 0)
+                logger.info(f"{prefix}试速: {torrent.name} 做种{n}，初始速度{speed:.2f}MB/s")
+                lines.append(f"• {self._name(torrent.name)}\n  做种 {n} · 初始 {speed:.2f}MB/s"
+                             + (" · ⚠️ 无人做种" if n == 0 and source == 'tracker' else ""))
         except Exception as error:
             logger.warning(f"{prefix}试速未完成: {error}")
         finally:
             if started:
-                self._stop_probes(downloader_obj, [t.hash for t in started], paused_by_plugin, prefix)
-                self._save_threshold_paused(paused_by_plugin, torrents)
-            self.save_data('probe_retry', retry)
-            self.save_data('probed_new', probed)
+                self._stop_probes(downloader_obj, started, paused_by_plugin, prefix, lightweight=lightweight)
+                if self._probe_ownership_dirty:
+                    self._save_schedule_entries('probe_paused')
+                if not lightweight:
+                    self._save_threshold_paused(paused_by_plugin, torrents)
+                self._save_schedule_entries('probed_seeders')
+                self._save_schedule_entries('probe_speed_meta')
+            if lightweight:
+                for torrent in torrents:
+                    if torrent.hash in started and torrent.hash in retry:
+                        self._defer_new(torrent, 'probe_retry')
+                logger.info(f"{prefix}轻量试速 {len(started)} 个，发现有做种 {discoveries} 个")
+            else:
+                self.save_data('probe_retry', retry)
+                self.save_data('probed_new', probed)
         return lines
 
     def _log_qb_add_settings(self, prefs, downloader_name):
