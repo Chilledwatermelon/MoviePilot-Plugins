@@ -697,3 +697,78 @@ class ResidueBoundaryTests(CleanerCase):
         self.assertTrue(complete)
         self.assertIn('Pack', protected)
         self.assertEqual(self.plugin.clean()['quarantined'], 0)
+
+
+class AsyncGuardPauseAndCrossSeedTests(SchedulingCase):
+    def test_async_stop_confirmed_on_retry_records_guard_paused(self):
+        self.plugin._enable_spool_guard = True
+        self.sample(20)
+        torrent = self.new('pack', state='downloading', files=[self.file('E1.mkv', progress=1), self.file('E2.mkv')],
+                           progress=.5, downloaded=100, time_active=60)
+        self.rows = [self.row('E1.mkv', download_hash='pack')]
+        self.write_receipts()
+        self.downloader.stop_torrents.side_effect = lambda ids: True
+        calls = {'n': 0}
+
+        def delayed_session(qbc, key):
+            calls['n'] += 1
+            snap = deepcopy(self.torrents[key])
+            # 1st call = before (downloading), 2nd call = immediate after stop (still downloading),
+            # 3rd call = retry confirms stoppedDL
+            if calls['n'] >= 3:
+                self.torrents[key].state = 'stoppedDL'
+                snap.state = 'stoppedDL'
+            return snap
+
+        self.plugin._session = delayed_session
+        self.assertTrue(self.plugin._upload_blocked(self.downloader, deepcopy(torrent)))
+        self.assertTrue(self.guard('pack')['guard_paused'])
+        self.assertNotIn('guard_pause_pending', self.guard('pack'))
+        self.assertEqual(calls['n'], 3)
+
+    def test_slow_async_stop_uses_pending_and_recovers_next_round(self):
+        self.plugin._enable_spool_guard = True
+        self.sample(20)
+        self.new('pack', state='downloading', files=[self.file('E1.mkv', progress=1), self.file('E2.mkv')],
+                 progress=.5, downloaded=100, time_active=60)
+        self.rows = [self.row('E1.mkv', download_hash='pack')]
+        self.write_receipts()
+        # Simulate qB accepting stop_torrents=True but not transitioning within retry window
+        self.downloader.stop_torrents.side_effect = lambda ids: True
+        self.assertTrue(self.plugin._upload_blocked(self.downloader, deepcopy(self.torrents['pack'])))
+        self.assertNotIn('guard_paused', self.guard('pack'))
+        self.assertTrue(self.guard('pack')['guard_pause_pending'])
+        # qB finishes stopping asynchronously after the round
+        self.torrents['pack'].state = 'stoppedDL'
+        # Next round while receipt still pending -> promotes guard_pause_pending to guard_paused
+        self.advance(300)
+        self.sample(20)
+        self.run_round()
+        self.assertTrue(self.guard('pack')['guard_paused'])
+        self.assertNotIn('guard_pause_pending', self.guard('pack'))
+        self.assertEqual(self.torrents['pack'].state, 'stoppedDL')
+        # Receipt completes -> recovers cleanly
+        self.advance(300)
+        self.sample(20)
+        self.write_receipts(self.receipt(self.rows[0]))
+        self.run_round()
+        self.assertEqual(self.torrents['pack'].state, 'downloading')
+        self.assertNotIn('guard_paused', self.guard('pack'))
+        self.assertEqual(self.files['pack'][0].priority, 0)
+
+    def test_cross_seed_ignores_zero_activity_paused_shell_but_blocks_active_owner(self):
+        self.plugin._enable_spool_guard = True
+        self.sample(20)
+        pack = self.new('pack', state='downloading', files=[self.file('E1.mkv', progress=1), self.file('E2.mkv')],
+                        progress=.5, downloaded=100, time_active=60)
+        shell = self.new('shell', state='stoppedDL', files=[self.file('E1.mkv', progress=0)],
+                         progress=0, downloaded=0, completed=0, time_active=0)
+        row = self.row('E1.mkv', download_hash='shell')
+        self.rows = [row]
+        self.write_receipts(self.receipt(row))
+        self.plugin._ownership_torrents = [deepcopy(pack), deepcopy(shell)]
+        self.assertEqual(self.plugin._classify_transfer_evidence(pack, self.files['pack'][0], [row]), 'CONFIRMED')
+        # If other_hash has real activity/progress, still conservatively returns UNKNOWN
+        shell.downloaded = 1024
+        self.plugin._ownership_torrents = [deepcopy(pack), deepcopy(shell)]
+        self.assertEqual(self.plugin._classify_transfer_evidence(pack, self.files['pack'][0], [row]), 'UNKNOWN')

@@ -45,7 +45,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.3"
+    plugin_version = "1.12.4"
     # 插件作者
     plugin_author = "Chilledwatermelon"
     # 作者主页
@@ -152,6 +152,8 @@ class QbOptimizerPlus(_PluginBase):
     MAX_FRESH_PRIORITY = 15
     MAX_QUEUE_BATCHES = 2
     PRIORITY_SECONDS = 60
+    GUARD_PAUSE_CONFIRM_DELAYS = (0.2, 0.3, 0.5)
+    GUARD_PAUSE_PENDING_TTL = 1800
     SPOOL_DEFAULTS = {
         'enable_spool_guard': False,
         'spool_status_file': '/config/plugins/QbOptimizerPlus/yiyi-spool-status.json',
@@ -2583,8 +2585,12 @@ class QbOptimizerPlus(_PluginBase):
             return 'UNKNOWN'
         other_hash = self._field(latest, 'download_hash') or self._field(latest, 'hash')
         cross_seed = bool(other_hash and str(other_hash).lower() != torrent.hash.lower())
-        if cross_seed and (size != expected or self._record_ts(latest) < getattr(torrent, 'added_on', 0) - 60
-                           or any(self._field(owner, 'hash') == other_hash for owner in self._ownership_torrents)):
+        other_active = bool(cross_seed and any(
+            str(self._field(owner, 'hash') or '').lower() == str(other_hash).lower()
+            and not (self._is_paused_state(owner) and self._zero_activity(owner))
+            for owner in self._ownership_torrents
+        ))
+        if cross_seed and (size != expected or self._record_ts(latest) < getattr(torrent, 'added_on', 0) - 60 or other_active):
             return 'UNKNOWN'
         if not local_present and self._field(latest, 'mode') != 'move':
             return 'UNKNOWN'
@@ -2805,9 +2811,18 @@ class QbOptimizerPlus(_PluginBase):
                     if (before and before.added_on == entry['added_on'] and not self._is_paused_state(before)
                             and downloader_obj.stop_torrents(ids=[torrent_hash])):
                         current = self._session(downloader_obj.qbc, torrent_hash)
+                        for delay in self.GUARD_PAUSE_CONFIRM_DELAYS:
+                            if not current or current.added_on != entry['added_on'] or self._is_paused_state(current):
+                                break
+                            time.sleep(delay)
+                            current = self._session(downloader_obj.qbc, torrent_hash)
                         if (current and self._is_paused_state(current) and entry['added_on']
                                 and current.added_on == entry['added_on']):
                             entry.update(guard_paused=True, guard_paused_at=time.time(),
+                                         guard_pause_added_on=current.added_on, guard_pause_previous_state=before.state)
+                        elif (current and not self._is_paused_state(current) and entry['added_on']
+                              and current.added_on == entry['added_on']):
+                            entry.update(guard_pause_pending=True, guard_paused_at=time.time(),
                                          guard_pause_added_on=current.added_on, guard_pause_previous_state=before.state)
                 except Exception as error:
                     logger.warning(f'保护性暂停失败 {torrent.name}: {error}')
@@ -2826,21 +2841,31 @@ class QbOptimizerPlus(_PluginBase):
 
     @staticmethod
     def _clear_guard_pause(entry):
-        for key in ('guard_paused', 'guard_paused_at', 'guard_pause_added_on', 'guard_pause_previous_state'):
+        for key in ('guard_paused', 'guard_pause_pending', 'guard_paused_at', 'guard_pause_added_on', 'guard_pause_previous_state'):
             entry.pop(key, None)
 
     def _recheck_upload_guard_paused(self, downloader_obj, torrents):
         entries = (self.get_data('file_upload_guard') or {}).get(self._current_downloader, {})
         pending = self._pending_hashes()
+        now = time.time()
         for torrent in torrents:
             key = torrent.hash
             entry = entries.get(key, {})
-            if (entry.get('guard_paused') is not True or key in pending
+            pending_pause = (entry.get('guard_pause_pending') is True
+                             and now - float(entry.get('guard_paused_at') or 0) <= self.GUARD_PAUSE_PENDING_TTL)
+            if ((entry.get('guard_paused') is not True and not pending_pause) or key in pending
                     or entry.get('guard_pause_added_on') != getattr(torrent, 'added_on', None)):
                 continue
             try:
                 if torrent.state.lower() in ('stoppeddl', 'pauseddl') and torrent.progress < 1:
                     if self._upload_blocked(downloader_obj, torrent, refresh=True):
+                        if pending_pause:
+                            guards = self.get_data('file_upload_guard') or {}
+                            latest = guards.get(self._current_downloader, {}).get(key, {})
+                            if latest.get('guard_pause_added_on') == torrent.added_on:
+                                latest.pop('guard_pause_pending', None)
+                                latest['guard_paused'] = True
+                                self.save_data('file_upload_guard', guards)
                         self._protected_hashes.add(key)
                         continue
                     guard = self._evidence_cache[key]
