@@ -188,6 +188,9 @@ class AddStoppedTests(OptimizerCase):
         self.plugin._fetch_qb_server_state.return_value = {'free_space_on_disk': 64 * GIB}
         self.schedule()
         self.downloader.start_torrents.assert_not_called()
+        self.advance(60)
+        self.plugin._load_temp_path(self.downloader)
+        self.plugin._spool_admit_bytes = 10 * GIB
         self.plugin._fetch_qb_server_state.return_value = {'free_space_on_disk': 200 * GIB}
         self.schedule()
         self.downloader.start_torrents.assert_called_once_with(ids=['a'])
@@ -205,7 +208,7 @@ class AddStoppedTests(OptimizerCase):
         plugin._enable_score_priority = True
         plugin._new_first_hours = 2
         plugin._set_qb_torrent_priority = Mock(return_value=True)
-        queued = [self.torrent(str(i), state='queuedDL') for i in range(866)]
+        queued = [self.torrent(str(i), name=f'queued{i}', state='queuedDL') for i in range(866)]
         plugin._boost_priority_torrents(self.downloader, queued, 'qb')
         self.assertEqual(plugin._set_qb_torrent_priority.call_count, plugin.MAX_FRESH_PRIORITY)
         plugin._new_first_hours = 0
@@ -237,6 +240,8 @@ class AddStoppedTests(OptimizerCase):
         self.plugin._upload_blocked = Mock(return_value=True)
         self.assertFalse(self.probe(torrents))
         self.assertEqual(self.plugin._upload_blocked.call_count, 25)
+        self.advance(600)
+        self.plugin._load_temp_path(self.downloader)
         self.plugin._upload_blocked = Mock(wraps=original)
         self.plugin._poll_tracker_seeders = Mock(return_value={t.hash: 3 for t in torrents})
         self.assertEqual(len(self.probe(torrents)), 10)

@@ -194,6 +194,11 @@ class OfflineCase(unittest.TestCase):
 
 
 class OptimizerCase(OfflineCase):
+    def apply_priority(self, torrent_hash, file_ids, priority):
+        for index in file_ids:
+            self.files[torrent_hash][index].priority = priority
+        return True
+
     def setUp(self):
         super().setUp()
         self.plugin = self.module.QbOptimizerPlus()
@@ -322,6 +327,7 @@ class LogRecoveryTests(OptimizerCase):
         self.qbc.torrents_delete.assert_not_called()
 
     def test_moved_error_backoff_and_shared_run_cap(self):
+        self.qbc.torrents_file_priority.side_effect = self.apply_priority
         torrents = []
         for index in range(3):
             path = f'Pack{index}/e01.mkv'
@@ -410,6 +416,7 @@ class LogRecoveryTests(OptimizerCase):
         self.assertEqual(self.plugin._recovery_entry('old')['attempts'], 1)
 
     def test_new_move_priority_changes_while_recheck_cools(self):
+        self.qbc.torrents_file_priority.side_effect = self.apply_priority
         path = 'Pack/E02.mkv'
         torrent = self.torrent(state='error', files=[self.file(path, progress=1), self.file('Pack/E03.mkv')])
         self.rows = [self.row(path)]
@@ -1108,7 +1115,7 @@ class SchedulerTests(OptimizerCase):
     def test_spool_thaw_two_tasks_per_round(self):
         self.plugin._enable_spool_guard = True
         self.sample(900)
-        torrents = [self.torrent(str(index)) for index in range(4)]
+        torrents = [self.torrent(str(index), name=f'item{index}') for index in range(4)]
         self.plugin._apply_spool_guard(self.downloader, torrents)
         for torrent in torrents:
             torrent.state = 'stoppedDL'
