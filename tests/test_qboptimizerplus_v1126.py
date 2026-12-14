@@ -601,6 +601,6 @@ class MetricsTests(BacklogCase):
 
     def test_manifest_matches_plugin(self):
         manifest = json.loads((ROOT / 'package.v2.json').read_text())['QbOptimizerPlus']
-        self.assertEqual(self.plugin.plugin_version, '1.12.6')
+        self.assertIn(f"v{self.plugin.plugin_version}", manifest['history'])
         self.assertEqual(manifest['version'], self.plugin.plugin_version)
         self.assertIn('v1.12.6', manifest['history'])
