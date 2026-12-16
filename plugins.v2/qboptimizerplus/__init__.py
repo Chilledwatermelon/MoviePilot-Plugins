@@ -84,6 +84,18 @@ class _PathIndex(Set):
                 return True
         return False
 
+    def conflict_owners(self, paths, exclude_hash=None):
+        """只在需核实冲突归属时展开集合，保留匿名占用 None。"""
+        owners = set()
+        for path in paths:
+            owners.update(self.owners.get(path, ()))
+            owners.update(self.descendants.get(path, ()))
+            for parent in self._parents(path):
+                owners.update(self.owners.get(parent, ()))
+        if exclude_hash is not None:
+            owners.discard(exclude_hash)
+        return owners
+
 
 class QbOptimizerPlus(_PluginBase):
     # 插件名称
@@ -93,12 +105,13 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.9"
+    plugin_version = "1.12.10"
     REPLACEMENT_SEARCH_ROUND_BUDGET_SECONDS = 45
     MAX_REPLACEMENT_SEARCHES_PER_ROUND = 2
     MIN_REBALANCE_COMMIT_SECONDS = 10
     MAX_ADD_STOPPED_DEDUPE_GROUPS = 10
     MAX_ADD_STOPPED_DEDUPE_MEMBERS = 40
+    MAX_RESUME_OWNER_READS = 20
     UPLOAD_PENDING_ALERT_GRACE_SECONDS = 900
     SPECIAL_TITLE_RE = re.compile(r'(?:特别篇|番外|special|\bsp\b|\bova\b)', re.I)
     _cleanup_deadline = math.inf
@@ -264,6 +277,9 @@ class QbOptimizerPlus(_PluginBase):
         self._start_reservations = {}
         self._diagnosed = set()
         self._occupied_cache = {}
+        self._resume_owner_reads = 0
+        self._resume_reserved_reads = 0
+        self._completed_owners = {}
         self._files_cache = {}
         self._transfer_index = {}
         self._quick_mode = False
@@ -273,6 +289,7 @@ class QbOptimizerPlus(_PluginBase):
         self._identity_fail_cache = {key: value for key, value in getattr(self, '_identity_fail_cache', {}).items()
                                      if value[0] > time.time()}
         self._confirmed_dead = set()
+        self._positive_trackers = set()
         self._submitted_hashes = set()
         self._spool_frozen = False
         self._spool_admit_bytes = math.inf
@@ -708,9 +725,14 @@ class QbOptimizerPlus(_PluginBase):
                 if not self._safe_relative(name) or index < 0 or index in indexes:
                     raise ValueError('无效文件名或索引')
                 indexes.add(index)
+                progress = self._field(item, 'progress')
+                size = self._field(item, 'size')
+                priority = self._field(item, 'priority')
                 files.append(SimpleNamespace(name=name, index=index, id=index,
                                              size=int(self._field(item, 'size', 0)),
                                              progress=float(self._field(item, 'progress', 0)),
+                                             progress_known=type(progress) in (int, float) and math.isfinite(progress),
+                                             identity_known=size is not None and priority is not None,
                                              priority=int(self._field(item, 'priority', 1))))
             return ('READY' if files else 'NO_METADATA'), files
         except Exception as error:
@@ -928,6 +950,7 @@ class QbOptimizerPlus(_PluginBase):
     def _build_refill_candidates(self, torrents, budget, occupied=(), speed=0, stats=None):
         ranked = []
         occupied = self._path_index(occupied)
+        self._thaw_path_backoff(torrents, occupied)
         managed = set(self._threshold_paused_hashes() or ())
         guards = self._schedule_entries('file_upload_guard')
         legacy = self.get_data('moved_files_handled') or {}
@@ -1134,7 +1157,7 @@ class QbOptimizerPlus(_PluginBase):
         now = time.time()
         for key in ('recovery_state_v2', 'file_upload_guard', 'metadata_wait', 'oversize_state', 'add_stopped_backoff',
                     'probe_paused', 'probe_pause_pending', 'probed_seeders', 'probe_speed_meta', 'slow_backlog_state',
-                    'probe_unknown_streaks'):
+                    'probe_unknown_streaks', 'replacement_resume_hold'):
             data = self.get_data(key) or {}
             entries = data.get(downloader_name, {})
             kept = {}
@@ -1142,6 +1165,9 @@ class QbOptimizerPlus(_PluginBase):
                 if h not in current:
                     continue
                 if h in added and value.get('added_on', added[h]) != added[h]:
+                    if key == 'replacement_resume_hold':
+                        kept[h] = dict(added_on=added[h], released_miss_ts=value.get('miss_ts'))
+                        continue
                     if key != 'file_upload_guard' or self._field(rebuilt.get(h), 'added_on') != added[h]:
                         continue
                     value = dict(value)
@@ -1209,7 +1235,9 @@ class QbOptimizerPlus(_PluginBase):
             self._metrics['probe']['skip_reason'] = reason
 
     def _optimize_torrents_locked(self):
-        self._metrics = dict(phase_ms=Counter(), admission=Counter(),
+        self._metrics = dict(phase_ms=Counter(), admission=Counter(completed_owner_conflict=0,
+                                                                  completed_shell_released=0,
+                                                                  missing_history_backoff=0),
                              rejected=Counter(completed_guard_blocked=0, missing_transfer_history=0,
                                               receipt_pending=0, sidecar_blocked=0),
                              probe=dict(candidates=0, checked=0, started=0, promoted=0, completed=0, slow=0, unknown=0,
@@ -2068,6 +2096,8 @@ class QbOptimizerPlus(_PluginBase):
         if status is None:
             return 'unknown', "获取tracker信息失败"
         if status['max_seeders'] is not None:
+            if status['max_seeders'] > 0:
+                self._positive_trackers.add((torrent.hash, torrent.added_on))
             if status['max_seeders'] > self._zero_seed_threshold:
                 return 'alive', f"tracker报告做种数{status['max_seeders']}"
             return 'dead', f"tracker报告做种数{status['max_seeders']}，已活跃{active_seconds // 60}分钟"
@@ -2159,6 +2189,35 @@ class QbOptimizerPlus(_PluginBase):
                     return False
         return True
 
+    def _verify_unstarted_delete(self, downloader_obj, snapshot, original, current, duplicate_of):
+        if not snapshot or len({t.hash for t in snapshot}) != len(snapshot):
+            return False
+        keeper = next((t for t in snapshot if t.hash == duplicate_of.hash), None)
+        if not keeper or current.state != original.state:
+            return False
+        fresh = []
+        for before, after in ((original, current), (duplicate_of, keeper)):
+            if (before.added_on != after.added_on or before.name != after.name
+                    or self._session_paths(before) != self._session_paths(after)):
+                return False
+            status, files = self._get_torrent_files_state(downloader_obj, after.hash)
+            previous = self._files_cache.get(after.hash)
+            if status != 'READY' or (previous and self._file_identity(previous[1]) != self._file_identity(files)):
+                return False
+            fresh.append(files)
+        # 删除前再确认副本没有被接管，依赖的主种跳过记录仍属于同一会话。
+        guards = self._read_upload_guards()
+        saved = (self.get_data('file_upload_guard') or {}).get(self._current_downloader, {})
+        if guards.get(current.hash) != saved.get(current.hash):
+            return False
+        if self._file_identity(fresh[0]) != self._file_identity(fresh[1]):
+            for field in ('added_on', 'skipped'):
+                if guards.get(keeper.hash, {}).get(field) != saved.get(keeper.hash, {}).get(field):
+                    return False
+        self._receipts_cache = None
+        status, _ = self._unstarted_duplicate_evidence(downloader_obj, current, keeper, *fresh)
+        return status in ('CLEAN', 'SHARED')
+
     def _delete_torrent(self, downloader_obj, torrent, all_torrents, prefix, *, record_only=False,
                         replacement=None, require_unstarted_moved=False, verified_drop=False, duplicate_of=None) -> bool:
         torrent_hash = torrent.hash
@@ -2190,6 +2249,12 @@ class QbOptimizerPlus(_PluginBase):
                     or self._field(current, 'save_path') != torrent.save_path
                     or self._field(current, 'name') != torrent.name or self._get_exclude_reason(current)):
                 return False
+            if record_only and duplicate_of and self._add_stopped_candidate(torrent):
+                if (replacement or require_unstarted_moved
+                        or not self._verify_unstarted_delete(downloader_obj, snapshot, torrent, current, duplicate_of)):
+                    return False
+                return self._remove_verified_torrent(downloader_obj, current, prefix, delete_files=False,
+                                                      unstarted_duplicate=True)
             if not record_only:
                 cur_prog = float(getattr(current, 'progress', 0) or 0)
                 cur_state = str(getattr(current, 'state', '') or '').lower()
@@ -2212,9 +2277,7 @@ class QbOptimizerPlus(_PluginBase):
                         or keeper.name.strip() != current.name.strip()
                         or not self._dedupe_allowed(current) or current.state != torrent.state
                         or current.progress > keeper.progress or not files
-                        or self._add_stopped_candidate(torrent) and (
-                            not self._add_stopped_candidate(current) or not self._roots(current) <= self._roots(keeper)
-                            or any(file.progress != 0 for file in files))
+                        or self._add_stopped_candidate(current)
                         or self._file_identity(files) != self._file_identity(
                             self._get_torrent_files(downloader_obj, keeper.hash, force_refresh=True))):
                     return False
@@ -2253,21 +2316,40 @@ class QbOptimizerPlus(_PluginBase):
         except Exception as error:
             logger.warning(f'{prefix}删除前身份或归属核验失败 {torrent.name}: {error}')
             return False
+        return self._remove_verified_torrent(downloader_obj, current, prefix, delete_files=delete_files)
+
+    def _remove_verified_torrent(self, downloader_obj, torrent, prefix, *, delete_files, unstarted_duplicate=False):
+        torrent_hash = torrent.hash
+        confirm = unstarted_duplicate
         try:
-            if downloader_obj.qbc.torrents_delete(delete_files=delete_files, torrent_hashes=torrent_hash) is False:
+            result = downloader_obj.qbc.torrents_delete(delete_files=delete_files, torrent_hashes=torrent_hash)
+            if result is False and not unstarted_duplicate:
                 return False
         except Exception as error:
             logger.warning(f'{prefix}删除结果未知，回查 qB {torrent.name}: {error}')
+            confirm = True
+        if confirm:
             try:
-                result = downloader_obj.qbc.torrents_info(torrent_hashes=torrent_hash)
-                if result is None or isinstance(result, (str, bytes, dict)) or list(result):
+                if self._session(downloader_obj.qbc, torrent_hash) is not None:
                     return False
             except Exception:
                 return False
         self._invalidate_transfer_records(torrent_hash)
         self._removed_hashes.add(torrent_hash)
         self._occupied_cache.pop(torrent_hash, None)
-        self._forget_backoff(torrent_hash)
+        if unstarted_duplicate:
+            guards = self._schedule_entries('file_upload_guard')
+            if guards.get(torrent_hash, {}).get('added_on') == torrent.added_on:
+                del guards[torrent_hash]
+                self._guard_dirty = True
+            if self._backoff_entries().get(torrent_hash, {}).get('added_on') == torrent.added_on:
+                del self._backoff_entries()[torrent_hash]
+                self._backoff_dirty = True
+            if not self._batch_guards:
+                self._flush_guards()
+                self._flush_backoff()
+        else:
+            self._forget_backoff(torrent_hash)
         logger.info(f'{prefix}已删除种子记录 {torrent.name}，删除数据={delete_files}')
         return True
 
@@ -2285,12 +2367,84 @@ class QbOptimizerPlus(_PluginBase):
                    else self.DEAD_DROP_MIN_ACTIVE_SECONDS)
         return (site_gone or early) and self._first_int_attr(torrent, ['time_active']) >= minimum
 
-    def _verified_empty_search(self, torrent):
-        miss = (self.get_data('replacement_miss') or {}).get(torrent.hash) or {}
-        return (miss.get('identity_verified') is True and miss.get('search_succeeded') is True
-                and miss.get('reason') == 'NO_CANDIDATE'
+    def _verified_empty_search(self, torrent, miss=None):
+        if miss is None:
+            miss = (self.get_data('replacement_miss') or {}).get(torrent.hash) or {}
+        return (isinstance(miss, Mapping) and miss.get('identity_verified') is True
+                and miss.get('search_succeeded') is True and miss.get('reason') == 'NO_CANDIDATE'
                 and miss.get('added_on') is not None and miss.get('added_on') == torrent.added_on
                 and miss.get('downloader') == self._current_downloader)
+
+    RESUME_COUNTERS = ('progress', 'downloaded', 'completed', 'amount_left')
+
+    def _replacement_resume_hold(self, torrent, paused_by_plugin=None, *, miss=None, switch=None):
+        """按一次已核实的空搜索限制恢复。释放标记独立于每轮重置的停滞采样。"""
+        key = torrent.hash
+        entries = self._schedule_entries('replacement_resume_hold')
+        previous = entries.get(key, {})
+        if previous and previous.get('added_on') != torrent.added_on:
+            previous = entries[key] = dict(added_on=torrent.added_on, released_miss_ts=previous.get('miss_ts'))
+            self._save_schedule_entries('replacement_resume_hold')
+        if miss is None:
+            miss = (self.get_data('replacement_miss') or {}).get(key) or {}
+        stamp = self._field(miss, 'ts')
+        now = time.time()
+        if (not self._current_downloader or type(stamp) not in (int, float)
+                or type(torrent.added_on) not in (int, float) or not self._verified_empty_search(torrent, miss)
+                or not 0 < torrent.added_on <= stamp <= now or previous.get('released_miss_ts') == stamp):
+            return False
+        if switch is None:
+            switch = (self.get_data('threshold_switch') or {}).get(key, {})
+        held = previous.get('miss_ts') == stamp
+        yielded = (switch.get('action') == 'pause'
+                   and (switch.get('yield_pause') is True or switch.get('verified_miss_ts') == stamp)
+                   and switch.get('downloader') == self._current_downloader
+                   and switch.get('added_on') == torrent.added_on)
+        if not (held or key in self._confirmed_dead or yielded):
+            return False
+        if paused_by_plugin is None:
+            paused_by_plugin = self._threshold_paused_hashes() or ()
+        managed = key in paused_by_plugin and self._unfinished_pause(torrent)
+        if not held and not managed:
+            return False
+
+        values = {field: getattr(torrent, field, None) for field in self.RESUME_COUNTERS}
+        speed = getattr(torrent, 'dlspeed', None)
+        seeds = getattr(torrent, 'num_seeds', None)
+        valid = all(type(v) in (int, float) and math.isfinite(v) and v >= 0
+                    for v in (*values.values(), speed, seeds))
+        slow = self._schedule_entries('slow_backlog_state').get(key, {})
+        if slow.get('added_on') != torrent.added_on:
+            slow = {}
+        baseline = previous if held else dict(zip(self.RESUME_COUNTERS, slow.get('stalled_snapshot', ())))
+        if not held and yielded and switch.get('verified_miss_ts') == stamp:
+            baseline = switch.get('pause_snapshot', baseline)
+        changed = any(baseline.get(field) is not None and type(value) in (int, float)
+                      and math.isfinite(value) and value >= 0 and baseline[field] != value
+                      for field, value in values.items())
+        probed = self._probe_sample('probed_seeders', torrent)
+        positive = (any(type(v) in (int, float) and math.isfinite(v) and v > 0 for v in (speed, seeds))
+                    or self._first_int_attr(torrent, ['num_complete']) > 0
+                    or self._first_int_attr(torrent, ['availability']) >= 1
+                    or (key, torrent.added_on) in self._positive_trackers
+                    or probed.get('source') != 'fallback' and probed.get('seeders', 0) > 0
+                    or self._probe_sample('probe_speed_meta', torrent).get('speed', 0) > 0
+                    or slow.get('positive_until', 0) > now)
+        until = stamp + self.REPLACEMENT_RETRY_SECONDS
+        if now >= until or positive or changed:
+            entries[key] = dict(added_on=torrent.added_on, miss_ts=stamp, hold_until=until,
+                                released_miss_ts=stamp, **values)
+            self._save_schedule_entries('replacement_resume_hold')
+            return False
+        if (not valid or not managed or self._get_exclude_reason(torrent) or self._probe_owned(torrent)
+                or key in self._recovering_hashes | self._rebuild_slots
+                or self._candidate_guard(torrent, self._read_upload_guards(), self._pending_hashes())[0]):
+            return False
+        if not held:
+            entries[key] = dict(added_on=torrent.added_on, miss_ts=stamp, hold_until=until,
+                                released_miss_ts=previous.get('released_miss_ts'), **values)
+            self._save_schedule_entries('replacement_resume_hold')
+        return True
 
     def _replacement_cooling_hashes(self, all_torrents) -> set:
         """之前未找到替代资源、仍在重搜冷却期内的种子"""
@@ -2300,8 +2454,8 @@ class QbOptimizerPlus(_PluginBase):
             misses = dict(self.get_data('replacement_miss') or {})
         except Exception:
             return set()
-        return {h for h, v in misses.items()
-                if h in current and now - (v or {}).get('ts', 0) < self.REPLACEMENT_RETRY_SECONDS}
+        return {h for h, v in misses.items() if h in current and isinstance(v, dict)
+                and type(v.get('ts')) in (int, float) and now - v['ts'] < self.REPLACEMENT_RETRY_SECONDS}
 
     IDENTITY_UNCONFIRMED = 'IDENTITY_UNCONFIRMED'
     REPLACEMENT_GRACE = 900
@@ -3376,7 +3530,7 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'历史在库核验失败 {torrent.name}: {error}')
             return 'UNKNOWN'
 
-    def _local_files(self, torrent, files):
+    def _local_files(self, torrent, files, *, strict=False):
         if not self._paths_known or not os.path.isabs(torrent.save_path):
             raise OSError('下载目录无法确认')
         present, partial = set(), set()
@@ -3386,12 +3540,16 @@ class QbOptimizerPlus(_PluginBase):
                     raise OSError('挂载目录为空')
             for file in files:
                 name = self._alias(file.name)
+                if strict and (not self._safe_relative(name) or (Path(root) / name).resolve() != Path(root) / name):
+                    raise OSError('文件路径存在别名或符号链接')
                 for candidate in (name, name + '.!qB'):
                     path = Path(root) / candidate
                     try:
-                        path.lstat()
+                        info = path.lstat()
                     except FileNotFoundError:
                         continue
+                    if strict and (file.index in present or info.st_size > file.size):
+                        raise OSError('同一文件存在额外数据')
                     if path.is_symlink() or not path.is_file() or os.path.commonpath((root, path.resolve())) != root:
                         raise OSError('文件路径异常')
                     present.add(file.index)
@@ -3399,13 +3557,13 @@ class QbOptimizerPlus(_PluginBase):
                         partial.add(file.index)
         return present, partial
 
-    def _completed_diagnostic(self, torrent, reason):
+    def _completed_diagnostic(self, torrent, reason, section='rejected'):
         if self._quick_mode or getattr(self, '_metrics', None) is None or getattr(torrent, 'progress', 0) < 1:
             return
         identity = (torrent.hash, reason)
         if identity not in self._diagnosed:
             self._diagnosed.add(identity)
-            self._metrics['rejected'][reason] += 1
+            self._metrics[section][reason] += 1
 
     @staticmethod
     def _pending_only(entry):
@@ -3436,6 +3594,7 @@ class QbOptimizerPlus(_PluginBase):
         except OSError:
             return False
         self._completed_diagnostic(torrent, 'missing_transfer_history')
+        self._completed_diagnostic(torrent, 'missing_history_backoff', 'admission')
         self._completed_diagnostic(torrent, 'completed_guard_blocked')
         self._protected_hashes.add(torrent.hash)
         return True
@@ -3946,49 +4105,331 @@ class QbOptimizerPlus(_PluginBase):
         return removed
 
     # ---------------- 重复种子去重 ----------------
+    @classmethod
+    def _session_paths(cls, torrent):
+        return tuple(cls._field(torrent, field) or '' for field in
+                     ('save_path', 'download_path', 'temp_path', 'content_path'))
+
+    def _known_roots(self, torrent):
+        paths = self._session_paths(torrent)
+        if (not self._paths_known or not paths[0] or not torrent.hash.strip()
+                or type(torrent.added_on) not in (int, float) or not 0 < torrent.added_on <= time.time()
+                or any(path and (not os.path.isabs(path) or '..' in Path(path).parts or '\x00' in path)
+                       for path in (*paths, self._temp_path))):
+            raise ValueError('无效会话或下载路径')
+        roots = self._roots(torrent)
+        content = paths[-1]
+        if not roots or (content and not any(os.path.commonpath((root, os.path.realpath(content))) == root
+                                             for root in roots)):
+            raise ValueError('内容路径不在下载目录内')
+        return roots
+
+    @staticmethod
+    def _valid_file_evidence(file):
+        progress = getattr(file, 'progress', None)
+        return (getattr(file, 'identity_known', True) and file.size >= 0
+                and getattr(file, 'progress_known', True) and type(progress) in (int, float)
+                and math.isfinite(progress) and 0 <= progress <= 1)
+
+    def _read_upload_guards(self):
+        guards = self._schedule_tables.get('file_upload_guard')
+        if guards is None:
+            guards = self.get_data('file_upload_guard') or {}
+        return guards.get(self._current_downloader, {})
+
+    def _unstarted_guard(self, torrent):
+        """返回当前会话可继续核验的保护记录，None 表示已有独立的保护或活动证据。"""
+        key = torrent.hash
+        entries = self._read_upload_guards()
+        blocked, entry = self._candidate_guard(torrent, entries, self._pending_hashes())
+        if (blocked or not self._add_stopped_candidate(torrent)
+                or any(type(self._field(torrent, field)) not in (int, float)
+                       for field in ('progress', 'time_active', 'downloaded', 'completed', 'completion_on'))
+                or getattr(torrent, 'dlspeed', 0) or getattr(torrent, 'upspeed', 0)
+                or self._get_exclude_reason(torrent) or self._probe_owned(torrent)
+                or key in self._recovering_hashes or key in self._rebuild_slots or key in self._handled_this_run
+                or key in (self.get_data('moved_files_handled') or {})
+                or key in (self.get_data('partfile_rebuilt') or {})
+                or (self.get_data('recovery_state_v2') or {}).get(self._current_downloader, {}).get(key)
+                or self._schedule_entries('probe_pause_pending').get(key, {}).get('added_on') == torrent.added_on
+                or entries.get(key) and entries[key] != entry
+                or any(entry.get(field) for field in ('guard_paused', 'guard_pause_pending', 'skipped',
+                                                       'receipt_errors', 'side_blocked', 'progress',
+                                                       'local_vanished', 'missingfiles', 'pending_since'))
+                or any(state not in ('UNKNOWN', 'LOCAL_PRESENT', 'CONFIRMED')
+                       for state in entry.get('states', {}).values())
+                or any(reason != 'transfer_evidence' for reason in entry.get('unresolved_reasons', {}).values())
+                or any(str(index) not in entry.get('unresolved_reasons', {}) for index in entry.get('unresolved', ()))):
+            return None
+        return entry
+
+    def _eligible_unstarted_duplicate(self, candidate, keeper):
+        return (self._add_stopped_candidate(candidate) and self._dedupe_allowed(candidate, keeper)
+                and candidate.hash.lower() != keeper.hash.lower() and bool(candidate.name.strip())
+                and candidate.name.strip() == keeper.name.strip()
+                and os.path.normpath(candidate.save_path) == os.path.normpath(keeper.save_path)
+                and self._known_roots(candidate) <= self._known_roots(keeper))
+
+    def _unstarted_move_peer(self, downloader_obj, owner, keeper, identity):
+        """只认当前快照里唯一的同组未启动副本，删除前还会重新读取其原始文件进度。"""
+        peers = [t for t in self._ownership_torrents if t.hash.lower() == owner]
+        if len(peers) != 1 or not self._eligible_unstarted_duplicate(peers[0], keeper):
+            return False
+        status, files = self._get_torrent_files_state(downloader_obj, peers[0].hash)
+        return (status == 'READY' and len(files) == len(identity)
+                and all(self._valid_file_evidence(f) and f.progress == 0 and f.index in identity
+                        and (f.name, f.size) == identity[f.index][:2] for f in files))
+
+    @classmethod
+    def _move_owner(cls, row):
+        return str(cls._field(row, 'download_hash') or '').strip().lower()
+
+    def _shared_move(self, duplicate, keeper, file, row, saved, prior, selection_changed, unstarted_owners=()):
+        """回执只能确认目标写入成功，下载归属以最新精确源路径的实际记录为准。"""
+        source = self._field(row, 'src')
+        owner = self._move_owner(row)
+        stamp = self._record_ts(row)
+        target = self._transfer_target_path(row)
+        dest = self._item_info(row, 'dest_fileitem')
+        account = self._field(row, 'account_id') or self._field(dest, 'account_id') or self._spool_account_id
+        targets = {self._norm_receipt_path(path) for path in
+                   (target, self._field(row, 'dest'), self._field(dest, 'path')) if path}
+        if (not owner or not 0 < stamp <= time.time()
+                or source not in self._source_paths(keeper, file.name)
+                or self._field(row, 'status') not in (True, 1) or self._field(row, 'mode') != 'move'
+                or self._record_size(row) != file.size or file.size <= 0 or not target
+                or len(targets) != 1 or '' in targets or '..' in Path(target).parts
+                or self._field(dest, 'account_id') and str(self._field(dest, 'account_id')) != str(account)):
+            return False
+        details = {}
+        # 目录监控按源路径反查时可能取到后来添加的零活动副本。只认主种本会话已核实跳过的文件。
+        misbound = selection_changed and owner in unstarted_owners
+        if owner == keeper.hash.lower() or misbound:
+            if (stamp < keeper.added_on or prior and stamp >= duplicate.added_on or not account
+                    or self._receipt_state(row, file.size, details) != 'CONFIRMED'):
+                return False
+        elif prior and owner != duplicate.hash.lower():
+            # 既往在库记录必须对两个会话各自成立，不能借用一方的识别结果。
+            for task in (duplicate, keeper):
+                if self._classify_prior_library_evidence(task, file, [row], details) != 'CONFIRMED':
+                    return False
+            if selection_changed and self._receipt_state(row, file.size, details) != 'CONFIRMED':
+                return False
+        else:
+            return False
+        identity = (owner, source, self._norm_receipt_path(target), str(account))
+        if not saved:
+            return identity
+        if misbound and (not saved.get('account_id') or not saved.get('dest') or not saved.get('target_path')
+                         or not saved.get('uploaded_at') or 'download_hash' in saved and not saved['download_hash']):
+            return False
+        saved_target = saved.get('target_path') or saved.get('dest')
+        if (saved.get('src') != source or saved.get('size') != file.size
+                or self._norm_receipt_path(saved_target) != self._norm_receipt_path(target)
+                or saved.get('dest') and saved['dest'] != (self._field(row, 'dest') or target)
+                or saved.get('account_id') and str(saved['account_id']) != str(account)
+                or saved.get('download_hash') and saved['download_hash'].lower() != owner
+                or (not prior or saved.get('uploaded_at')) and
+                self._timestamp(saved.get('uploaded_at')) != details.get('uploaded_at')):
+            return False
+        return identity
+
+    def _unstarted_duplicate_evidence(self, downloader_obj, duplicate, keeper, files, keeper_files):
+        """两次独立读取 qB 文件、精确整理历史与回执。此处绝不接管暂停或写入保护记录。"""
+        try:
+            if (not self._eligible_unstarted_duplicate(duplicate, keeper)
+                    or keeper.hash in self._pending_hashes() | self._removed_hashes | self._external_gone_hashes):
+                return 'BLOCKED', 'session'
+            if (not files or not keeper_files or not 0 <= keeper.progress <= 1
+                    or any(not self._valid_file_evidence(f) or f.progress != 0 for f in files)
+                    or any(not self._valid_file_evidence(f) for f in keeper_files)):
+                return 'BLOCKED', 'file_progress'
+            identity = self._file_identity(files)
+            retained = self._file_identity(keeper_files)
+            if (identity.keys() != retained.keys() or len(identity) != len(files) or len(retained) != len(keeper_files)
+                    or any(identity[i][:2] != retained[i][:2] for i in identity)
+                    or len({self._alias(f.name) for f in files}) != len(files)):
+                return 'BLOCKED', 'file_identity'
+            entries = self._read_upload_guards()
+            entry = entries.get(duplicate.hash, {})
+            main = entries.get(keeper.hash, {})
+            changed = {i for i in identity if identity[i] != retained[i]}
+            if changed and (main.get('added_on') != keeper.added_on or not changed <= set(main.get('skipped', ()))
+                            or any(not identity[i][2] or retained[i][2] for i in changed)):
+                return 'BLOCKED', 'selection'
+            unstarted_owners = set()
+            activity = (self._field(keeper, field) for field in ('progress', 'downloaded', 'completed'))
+            if changed and any(type(value) in (int, float) and math.isfinite(value) and value > 0 for value in activity):
+                unstarted_owners.add(duplicate.hash.lower())
+            states = entry.get('states', {})
+            reasons = entry.get('unresolved_reasons', {})
+            confirmed = entry.get('confirmed_files', {})
+            prior = entry.get('prior_moved', {})
+            if (not (states.keys() | reasons.keys() | confirmed.keys() | prior.keys()) <= set(map(str, identity))
+                    or not set(entry.get('initial_selected', ())) <= {i for i in identity if identity[i][2]}
+                    or (confirmed.keys() | reasons.keys()) & prior.keys()):
+                return 'BLOCKED', 'guard_identity'
+
+            present, _ = self._local_files(duplicate, files, strict=True)
+            keeper_present, _ = self._local_files(keeper, keeper_files, strict=True)
+            main_files = {f.index: f for f in keeper_files}
+            rows = self._get_transfer_records(duplicate, files, include_old=True, force_refresh=True)
+            by_source = defaultdict(list)
+            # 按 hash 命中的每一行都必须是精确源路径的最新有效记录，包括目录外及被覆盖的旧记录。
+            unverified = {id(row) for row in rows if self._move_owner(row) == duplicate.hash.lower()}
+            bound_to_duplicate = bool(unverified)
+            oldest = min(keeper.added_on, duplicate.added_on, time.time() - self.RECENT_LIBRARY_DEDUPE_SECONDS)
+            for row in rows:
+                stamp = self._record_ts(row)
+                if stamp and stamp < oldest:
+                    continue
+                by_source[self._field(row, 'src')].append(row)
+            shared = False
+            for file in files:
+                index = file.index
+                key = str(index)
+                local = index in present
+                state = states.get(key, 'UNKNOWN')
+                if state == 'LOCAL_PRESENT' and not local:
+                    return 'BLOCKED', 'local_vanished'
+                if local and (index not in keeper_present or not main_files[index].priority
+                              or main_files[index].progress <= 0):
+                    return 'BLOCKED', 'local_owner'
+                matching = [row for path in self._source_paths(duplicate, file.name) for row in by_source[path]]
+                required = (key in reasons or key in confirmed or key in prior or state == 'CONFIRMED'
+                            or index in changed)
+                if not matching and not required:
+                    shared |= local
+                    continue
+                if local or not matching or any(not self._record_ts(row) for row in matching):
+                    return 'BLOCKED', 'conflicting_history'
+                latest = max(map(self._history_order, matching))
+                latest_rows = [row for row in matching if self._history_order(row) == latest]
+                if index in changed and unstarted_owners:
+                    for row in latest_rows:
+                        owner = self._move_owner(row)
+                        if (owner and owner != keeper.hash.lower() and owner not in unstarted_owners
+                                and self._unstarted_move_peer(downloader_obj, owner, keeper, identity)):
+                            unstarted_owners.add(owner)
+                saved = prior.get(key) if key in prior else confirmed.get(key)
+                # 同时间、同 ID 的重复查询结果可以合并，来源或目标相互矛盾时拒绝。
+                moves = {self._shared_move(duplicate, keeper, file, row, saved, key in prior, index in changed,
+                                           unstarted_owners) for row in latest_rows}
+                if ((key in confirmed or key in prior) and not saved) or len(moves) != 1 or False in moves:
+                    return 'BLOCKED', 'unverified_move'
+                unverified.difference_update(map(id, latest_rows))
+                shared = True
+            if unverified:
+                return 'BLOCKED', 'duplicate_history'
+            if bound_to_duplicate:
+                return 'SHARED', 'misbound_owner'
+            return ('SHARED', 'keeper_verified') if shared else ('CLEAN', 'no_history')
+        except Exception as error:
+            logger.warning(f'未启动重复记录证据读取失败 {duplicate.hash} ({type(error).__name__})')
+            return 'BLOCKED', 'unavailable'
+
     def _dedupe_torrents(self, downloader_obj, torrents):
-        """
-        同一保存目录下同名、且文件完全相同的种子会往同一个文件夹写同名文件，互相覆盖、出现 File exists / I/O 错误。
-        每组只保留下载量最多的一个（命中过滤设置的优先保留），其余未完成的只删除种子记录、不删除文件；
-        已完成的副本不处理（文件被整理移走后由清理功能处理）。
-        同名但文件不同的（如每集一个种子却共用季包名）不是重复，不处理；取不到文件列表时也不处理。
-        """
+        """普通组照常处理。未启动积压按下载器分别轮转，给两类组各留出处理机会。"""
         prefix = "【功能9-重复种子】"
         excluded = self._removed_hashes | self._external_gone_hashes | self._metadata_hashes | self._pending_hashes()
-        groups = {}
+        groups = defaultdict(list)
         for torrent in torrents:
-            if torrent.hash in excluded or not torrent.name or not os.path.isabs(torrent.save_path):
+            progress = getattr(torrent, 'progress', None)
+            if (torrent.hash in excluded or not torrent.name or not os.path.isabs(torrent.save_path or '')
+                    or type(progress) not in (int, float) or not 0 <= progress <= 1):
                 continue
-            key = (os.path.normpath(torrent.save_path.replace('\\', '/')), torrent.name.strip())
-            groups.setdefault(key, []).append(torrent)
-        multi = [(name, named) for (_, name), named in groups.items() if len(named) >= 2]
-        add_stopped_multi = [pair for pair in multi if any(self._add_stopped_candidate(item) for item in pair[1])]
-        other_multi = [pair for pair in multi if not any(self._add_stopped_candidate(item) for item in pair[1])]
-        cursors = getattr(self, '_dedupe_cursors', None)
-        if cursors is None:
-            cursors = self._dedupe_cursors = {}
-        dl_key = self._current_downloader or ''
-        remaining_groups = max(0, self.MAX_ADD_STOPPED_DEDUPE_GROUPS - self._dedupe_groups)
-        if add_stopped_multi and remaining_groups > 0:
-            offset = cursors.get(dl_key, 0) % len(add_stopped_multi)
-            add_stopped_multi = add_stopped_multi[offset:] + add_stopped_multi[:offset]
-            step = min(len(add_stopped_multi), remaining_groups)
-            cursors[dl_key] = (offset + step) % len(add_stopped_multi)
-        for name, named in other_multi + add_stopped_multi:
-            if any(self._add_stopped_candidate(item) for item in named):
-                if (self._dedupe_groups >= self.MAX_ADD_STOPPED_DEDUPE_GROUPS
-                        or self._dedupe_members + len(named) > self.MAX_ADD_STOPPED_DEDUPE_MEMBERS and self._dedupe_members > 0):
-                    continue
+            groups[(os.path.normpath(torrent.save_path.replace('\\', '/')), torrent.name.strip())].append(torrent)
+        if not hasattr(self, '_dedupe_cursors'):
+            self._dedupe_cursors = {}
+            self._dedupe_batches = {}
+        batches = self._dedupe_batches.setdefault(self._current_downloader, {})
+        queues = {True: [], False: []}
+        for key, named in groups.items():
+            if len(named) < 2:
+                continue
+            count = sum(self._add_stopped_candidate(t) for t in named)
+            if count:
+                queues[count < len(named)].append(key)
+            else:
+                self._dedupe_file_groups(downloader_obj, named, prefix)
+        for key in batches.keys() - set(queues[True]) - set(queues[False]):
+            del batches[key]
+        for mixed, keys in queues.items():
+            keys.sort()
+            cursor = self._dedupe_cursors.get((self._current_downloader, mixed))
+            if cursor:
+                split = next((i for i, key in enumerate(keys) if key > cursor), 0)
+                queues[mixed] = keys[split:] + keys[:split]
+        slots = min(self.MAX_ADD_STOPPED_DEDUPE_GROUPS - self._dedupe_groups,
+                    (self.MAX_ADD_STOPPED_DEDUPE_MEMBERS - self._dedupe_members) // 2)
+        if slots <= 0:
+            return
+        mixed_slots = min(len(queues[True]), max(slots - min(2, len(queues[False])), 0))
+        chosen = queues[True][:mixed_slots] + queues[False][:slots - mixed_slots]
+        batching = self._batch_guards
+        self._batch_guards = True
+        try:
+            for position, key in enumerate(chosen):
+                # 后续每组至少留下两个名额，超大组的先前主种也占用本批名额。
+                limit = self.MAX_ADD_STOPPED_DEDUPE_MEMBERS - self._dedupe_members - 2 * (len(chosen) - position - 1)
+                named = groups[key]
+                if len(named) > limit:
+                    named = self._dedupe_batch(downloader_obj, named, batches.setdefault(key, {}), limit)
+                else:
+                    batches.pop(key, None)
                 self._dedupe_groups += 1
                 self._dedupe_members += len(named)
-            by_files = {}
-            for torrent in named:
-                by_files.setdefault(self._files_signature(downloader_obj, torrent), []).append(torrent)
-            if len(by_files) > 1:
-                logger.info(f"{prefix}{name}: {len(named)}个同名种子的文件不同（如每集一个种子），只合并文件相同的")
-            for signature, members in by_files.items():
-                if signature is not None and len(members) > 1:
-                    self._dedupe_same_files(downloader_obj, members, prefix)
+                self._dedupe_cursors[(self._current_downloader, position < mixed_slots)] = key
+                self._dedupe_file_groups(downloader_obj, named, prefix)
+        finally:
+            self._batch_guards = batching
+            self._flush_guards()
+            self._flush_backoff()
+
+    def _keeper_rank(self, torrent):
+        guards = self._schedule_entries('file_upload_guard')
+        unstarted = self._add_stopped_candidate(torrent)
+        return (torrent.progress, bool(self._get_exclude_reason(torrent)), not unstarted,
+                not (torrent.hash in self._protected_hashes or guards.get(torrent.hash, {}).get('guard_paused')),
+                self._first_int_attr(torrent, ['seeding_time']), self._first_int_attr(torrent, ['downloaded', 'completed']),
+                (-self._first_int_attr(torrent, ['added_on']), torrent.hash) if unstarted else ())
+
+    def _dedupe_batch(self, downloader_obj, named, batch, limit):
+        """游标只跨过实际读过的成员。不同文件签名各自保留主种，并在新批次重读其清单。"""
+        sessions = {(t.hash, getattr(t, 'added_on', None)): t for t in named}
+        seen = batch.setdefault('seen', set())
+        keepers = batch.setdefault('keepers', {})
+        if seen.issuperset(sessions):
+            seen.clear()
+            keepers.clear()
+        selected = {}
+        for torrent in sorted(named, key=self._keeper_rank, reverse=True):
+            session = torrent.hash, getattr(torrent, 'added_on', None)
+            if session in seen:
+                continue
+            if len(selected) >= limit or (len(selected) == limit - 1 and
+                                          any(ref not in selected for ref in keepers.values())):
+                break
+            selected[session] = torrent
+            seen.add(session)
+            signature = self._files_signature(downloader_obj, torrent)
+            if signature is None:
+                continue
+            ref = keepers.get(signature)
+            if ref in sessions:
+                selected[ref] = sessions[ref]
+                if self._files_signature(downloader_obj, sessions[ref]) == signature:
+                    continue
+            keepers[signature] = session
+        return list(selected.values())
+
+    def _dedupe_file_groups(self, downloader_obj, named, prefix):
+        by_files = defaultdict(list)
+        for torrent in named:
+            by_files[self._files_signature(downloader_obj, torrent)].append(torrent)
+        for signature, members in by_files.items():
+            if signature is not None and len(members) > 1:
+                self._dedupe_same_files(downloader_obj, members, prefix)
 
     def _files_signature(self, downloader_obj, torrent):
         """种子内文件的（路径，大小）集合，用于判断同名种子是否真的是同一份内容"""
@@ -4000,40 +4441,56 @@ class QbOptimizerPlus(_PluginBase):
             return None
         return tuple(sorted((str(getattr(f, 'name', '')), int(getattr(f, 'size', 0) or 0)) for f in files))
 
-    def _dedupe_allowed(self, torrent):
-        blocked, guard = self._candidate_guard(torrent, self._schedule_entries('file_upload_guard'), self._pending_hashes())
+    def _dedupe_allowed(self, torrent, keeper=None):
+        if self._add_stopped_candidate(torrent):
+            guard = self._unstarted_guard(torrent)
+            if guard is None or (keeper is None and self._has_guard_history(guard)):
+                return False
+            history = self._get_download_history(torrent.hash)
+            return self._field(history, 'download_hash') == torrent.hash and self._automatic_source(history)
+        blocked, _ = self._candidate_guard(torrent, self._schedule_entries('file_upload_guard'), self._pending_hashes())
         if (blocked or self._get_exclude_reason(torrent) or torrent.hash in self._recovering_hashes
                 or torrent.state.lower() in ('uploading', 'stalledup', 'queuedup', 'forcedup')
                 or self._probe_owned(torrent)):
             return False
-        if self._add_stopped_candidate(torrent):
-            history = self._get_download_history(torrent.hash)
-            return (self._field(history, 'download_hash') == torrent.hash and self._automatic_source(history)
-                    and not self._has_guard_history(guard))
         return bool(self._alive([torrent]))
 
     def _dedupe_same_files(self, downloader_obj, members, prefix):
         guards = self._schedule_entries('file_upload_guard')
-        members.sort(key=lambda t: (t.progress, bool(self._get_exclude_reason(t)), not self._add_stopped_candidate(t),
-                                    not (t.hash in self._protected_hashes or guards.get(t.hash, {}).get('guard_paused')),
-                                    self._first_int_attr(t, ['seeding_time']),
-                                    self._first_int_attr(t, ['downloaded', 'completed'])),
-                     reverse=True)
+        members.sort(key=self._keeper_rank, reverse=True)
         keeper = members[0]
         keeper_protected = (keeper.hash in self._protected_hashes or guards.get(keeper.hash, {}).get('guard_paused'))
+        ready, bound_owners = [], []
         for dup in members[1:]:
-            if dup.hash == keeper.hash or not self._dedupe_allowed(dup):
+            if dup.hash == keeper.hash:
                 continue
-            if keeper_protected and not self._add_stopped_candidate(dup):
+            unstarted = self._add_stopped_candidate(dup)
+            if not unstarted and (keeper_protected or not self._dedupe_allowed(dup)):
                 continue
             # 已完成且仍在积极做种（uploading/stalledUP/queuedUP/forcedUP）的辅种保留；
             # 若已停止（stoppedUP/pausedUP/error）且同目录同文件已有 keeper，删除多余种子记录避免多 owner 死锁
             dup_state = (getattr(dup, 'state', '') or '').lower()
             if getattr(dup, 'progress', 0) >= 1 and not any(k in dup_state for k in ('stopped', 'paused', 'error', 'missing')):
                 continue
-            if self._upload_blocked(downloader_obj, dup) or self._evidence_cache[dup.hash]['side_blocked']:
+            if unstarted:
+                status, reason = self._unstarted_duplicate_evidence(
+                    downloader_obj, dup, keeper, self._get_torrent_files(downloader_obj, dup.hash),
+                    self._get_torrent_files(downloader_obj, keeper.hash))
+                if status == 'BLOCKED':
+                    logger.debug(f'{prefix}保留未启动记录 {dup.hash} ({reason})')
+                    continue
+                if reason == 'misbound_owner':
+                    bound_owners.append(dup)
+                    continue
+            elif self._upload_blocked(downloader_obj, dup) or self._evidence_cache[dup.hash]['side_blocked']:
                 continue
+            ready.append(dup)
+        # 其余副本在删除前还要从实时快照复核错绑对象，故最后才删除被引用的副本。
+        for dup in ready + bound_owners:
             if not self._delete_torrent(downloader_obj, dup, members, prefix, record_only=True, duplicate_of=keeper):
+                if bound_owners and self._add_stopped_candidate(dup):
+                    # 本轮未确认副本离场，保留被引用对象供下轮重试。
+                    break
                 continue
             logger.info(f"{prefix}同目录同名重复，删除种子记录（保留文件）: {dup.name} "
                         f"[{dup.hash[:8]} 进度{getattr(dup, 'progress', 0) * 100:.0f}%]，保留 [{keeper.hash[:8]} 进度{getattr(keeper, 'progress', 0) * 100:.0f}%]")
@@ -5089,7 +5546,10 @@ class QbOptimizerPlus(_PluginBase):
                 self._last_start_reason = 'budget'
                 return False
         paths = self._schedule_paths(torrent)
-        if (not paths and not metadata) or self._path_conflict(paths, owners, key):
+        if ((not paths and not metadata) or
+                (self._path_conflict(paths, owners, key) and
+                 (metadata or probing or not self._resume_path_clear(
+                     downloader_obj, torrent, paths, owners, paused_by_plugin, final=True)))):
             self._last_start_reason = 'path_conflict'
             return False
         if probing and self._spool_thaw_slots is not None:
@@ -5111,6 +5571,10 @@ class QbOptimizerPlus(_PluginBase):
                     or self._get_exclude_reason(live)):
                 self._last_start_detail = 'session_changed'
                 return False
+            torrent = live
+        if not metadata and self._replacement_resume_hold(torrent, paused_by_plugin):
+            self._last_start_reason = 'replacement_resume_hold'
+            return False
         if (new_start or metadata) and not self._record_admission():
             self._last_start_reason = 'quota'
             return False
@@ -5566,6 +6030,7 @@ class QbOptimizerPlus(_PluginBase):
                 return set()
             if (self._quick_mode and state in ('stoppedup', 'pausedup') and float(torrent.progress or 0) >= 1
                     and self._absent_owner_paths(torrent, roots, paths, pending=pending, partfiles=partfiles)):
+                self._completed_diagnostic(torrent, 'completed_shell_released', 'admission')
                 return set()
             return paths or roots
         active = (state.startswith('checking') or torrent.hash in self._rechecked_this_run
@@ -5593,6 +6058,8 @@ class QbOptimizerPlus(_PluginBase):
             return paths
         try:
             if not self._local_files(torrent, files)[0]:
+                if state in ('stoppedup', 'pausedup'):
+                    self._completed_diagnostic(torrent, 'completed_shell_released', 'admission')
                 return set()
         except OSError:
             pass
@@ -5606,13 +6073,22 @@ class QbOptimizerPlus(_PluginBase):
             key = torrent.hash
             if key == exclude_hash or key in self._removed_hashes or key in self._external_gone_hashes:
                 continue
-            signature = (torrent.state, getattr(torrent, 'added_on', None), torrent.save_path,
-                         getattr(torrent, 'content_path', ''), getattr(torrent, 'progress', None))
+            signature = (torrent.state, getattr(torrent, 'added_on', None), self._session_paths(torrent),
+                         self._temp_path, self._paths_known, self._quick_mode, self._qb_add_stopped,
+                         self._enable_download_threshold, torrent.name, getattr(torrent, 'size', None),
+                         self._mp_tagged(torrent), self._mp_sources.get(key),
+                         tuple(getattr(torrent, field, None) for field in
+                               ('progress', 'downloaded', 'completed', 'time_active', 'completion_on')),
+                         self._probe_owned(torrent), key in pending, key in partfiles, key in self._rechecked_this_run)
             cached = self._occupied_cache.get(key)
             if cached is None or cached[0] != signature:
                 cached = self._occupied_cache[key] = (
                     signature, self._owner_paths(downloader_obj, torrent, pending=pending, partfiles=partfiles))
             occupied.update(cached[1], key)
+            if cached[1] and self._first_int_attr(torrent, ['progress']) >= 1:
+                self._completed_owners[key] = torrent
+            else:
+                self._completed_owners.pop(key, None)
             if self._quick_mode and key not in self._files_cache:
                 self._conservative_paths.update(cached[1], key)
         return occupied
@@ -5624,7 +6100,98 @@ class QbOptimizerPlus(_PluginBase):
     def _path_conflict(self, paths, occupied, key):
         if self._started_paths.conflicts(paths):
             return True
-        return self._path_index(occupied).conflicts(paths, key)
+        index = self._path_index(occupied)
+        if not index.conflicts(paths, key):
+            return False
+        if self._completed_owners and not self._quick_mode and getattr(self, '_metrics', None) is not None:
+            for owner in index.conflict_owners(paths, key) & self._completed_owners.keys():
+                self._completed_diagnostic(self._completed_owners[owner], 'completed_owner_conflict', 'admission')
+        return True
+
+    def _resume_owner_safe(self, downloader_obj, owner, roots, local, *, final):
+        guard = self._unstarted_guard(owner)
+        if (guard is None or not self._known_roots(owner) <= roots or guard.get('confirmed_files')
+                or guard.get('prior_moved') or guard.get('unresolved') or guard.get('unresolved_reasons')
+                or any(state == 'CONFIRMED' for state in guard.get('states', {}).values())):
+            return False
+        recorded = {int(i) for i, state in guard.get('states', {}).items() if state == 'LOCAL_PRESENT'}
+        if not recorded and not self._is_add_stopped_new(owner):
+            return False
+        if final or owner.hash not in self._files_cache:
+            if self._resume_owner_reads >= self.MAX_RESUME_OWNER_READS:
+                return False
+            self._resume_owner_reads += 1
+        if final:
+            status, files = self._get_torrent_files_state(downloader_obj, owner.hash)
+            previous = self._files_cache.get(owner.hash)
+            if status != 'READY' or (previous and self._file_identity(previous[1]) != self._file_identity(files)):
+                return False
+        else:
+            files = self._get_torrent_files(downloader_obj, owner.hash)
+        if not files or any(not self._valid_file_evidence(f) or f.progress != 0 for f in files):
+            return False
+        present, _ = self._local_files(owner, files, strict=True)
+        return (recorded <= present and
+                all((self._alias(f.name), f.size) in local for f in files if f.index in present))
+
+    def _resume_path_clear(self, downloader_obj, torrent, paths, occupied, paused_by_plugin, *, final=False):
+        """只对本次主轮恢复核验冲突方。完整索引继续保护新种、试速和其他任务。"""
+        key = torrent.hash
+        if (self._quick_mode or key not in (paused_by_plugin or ())
+                or self._started_paths.conflicts(paths) or self._probe_owned(torrent)):
+            return False
+        try:
+            conflicts = occupied.conflict_owners(paths, key)
+            if not conflicts or None in conflicts:
+                return False
+            # 多个候选同时进入背包时，已通过初筛的任务也要留足最终复核名额。
+            reads = len(conflicts)
+            if not final:
+                reads += self._resume_reserved_reads + len(conflicts - self._files_cache.keys())
+            if self._resume_owner_reads + reads > self.MAX_RESUME_OWNER_READS:
+                return False
+            owners = {t.hash: t for t in self._ownership_torrents}
+            if not conflicts <= owners.keys():
+                return False
+            if final:
+                rows = downloader_obj.qbc.torrents_info()
+                snapshot = [SimpleNamespace(**t) if isinstance(t, dict) else t for t in rows]
+                live = {t.hash: t for t in snapshot}
+                if len(snapshot) != len(live) or key not in live or not conflicts <= live.keys():
+                    return False
+                for before in [torrent, *(owners[h] for h in conflicts)]:
+                    after = live[before.hash]
+                    if (before.added_on != after.added_on or before.state != after.state
+                            or before.name != after.name or self._session_paths(before) != self._session_paths(after)
+                            or self._get_exclude_reason(after)):
+                        return False
+                torrent = live[key]
+                # 窗口期新出现的写入方也必须继续阻塞，且所有原冲突方仍须逐个复核。
+                latest = self._occupied_paths(downloader_obj, snapshot)
+                if latest.conflict_owners(paths, key) - conflicts:
+                    return False
+                owners = live
+            if not self._unfinished_pause(torrent) or not any(
+                    getattr(torrent, field, 0) > 0 for field in ('progress', 'downloaded', 'completed')):
+                return False
+            roots = self._known_roots(torrent)
+            files = self._get_torrent_files(downloader_obj, key)
+            if not files or any(not self._valid_file_evidence(f) for f in files):
+                return False
+            present, _ = self._local_files(torrent, files, strict=True)
+            local = {(self._alias(f.name), f.size) for f in files
+                     if f.priority and f.size > 0 and f.progress > 0 and f.index in present}
+            if not local:
+                return False
+            if not all(self._resume_owner_safe(downloader_obj, owners[h], roots, local, final=final)
+                       for h in conflicts):
+                return False
+            if not final:
+                self._resume_reserved_reads += len(conflicts)
+            return True
+        except Exception as error:
+            logger.debug(f'共享路径恢复核验失败 {key} ({type(error).__name__})')
+            return False
 
     def _candidate_guard(self, torrent, guards, pending):
         key = torrent.hash
@@ -5675,8 +6242,27 @@ class QbOptimizerPlus(_PluginBase):
                     self._metrics['rejected'][self._last_start_detail] += 1
         if reason in ('budget', 'quota', 'deadline', 'path_group_dup', 'guard_paused'):
             return
-        self._backoff_entries()[torrent.hash] = dict(until=time.time() + 600, added_on=torrent.added_on, reason=reason)
+        entry = dict(until=time.time() + 600, added_on=torrent.added_on, reason=reason)
+        if reason == 'path_conflict':
+            entry['paths'] = sorted(self._schedule_paths(torrent))
+        self._backoff_entries()[torrent.hash] = entry
         self._backoff_dirty = True
+
+    def _thaw_path_backoff(self, torrents, occupied):
+        entries = self._backoff_entries()
+        if not entries or not self._paths_known:
+            return
+        now = time.time()
+        for torrent in torrents:
+            entry = entries.get(torrent.hash)
+            if (not entry or entry.get('reason') != 'path_conflict' or entry.get('until', 0) <= now
+                    or not torrent.added_on or entry.get('added_on') != torrent.added_on):
+                continue
+            paths = self._schedule_paths(torrent)
+            # 文件深查可能额外发现其他顶层目录。快照只有 content_path 时仍须检查这些目录。
+            if paths and not self._path_conflict(paths | set(entry.get('paths', ())), occupied, torrent.hash):
+                del entries[torrent.hash]
+                self._backoff_dirty = True
 
     def _deferred(self, torrent):
         entry = self._backoff_entries().get(torrent.hash)
@@ -5809,6 +6395,7 @@ class QbOptimizerPlus(_PluginBase):
         if budget <= 0 or quota <= 0:
             return selected, oversize, measured, checks
         occupied = self._path_index(occupied)
+        self._thaw_path_backoff(candidates, occupied)
         claimed = _PathIndex()
         signatures = set()
         pending = self._pending_hashes()
@@ -6304,7 +6891,15 @@ class QbOptimizerPlus(_PluginBase):
         had_slow = bool(slow_entries)
         claimed = _PathIndex()
         resume_slots = self._spool_thaw_slots
+        misses = self.get_data('replacement_miss') or {}
+        holds = self._schedule_entries('replacement_resume_hold')
         for torrent in running + paused + window:
+            key = torrent.hash
+            if (key in holds or key in paused_by_plugin and key in misses) and self._replacement_resume_hold(
+                    torrent, paused_by_plugin, miss=misses.get(key, {}), switch=switch_ts.get(key, {})):
+                if getattr(self, '_metrics', None) is not None:
+                    self._metrics['rejected']['replacement_resume_hold'] += 1
+                continue
             rinfo = self._remaining_download_info(downloader_obj, torrent)
             if not rinfo or rinfo[0] <= 0:
                 continue
@@ -6312,8 +6907,9 @@ class QbOptimizerPlus(_PluginBase):
             is_running = torrent.hash in running_hashes
             if not is_running:
                 paths = self._schedule_paths(torrent)
-                if (not paths or self._path_conflict(paths, occupied, torrent.hash)
-                        or claimed.conflicts(paths) or resume_slots == 0):
+                if (not paths or claimed.conflicts(paths) or resume_slots == 0
+                        or (self._path_conflict(paths, occupied, torrent.hash)
+                            and not self._resume_path_clear(downloader_obj, torrent, paths, occupied, paused_by_plugin))):
                     measured.discard(torrent.hash)
                     continue
             if is_running and largest_completing > 0:
@@ -6583,6 +7179,20 @@ class QbOptimizerPlus(_PluginBase):
                     if torrent_hash in yielding:
                         switch_ts[torrent_hash].update(yield_pause=True, downloader=self._current_downloader,
                                                        added_on=torrent.added_on)
+                    miss = misses.get(torrent_hash, {})
+                    if ((torrent_hash in stalled or torrent_hash in self._confirmed_dead)
+                            and self._verified_empty_search(torrent, miss)):
+                        # qB 异步暂停或回查超时时，下一轮仍能核验本次让位及期间的字节变化。
+                        switch = switch_ts[torrent_hash]
+                        switch.update(added_on=torrent.added_on, downloader=self._current_downloader,
+                                      verified_miss_ts=miss.get('ts'),
+                                      pause_snapshot={k: getattr(torrent, k, None) for k in self.RESUME_COUNTERS})
+                        try:
+                            live = self._session(downloader_obj.qbc, torrent_hash)
+                            if live and live.added_on == torrent.added_on:
+                                self._replacement_resume_hold(live, paused_by_plugin, miss=miss, switch=switch)
+                        except Exception as error:
+                            logger.warning(f'{prefix}已暂停，冷却证据待下轮复核 {torrent_hash} ({type(error).__name__})')
                     paused_names.append(f"• {self._name(torrent.name)}\n  平均 {speed:.2f}MB/s，比其它种子慢，先让出空间 · 还需 {StringUtils.str_filesize(remaining)}")
                     logger.info(f"{prefix}暂停: {torrent.name}（平均{speed:.2f}MB/s，剩余{StringUtils.str_filesize(remaining)}）")
                 else:
@@ -6993,6 +7603,7 @@ class QbOptimizerPlus(_PluginBase):
     def _lightweight_candidates(self, torrents, speed_ema, downloader_obj=None, occupied=None, budget=math.inf):
         candidates = []
         occupied = self._path_index(occupied)
+        self._thaw_path_backoff(torrents, occupied)
         signatures = set()
         guards = self._schedule_entries('file_upload_guard')
         pending = self._pending_hashes()
@@ -7038,6 +7649,8 @@ class QbOptimizerPlus(_PluginBase):
         limit = self.PROBE_NEW_PER_RUN
         if occupied is None:
             occupied = self._occupied_paths(downloader_obj, self._ownership_torrents)
+        if not lightweight:
+            self._thaw_path_backoff(torrents, occupied)
         if lightweight:
             if full_sample and deadline - time.monotonic() < self.PROBE_BACKLOG_MIN_SECONDS + 2.5:
                 self._skip_probe('deadline')
