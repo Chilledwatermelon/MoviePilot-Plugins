@@ -154,9 +154,13 @@ class OfflineCase(unittest.TestCase):
         self.files = {}
         self.qbc.torrents_files.side_effect = lambda torrent_hash: TorrentFilesList(self.files[torrent_hash])
         self.qbc.torrents_info.side_effect = self.info
+        self.qbc.torrents_delete.side_effect = self.delete_session
         self.downloader.get_torrents.side_effect = lambda: (list(self.torrents.values()), None)
         self.receipts = self.root / 'yiyi-upload-receipts.json'
         self.status = self.root / 'yiyi-spool-status.json'
+
+    def delete_session(self, *, torrent_hashes, delete_files):
+        self.torrents.pop(torrent_hashes, None)
 
     def info(self, torrent_hashes=None, **kwargs):
         if torrent_hashes is None:
@@ -487,10 +491,10 @@ class OwnershipTests(OptimizerCase):
         self.assertNotEqual(ownership(neighbor, 'NO_METADATA', [], {'meta'})[0], 'NO_PAYLOAD')
 
     def test_no_payload_allowed_but_pending_unactionable_owner_blocks(self):
-        torrent = self.torrent()
         neighbor = self.torrent('meta', state='metaDL', files=[])
         for key in ('replacement_pending', 'partfile_pending', None):
             self.advance(1)
+            torrent = self.torrent()
             self.plugin.data.pop('replacement_pending', None)
             self.plugin.data.pop('partfile_pending', None)
             if key:
@@ -508,13 +512,13 @@ class OwnershipTests(OptimizerCase):
                                  ('a.mkv', 'a.mkv', {'save_path': '/different', 'temp_path': str(self.root)})]:
             with self.subTest(own=own, peer=peer):
                 self.advance(1)
-                self.files['old'] = [self.file(own)]
+                torrent = self.torrent(files=[self.file(own)])
                 self.torrent('peer', files=[self.file(peer, priority=0)], **roots)
                 self.assertTrue(self.plugin._delete_torrent(self.downloader, torrent, [], ''))
                 self.assertFalse(self.qbc.torrents_delete.call_args.kwargs['delete_files'])
         self.advance(1)
         self.torrents.pop('peer')
-        self.files['old'].append(self.file('extra', priority=0))
+        torrent = self.torrent(files=[*self.files['old'], self.file('extra', priority=0)])
         self.assertTrue(self.plugin._delete_torrent(self.downloader, torrent, [], ''))
         self.assertFalse(self.qbc.torrents_delete.call_args.kwargs['delete_files'])
 
