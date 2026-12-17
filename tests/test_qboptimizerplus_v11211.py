@@ -458,6 +458,7 @@ class EpisodePathTests(SchedulingReplay):
 
     def test_large_shared_folder_does_not_starve_other_shows_or_main_window(self):
         (self.root / 'BigShow').mkdir()
+        (self.root / 'BigShow/existing.mkv.!qB').touch()
         for i in range(20):
             self.new(f'big{i:02}', name='BigShow',
                      content_path=str(self.root / 'BigShow' / f'E{i:02}.mkv'),
@@ -476,6 +477,31 @@ class EpisodePathTests(SchedulingReplay):
         self.assertFalse(any(h.startswith('big') for h in self.plugin._path_preflights))
         self.assertLessEqual(len(self.plugin._checked_new | self.plugin._path_preflights),
                              self.plugin.MAX_ADD_STOPPED_CHECKS)
+
+    def test_empty_leftover_folder_releases_fresh_episodes_without_preflight_reads(self):
+        (self.root / 'EmptyShow').mkdir()
+        for i in range(12):
+            self.new(f'ep{i:02}', name='EmptyShow',
+                     content_path=str(self.root / 'EmptyShow' / f'E{i:02}.mkv'),
+                     files=[self.file(f'EmptyShow/E{i:02}.mkv')])
+        occupied = self.plugin._occupied_paths(self.downloader, self.snapshot())
+        self.assertFalse(occupied)
+        self.assertFalse(self.plugin._path_preflights)
+        self.qbc.torrents_files.assert_not_called()
+
+    def test_path_preflight_cursor_rotates_to_skipped_large_group(self):
+        for folder, count in [('A_Mid', 6), ('B_Big', 11), ('C_Small', 2)]:
+            (self.root / folder).mkdir()
+            (self.root / folder / 'seed.mkv.!qB').touch()
+            for i in range(count):
+                self.new(f'{folder}_{i}', name=folder,
+                         content_path=str(self.root / folder / f'E{i:02}.mkv'),
+                         files=[self.file(f'{folder}/E{i:02}.mkv')])
+        first = self.plugin._plan_path_preflights(self.snapshot(), set())
+        self.assertEqual({h.split('_')[0] for h in first}, {'A', 'C'})
+        self.plugin._path_preflights.clear()
+        second = self.plugin._plan_path_preflights(self.snapshot(), set())
+        self.assertEqual({h.split('_')[0] for h in second}, {'B'})
 
 
 class MovedShellTests(SchedulingReplay):
@@ -708,6 +734,35 @@ class MovedShellTests(SchedulingReplay):
         self.plugin._review_moved_shells(self.downloader, self.snapshot())
         self.assertEqual(len(self.plugin._reviewed_shells), 3)
 
+    def test_dict_subclass_torrent_preserves_state_enum_after_review_delete(self):
+        class AttrDictTorrent(dict):
+            def __getattr__(self, item):
+                try:
+                    return self[item]
+                except KeyError as err:
+                    raise AttributeError(item) from err
+
+            def __setattr__(self, key, value):
+                self[key] = value
+
+            @property
+            def state_enum(self):
+                st = str(self.get('state', '')).lower()
+                return Obj(is_downloading=st in ('downloading', 'stalleddl'),
+                           is_uploading=st in ('uploading', 'stalledup'))
+
+        self.assertTrue(self.verify())
+        self.plugin._queue_moved_shell(self.shell, 'quick')
+        dl = self.sized('active', 2, state='downloading', dlspeed=5 * MIB)
+        wrapped = {k: AttrDictTorrent(vars(v)) for k, v in self.torrents.items()}
+        self.torrents.clear()
+        self.torrents.update(wrapped)
+        self.run_round()
+        self.qbc.torrents_delete.assert_called_once_with(delete_files=False, torrent_hashes='shell')
+        self.assertTrue(hasattr(self.plugin._as_torrent_obj(wrapped['active']), 'state_enum'))
+        self.assertEqual(self.torrents['active'].state, 'downloading')
+        self.assertFalse(self.log.error.called)
+
 
 class GuardRecoveryTests(SchedulingReplay):
     def setUp(self):
@@ -868,6 +923,15 @@ class DisklessAuditTests(SchedulingReplay):
             stats = self.audit()
         self.assertEqual(stats['files']['missing_episode'], 5)
         self.assertEqual(tmdbid_checks, 5)
+
+    def test_unconfirmed_receipt_short_circuits_before_target_stat(self):
+        self.plugin._enable_spool_guard = True
+        self.completed('pending')
+        self.rows = [self.row('pending.mkv', dest=str(self.root / 'missing.mkv'), download_hash='pending')]
+        self.write_receipts()
+        with patch.object(self.plugin, '_same_size_target', side_effect=AssertionError('不应先做目标 stat')):
+            stats = self.audit()
+        self.assertEqual(stats['upload_unconfirmed'], 1)
 
 
 class SearchAndMetadataTests(SchedulingReplay):

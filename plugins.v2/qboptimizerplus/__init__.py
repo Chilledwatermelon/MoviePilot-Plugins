@@ -105,7 +105,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.11"
+    plugin_version = "1.12.12"
     REPLACEMENT_SEARCH_ROUND_BUDGET_SECONDS = 45
     MAX_REPLACEMENT_SEARCHES_PER_ROUND = 2
     MIN_REBALANCE_COMMIT_SECONDS = 10
@@ -1397,8 +1397,8 @@ class QbOptimizerPlus(_PluginBase):
                     continue
 
                 # 统计种子状态
-                downloading_count = len([t for t in all_torrents if t.state_enum.is_downloading])
-                uploading_count = len([t for t in all_torrents if t.state_enum.is_uploading])
+                downloading_count = len([t for t in all_torrents if self._is_downloading_state(t)])
+                uploading_count = len([t for t in all_torrents if self._is_uploading_state(t)])
                 logger.info(f"【QB种子优化】下载中: {downloading_count}, 做种中: {uploading_count}")
                 
                 # 添加状态分布统计
@@ -1410,7 +1410,7 @@ class QbOptimizerPlus(_PluginBase):
                 logger.info(f"【QB种子优化】状态分布: {state_distribution}")
                 
                 # 显示前几个下载中种子的详细信息
-                downloading_torrents = [t for t in all_torrents if t.state_enum.is_downloading]
+                downloading_torrents = [t for t in all_torrents if self._is_downloading_state(t)]
                 logger.info(f"【QB种子优化】前5个下载中种子详情:")
                 for i, torrent in enumerate(downloading_torrents[:5], 1):
                     seeder_count = self._get_seeder_count(torrent)
@@ -2292,15 +2292,14 @@ class QbOptimizerPlus(_PluginBase):
             raw_snapshot = downloader_obj.qbc.torrents_info()
             if raw_snapshot is None or isinstance(raw_snapshot, (dict, str, bytes)):
                 raise ValueError('下载器快照无效')
-            snapshot = [SimpleNamespace(**item) if isinstance(item, dict) else item for item in raw_snapshot]
+            snapshot = [self._as_torrent_obj(item) for item in raw_snapshot]
             self._ownership_torrents = snapshot
         except Exception:
             snapshot = None
         try:
             check = snapshot if snapshot is not None else downloader_obj.qbc.torrents_info(torrent_hashes=torrent_hash)
             current = next((item for item in check if self._field(item, 'hash') == torrent_hash), None)
-            if isinstance(current, dict):
-                current = SimpleNamespace(**current)
+            current = self._as_torrent_obj(current)
             if (current is None or self._field(current, 'added_on') != getattr(torrent, 'added_on', None)
                     or self._field(current, 'save_path') != torrent.save_path
                     or self._field(current, 'name') != torrent.name or self._get_exclude_reason(current)):
@@ -2360,9 +2359,7 @@ class QbOptimizerPlus(_PluginBase):
                 if snapshot is None or sorted(self._file_tops(files)) != replacement['old_tops']:
                     return False
                 new_hash = replacement['new_hash']
-                new = next((item for item in snapshot if self._field(item, 'hash') == new_hash), None)
-                if isinstance(new, dict):
-                    new = SimpleNamespace(**new)
+                new = self._as_torrent_obj(next((item for item in snapshot if self._field(item, 'hash') == new_hash), None))
                 if not new or not new.added_on or new.added_on != replacement.get('new_added_on'):
                     return False
                 status, new_files = self._get_torrent_files_state(downloader_obj, new_hash)
@@ -2601,15 +2598,15 @@ class QbOptimizerPlus(_PluginBase):
         self._events['kept'].append(f'• {self._name(torrent.name)} {reason}，{detail}')
         return False, {'hash': torrent.hash, 'name': torrent.name, 'reason': detail}
 
-    @staticmethod
-    def _session(qbc, torrent_hash):
+    @classmethod
+    def _session(cls, qbc, torrent_hash):
         items = qbc.torrents_info(torrent_hashes=torrent_hash)
         if items is None or isinstance(items, (dict, str, bytes)):
             raise ValueError('qB 会话返回异常')
         rows = list(items)
         if not rows:
             return None
-        session = SimpleNamespace(**rows[0]) if isinstance(rows[0], dict) else rows[0]
+        session = cls._as_torrent_obj(rows[0])
         if len(rows) != 1 or session.hash.lower() != torrent_hash.lower():
             raise ValueError('qB 会话身份异常')
         return session
@@ -3729,9 +3726,10 @@ class QbOptimizerPlus(_PluginBase):
             size = self._record_size(row)
             dest = self._field(row, 'dest') or self._transfer_target_path(row)
             if (self._field(row, 'status') in (True, 1) and self._field(row, 'mode') == 'move'
-                    and 0 < self._record_ts(row) <= time.time() and self._same_size_target(dest, size)
+                    and 0 < self._record_ts(row) <= time.time()
                     and self._norm_receipt_path(dest) == self._norm_receipt_path(self._transfer_target_path(row))
-                    and (not self._enable_spool_guard or self._receipt_state(row, size) == 'CONFIRMED')):
+                    and (not self._enable_spool_guard or self._receipt_state(row, size) == 'CONFIRMED')
+                    and self._same_size_target(dest, size)):
                 return 'exact' if matching else 'cross_version'
         return 'upload_unconfirmed' if candidates else 'missing_episode'
 
@@ -6274,6 +6272,11 @@ class QbOptimizerPlus(_PluginBase):
     DEAD_SPEED_MBPS = 0.01
 
     @staticmethod
+    def _as_torrent_obj(item):
+        """仅将纯 dict 包装为 SimpleNamespace，保留 TorrentDictionary 等带 state_enum 的子类对象。"""
+        return SimpleNamespace(**item) if type(item) is dict else item
+
+    @staticmethod
     def _is_downloading_state(torrent) -> bool:
         state_lower = (getattr(torrent, 'state', '') or '').lower()
         if any(k in state_lower for k in ('stopped', 'paused')):
@@ -6285,6 +6288,15 @@ class QbOptimizerPlus(_PluginBase):
             pass
         return state_lower in ('downloading', 'stalleddl', 'metadl', 'queueddl', 'forceddl',
                                'checkingdl', 'checkingresumedata', 'allocating')
+
+    @staticmethod
+    def _is_uploading_state(torrent) -> bool:
+        state_lower = (getattr(torrent, 'state', '') or '').lower()
+        try:
+            return bool(torrent.state_enum.is_uploading)
+        except Exception:
+            pass
+        return state_lower in ('uploading', 'stalledup', 'forcedup', 'queuedup', 'checkingup')
 
     @classmethod
     def _zero_activity(cls, torrent):
@@ -6481,8 +6493,23 @@ class QbOptimizerPlus(_PluginBase):
         except (OSError, ValueError):
             return False
 
+    @staticmethod
+    def _path_has_payload(path):
+        """判断路径或其 .!qB 伴生文件是否存在有效本地项；非符号链接的空目录视为无本地载荷。"""
+        if os.path.lexists(path + '.!qB'):
+            return True
+        if not os.path.lexists(path):
+            return False
+        if os.path.islink(path) or not os.path.isdir(path):
+            return True
+        try:
+            with os.scandir(path) as entries:
+                return next(entries, None) is not None
+        except OSError:
+            return True
+
     def _plan_path_preflights(self, torrents, pending, exclude_hash=None):
-        """按顶层目录整组预规划未启动单集预检，避免吃光主轮配额或尾部成员反锁同目录。"""
+        """按顶层目录整组轮转预规划未启动单集预检，避免吃光主轮配额、饿死大目录或尾部成员反锁同目录。"""
         remaining = min(self.MAX_PATH_PREFLIGHTS - len(self._path_preflights),
                         self.MAX_ADD_STOPPED_CHECKS - len(self._path_preflights | self._checked_new))
         if self._quick_mode or remaining <= 0:
@@ -6515,9 +6542,9 @@ class QbOptimizerPlus(_PluginBase):
                     if self._safe_relative(relative):
                         top = self._alias(Path(relative).parts[0])
                         paths.update(os.path.join(path, top) for path in roots)
-            if not any(exists_cache.setdefault(p, os.path.lexists(p) or os.path.lexists(p + '.!qB')) for p in paths):
+            if not any(exists_cache.setdefault(p, self._path_has_payload(p)) for p in paths):
                 continue
-            top_key = tuple(sorted(os.path.dirname(content) for _ in (0,)))
+            top_key = (os.path.dirname(content),)
             if os.path.isabs(content):
                 dirs = set()
                 for root in roots:
@@ -6527,11 +6554,25 @@ class QbOptimizerPlus(_PluginBase):
                 if dirs:
                     top_key = tuple(sorted(dirs))
             groups[top_key].append(key)
+        fittable = sorted(((top_key, hashes) for top_key, hashes in groups.items() if len(hashes) <= self.MAX_PATH_PREFLIGHTS),
+                          key=lambda item: item[0])
+        if not fittable:
+            return set()
+        cursors = self.get_data('path_preflight_cursor') or {}
+        offset = cursors.get(self._current_downloader, 0) % len(fittable)
+        rotated = fittable[offset:] + fittable[:offset]
         allowed = set()
-        for _, hashes in sorted(groups.items(), key=lambda item: (len(item[1]), item[0])):
+        next_step = None
+        for idx, (_, hashes) in enumerate(rotated):
             if len(hashes) <= remaining:
                 allowed.update(hashes)
                 remaining -= len(hashes)
+            elif next_step is None:
+                next_step = idx
+        if allowed:
+            step = len(fittable) if next_step is None else next_step
+            cursors[self._current_downloader] = (offset + step) % len(fittable)
+            self.save_data('path_preflight_cursor', cursors)
         return allowed
 
     def _owner_paths(self, downloader_obj, torrent, *, pending=None, partfiles=None, allow_path_preflight=None):
@@ -6554,7 +6595,7 @@ class QbOptimizerPlus(_PluginBase):
                     if self._safe_relative(relative):
                         top = self._alias(Path(relative).parts[0])
                         paths.update(os.path.join(path, top) for path in roots)
-            if fresh and not any(os.path.lexists(p) or os.path.lexists(p + '.!qB') for p in paths):
+            if fresh and not any(self._path_has_payload(p) for p in paths):
                 return set()
             if (fresh and not self._quick_mode and content.lower().endswith(self.MEDIA_EXTS)
                     and os.path.dirname(content) not in roots and torrent.hash not in (pending or ())
@@ -6698,7 +6739,7 @@ class QbOptimizerPlus(_PluginBase):
                 return False
             if final:
                 rows = downloader_obj.qbc.torrents_info()
-                snapshot = [SimpleNamespace(**t) if isinstance(t, dict) else t for t in rows]
+                snapshot = [self._as_torrent_obj(t) for t in rows]
                 live = {t.hash: t for t in snapshot}
                 if len(snapshot) != len(live) or key not in live or not conflicts <= live.keys():
                     return False
@@ -6793,7 +6834,7 @@ class QbOptimizerPlus(_PluginBase):
         self._backoff_entries()[torrent.hash] = entry
         self._backoff_dirty = True
 
-    def _thaw_path_backoff(self, torrents, occupied, *, main=False):
+    def _thaw_path_backoff(self, torrents, occupied, *, main=False, downloader_obj=None):
         entries = self._backoff_entries()
         if not entries or not self._paths_known:
             return
@@ -6804,6 +6845,16 @@ class QbOptimizerPlus(_PluginBase):
                     or not torrent.added_on or entry.get('added_on') != torrent.added_on):
                 continue
             exact = self._episode_paths(torrent) if main else set()
+            if (main and downloader_obj is not None and not exact and torrent.hash not in self._files_cache
+                    and len(self._path_preflights) < self.MAX_PATH_PREFLIGHTS
+                    and len(self._path_preflights | self._checked_new) < self.MAX_ADD_STOPPED_CHECKS):
+                content = getattr(torrent, 'content_path', '') or ''
+                roots = self._roots(torrent)
+                if (content.lower().endswith(self.MEDIA_EXTS) and roots and os.path.dirname(content) not in roots
+                        and not self._path_conflict({content}, occupied, torrent.hash)):
+                    self._path_preflights.add(torrent.hash)
+                    self._get_torrent_files(downloader_obj, torrent.hash)
+                    exact = self._episode_paths(torrent)
             paths = exact or self._schedule_paths(torrent)
             # 文件深查可能额外发现其他顶层目录。快照只有 content_path 时仍须检查这些目录。
             if not exact:
@@ -7029,7 +7080,7 @@ class QbOptimizerPlus(_PluginBase):
         if budget <= 0 or quota <= 0:
             return selected, oversize, measured, checks
         occupied = self._path_index(occupied)
-        self._thaw_path_backoff(candidates, occupied, main=True)
+        self._thaw_path_backoff(candidates, occupied, main=True, downloader_obj=downloader_obj)
         claimed = _PathIndex()
         signatures = set()
         pending = self._pending_hashes()
@@ -8236,7 +8287,7 @@ class QbOptimizerPlus(_PluginBase):
         result = {}
         try:
             for row in qbc.torrents_info(torrent_hashes=hashes):
-                torrent = SimpleNamespace(**row) if isinstance(row, dict) else row
+                torrent = self._as_torrent_obj(row)
                 if torrent.hash in hashes:
                     result[torrent.hash] = torrent
         except Exception:
@@ -9244,8 +9295,8 @@ class QbOptimizerPlus(_PluginBase):
                 logger.info(f"【QB种子优化】种子列表获取成功: {downloader_name}, 总数: {len(all_torrents)}")
 
                 # 统计各种状态的种子
-                downloading = [t for t in all_torrents if t.state_enum.is_downloading]
-                uploading = [t for t in all_torrents if t.state_enum.is_uploading]
+                downloading = [t for t in all_torrents if self._is_downloading_state(t)]
+                uploading = [t for t in all_torrents if self._is_uploading_state(t)]
                 zero_seed = [t for t in downloading if self._get_seeder_count(t) <= self._zero_seed_threshold]
                 # high_seed = [t for t in downloading if t.num_seeds >= 10]  # 已改为综合评分判断
                 
