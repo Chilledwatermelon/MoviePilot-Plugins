@@ -96,7 +96,9 @@ class LowThroughputTests(SchedulingReplay):
         self.tick(0)
         self.tick()
         self.downloader.stop_torrents.assert_not_called()
-        return self.sized('ready', size)
+        ready = self.sized('ready', size)
+        self.plugin.data['probed_seeders'] = {'qb': {'ready': self.entry(ready, source='tracker', seeders=3)}}
+        return ready
 
     def test_600_seconds_overrides_prior_and_sets_full_cooldown(self):
         ready = self.prepare()
@@ -818,7 +820,11 @@ class GuardRecoveryTests(SchedulingReplay):
 
 class DisklessAuditTests(SchedulingReplay):
     def completed(self, key, **fields):
-        return self.new(key, state='pausedUP', progress=1, **fields)
+        self.plugin.DISKLESS_TARGET_ROOTS = (str(self.root),)
+        task = self.new(key, state='pausedUP', progress=1, **fields)
+        for file in self.files[key]:
+            file.progress = 1
+        return task
 
     def audit(self):
         metrics = self.metrics()
