@@ -1080,9 +1080,13 @@ class ResumeHoldTests(SchedulingReplay):
         with patch.object(self.plugin, '_session', side_effect=fail_after_pause):
             self.schedule()
         self.assertEqual(self.task.state, 'stoppedDL')
-        self.downloader.start_torrents.assert_called_once_with(ids=['ready'])
+        self.downloader.start_torrents.assert_not_called()
         self.assertNotIn('replacement_resume_hold', self.plugin.data)
-        self.next_round(1801)
+        self.next_round(300)
+        self.schedule()
+        self.assertIn('held', self.plugin.data['threshold_paused'])
+        self.assertEqual(self.plugin.data['threshold_paused_owners']['qb']['held'], self.task.added_on)
+        self.next_round(1501)
         self.assertTrue(self.held())
         self.assertEqual(self.state()['hold_until'], self.miss['ts'] + 21600)
 

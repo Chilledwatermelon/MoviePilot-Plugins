@@ -19,10 +19,10 @@ class ReplacementSafety(OptimizerCase):
         self.search.process.return_value = [self.candidate(infohash='NEW')]
         self.assertEqual(self.replace(self.old)[1]['reason'], 'CONFLICT_EXISTING')
         self.submit.assert_not_called()
-        self.plugin.data.pop('replacement_miss')
+        self.plugin._clear_replacement_miss('old')
         self.search.process.return_value = [self.candidate(infohash='OLD')]
         self.assertEqual(self.replace(self.old, False)[1]['reason'], 'NO_CANDIDATE')
-        self.plugin.data.pop('replacement_miss')
+        self.plugin._clear_replacement_miss('old')
         self.plugin._replacement_searches = 0
         self.search.process.return_value = [self.candidate()]
         self.assertEqual(self.replace(self.old)[1]['reason'], 'CONFLICT_EXISTING')

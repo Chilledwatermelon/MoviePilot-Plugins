@@ -969,7 +969,7 @@ class SearchAndMetadataTests(SchedulingReplay):
         self.search.process.return_value = [self.candidate(size=300 * GIB)]
         self.replace(old)
         self.search.search_by_title.assert_not_called()
-        self.plugin.data.pop('replacement_miss', None)
+        self.plugin._clear_replacement_miss('old')
         self.next_round()
         self.plugin._cleanup_deadline = self.clock.time() + 45
 

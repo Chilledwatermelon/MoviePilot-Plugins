@@ -553,7 +553,7 @@ class ReplacementTests(OptimizerCase):
         torrent = self.submit_pending()
         self.replace(torrent)
         self.submit.assert_called_once()
-        self.torrent('new', 'Knot.2021.2160p')
+        self.torrent('new', 'Knot.2021.2160p', added_on=self.clock.time())
         self.reconcile()
         self.assertFalse(self.plugin.data['replacement_pending'])
         self.assertFalse(list((self.root / '.qbp-inflight').glob('replacement_*.json')))
@@ -561,13 +561,13 @@ class ReplacementTests(OptimizerCase):
 
     def test_ready_shared_data_preserved(self):
         self.submit_pending()
-        self.torrent('new', 'Knot.2021.2160p', files=self.files['old'])
+        self.torrent('new', 'Knot.2021.2160p', files=self.files['old'], added_on=self.clock.time())
         self.reconcile()
         self.qbc.torrents_delete.assert_called_once_with(delete_files=False, torrent_hashes='old')
 
     def test_pending_second_new_file_read_failure_aborts_delete(self):
         self.submit_pending()
-        self.torrent('new', 'Knot.2021.2160p')
+        self.torrent('new', 'Knot.2021.2160p', added_on=self.clock.time())
         original = self.qbc.torrents_files.side_effect
         reads = []
         def fail_at_deletion(torrent_hash):
@@ -610,7 +610,7 @@ class ReplacementTests(OptimizerCase):
 
     def test_pending_file_api_failure_then_mismatched_file_identity(self):
         self.submit_pending()
-        self.torrent('new', 'Knot.2021.2160p', files=[self.file('Ready.OR.Knot.2021.mkv')])
+        self.torrent('new', 'Knot.2021.2160p', files=[self.file('Ready.OR.Knot.2021.mkv')], added_on=self.clock.time())
         original = self.qbc.torrents_files.side_effect
         self.qbc.torrents_files.side_effect = TimeoutError()
         self.reconcile()
@@ -623,7 +623,7 @@ class ReplacementTests(OptimizerCase):
 
     def test_mismatched_movie_filename_without_year_does_not_pass(self):
         self.submit_pending()
-        self.torrent('new', 'Knot.2021.2160p', files=[self.file('Ready.OR.Knot.mkv')])
+        self.torrent('new', 'Knot.2021.2160p', files=[self.file('Ready.OR.Knot.mkv')], added_on=self.clock.time())
         self.reconcile()
         self.assertFalse(self.plugin.data['replacement_pending'])
         self.qbc.torrents_delete.assert_not_called()
@@ -635,14 +635,14 @@ class ReplacementTests(OptimizerCase):
         self.assertEqual(data['new_hash'], 'new')
         self.assertEqual(data['tops'], ['Knot.2021.1080p.mkv'])
         self.advance(900)
-        self.torrent('new', 'Knot.2021.2160p')
+        self.torrent('new', 'Knot.2021.2160p', added_on=self.clock.time())
         self.reconcile()
         self.assertFalse(self.plugin.data['replacement_pending'])
         self.qbc.torrents_delete.assert_not_called()
 
     def test_pending_ready_disc_and_no_hash_crash_recovery(self):
         self.submit_pending()
-        self.torrent('new', 'Knot.2021.2160p', files=[self.file('pack/BDMV/STREAM/01.m2ts')])
+        self.torrent('new', 'Knot.2021.2160p', files=[self.file('pack/BDMV/STREAM/01.m2ts')], added_on=self.clock.time())
         pending = deepcopy(self.plugin.data['replacement_pending'])
         self.reconcile()
         self.assertFalse(self.plugin.data['replacement_pending'])
@@ -681,7 +681,7 @@ class ReplacementTests(OptimizerCase):
 
     def test_new_disappears_after_metadata_wait(self):
         self.submit_pending()
-        self.torrent('new', 'Knot.2021.2160p', state='metaDL', files=[])
+        self.torrent('new', 'Knot.2021.2160p', state='metaDL', files=[], added_on=self.clock.time())
         self.reconcile()
         self.assertIn('old', self.plugin.data['replacement_pending'])
         self.torrents.pop('new')
@@ -692,7 +692,7 @@ class ReplacementTests(OptimizerCase):
     def test_pending_wrong_episode_and_disc_preserve_original(self):
         self.submit_pending()
         self.plugin.data['replacement_pending']['old']['episodes'] = [29]
-        self.torrent('new', 'Knot.2021.2160p', files=[self.file('Pack/E15.mkv')])
+        self.torrent('new', 'Knot.2021.2160p', files=[self.file('Pack/E15.mkv')], added_on=self.clock.time())
         self.reconcile()
         self.assertFalse(self.plugin.data['replacement_pending'])
         self.qbc.torrents_delete.assert_not_called()

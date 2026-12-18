@@ -542,12 +542,23 @@ class SearchBudgetTests(OptimizerCase):
         self.submit.assert_not_called()
         self.qbc.torrents_delete.assert_not_called()
 
-    def test_pagination_cap_does_not_authorize_deletion_or_cooldown(self):
+    def test_pagination_cap_backs_off_without_drop_or_yield(self):
         task = self.torrent()
         self.search.search_by_title.return_value = [self.candidate(seeders=0)]
         self.assertEqual(self.replace(task)[1]['reason'], 'SEARCH_TIMEOUT')
         self.assertEqual(self.search.search_by_title.call_count, 3)
+        miss = self.plugin._get_replacement_miss(task.hash)
+        self.assertEqual(miss['retry_after'], miss['ts'] + 900)
+        self.assertEqual(self.plugin._replacement_cooling_hashes([task]), {task.hash})
+        self.assertFalse(self.plugin._replacement_cooling_hashes([task], include_timeout=False))
+        self.assertFalse(self.plugin._replacement_resume_hold(task))
+        self.advance(899)
+        self.assertEqual(self.replace(task), (False, None))
+        self.search.process.assert_called_once()
+        self.advance(1)
         self.assertFalse(self.plugin._replacement_cooling_hashes([task]))
+        self.assertEqual(self.replace(task)[1]['reason'], 'SEARCH_TIMEOUT')
+        self.assertEqual(self.search.process.call_count, 2)
         self.qbc.torrents_delete.assert_not_called()
 
     def test_pagination_cap_still_selects_valid_candidate(self):
