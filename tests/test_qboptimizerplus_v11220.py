@@ -176,7 +176,7 @@ class ConfigurationTests(ZombieCase):
         self.assertIn('永久删除已下载的半成品数据', rendered)
         self.assertIn('启用自动重新下载', rendered)
         self.assertIn('warning', rendered)
-        self.assertEqual(self.p.plugin_version, '1.12.20')
+        self.assertGreaterEqual(tuple(int(x) for x in self.p.plugin_version.split('.')), (1, 12, 20))
 
     def test_strict_boolean_inputs(self):
         for value in ('TRUE', ' Yes ', 'on', '1', 1, True):
