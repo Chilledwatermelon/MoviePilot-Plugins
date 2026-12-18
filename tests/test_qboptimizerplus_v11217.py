@@ -159,12 +159,14 @@ class FreshHelpersAndBonusTests(V11217Case):
         self.assertFalse(p._fresh_ok(neg))
         p._schedule_entries('slow_backlog_state').clear()
 
-        # fresh_slow_state 冷却与重试上限 + 重添失效
+        # fresh_slow_state 冷却与重试上限（最多重试 2 次：首次判慢 count=1，重试 2 次后 count=3 退出）+ 重添失效
         p._schedule_entries('fresh_slow_state')['neg'] = dict(added_on=neg.added_on, count=1, until=self.clock.time() + 100)
         self.assertFalse(p._fresh_ok(neg))
         p._schedule_entries('fresh_slow_state')['neg'] = dict(added_on=neg.added_on, count=1, until=self.clock.time() - 1)
         self.assertTrue(p._fresh_ok(neg))
         p._schedule_entries('fresh_slow_state')['neg'] = dict(added_on=neg.added_on, count=2, until=self.clock.time() - 1)
+        self.assertTrue(p._fresh_ok(neg))
+        p._schedule_entries('fresh_slow_state')['neg'] = dict(added_on=neg.added_on, count=3, until=self.clock.time() - 1)
         self.assertFalse(p._fresh_ok(neg))
         neg.added_on += 1
         self.assertTrue(p._fresh_ok(neg))

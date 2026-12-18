@@ -112,7 +112,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.17"
+    plugin_version = "1.12.18"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -1671,8 +1671,7 @@ class QbOptimizerPlus(_PluginBase):
                 early = try_candidates(((0, t) for t in guard_torrents + new_candidates), 'new')
             else:
                 early = try_candidates(((0, t) for t in guard_torrents if t.hash not in deferred_guards), 'small')
-                zombie_fit = [(tier, t) for tier, t in fit_recovery
-                              if fresh_gate and tier == 1 and (getattr(t, 'progress', 0) or 0) < self.ZOMBIE_PROGRESS]
+                zombie_fit = [(tier, t) for tier, t in fit_recovery if fresh_gate and self._zombie_sunk(t)]
                 zombie_fit_keys = {t.hash for _, t in zombie_fit}
                 if early is None:
                     early = try_candidates([x for x in fit_recovery if x[1].hash not in zombie_fit_keys], 'fit')
@@ -1831,6 +1830,7 @@ class QbOptimizerPlus(_PluginBase):
         paused = set(self.get_data('threshold_paused') or ())
         dead = self._schedule_entries('recent_dead')
         slow = self._schedule_entries('slow_backlog_state')
+        fresh_slow_entries = self._schedule_entries('fresh_slow_state') if self._fresh_fast_track else {}
         misses = self._miss_tables()
         ranked = []
         now = time.time()
@@ -1852,6 +1852,8 @@ class QbOptimizerPlus(_PluginBase):
             if (blocked or guard.get('unresolved') or guard.get('side_blocked') or guard.get('receipt_errors')
                     or (not recovery and confirmed_slow)
                     or dead.get(key, {}).get('added_on') == torrent.added_on and dead[key]['until'] > now
+                    or (fresh_slow_entries.get(key, {}).get('added_on') == torrent.added_on
+                        and fresh_slow_entries[key].get('until', 0) > now)
                     or switch.get('yield_pause') and switch.get('added_on') == torrent.added_on
                     and switch.get('downloader') == self._current_downloader
                     and now - switch.get('ts', 0) < self.SWITCH_COOLDOWN
@@ -10051,17 +10053,20 @@ class QbOptimizerPlus(_PluginBase):
             return False
         retry = self._schedule_entries('fresh_slow_state').get(torrent.hash, {})
         return not (retry.get('added_on') == torrent.added_on
-                    and (retry.get('until', 0) > time.time() or retry.get('count', 0) >= self.FRESH_SLOW_MAX_TRIES))
+                    and (retry.get('until', 0) > time.time() or retry.get('count', 0) > self.FRESH_SLOW_MAX_TRIES))
 
-    def _zombie_sunk(self, task):
+    def _zombie_sunk(self, task, *, remaining=None, is_slow=None):
         """Z 类：confirmed_slow + 低进度 + 大剩余 + 不在动。只降级、排队尾，绝不删除。"""
         progress = getattr(task, 'progress', 0)
         if not self._fresh_fast_track or not (self._valid_counter(progress) and 0 < progress < self.ZOMBIE_PROGRESS):
             return False
-        slow = self._schedule_entries('slow_backlog_state').get(task.hash, {})
-        return (slow.get('added_on') == task.added_on and bool(slow.get('confirmed_slow'))
-                and self._paused_remaining_bytes(task) > self.FINISHER_LEFT_BYTES
-                and (self._active_speed(task) or 0) < 1.0)
+        if is_slow is None:
+            slow = self._schedule_entries('slow_backlog_state').get(task.hash, {})
+            is_slow = slow.get('added_on') == task.added_on and bool(slow.get('confirmed_slow'))
+        if not is_slow:
+            return False
+        rem = self._paused_remaining_bytes(task) if remaining is None else remaining
+        return rem > self.FINISHER_LEFT_BYTES and (self._active_speed(task) or 0) < 1.0
 
     def _fresh_bonus(self, torrent):
         age = self._fresh_age_hours(torrent)
@@ -10094,7 +10099,7 @@ class QbOptimizerPlus(_PluginBase):
             if self._hot_candidate(torrent):
                 return (0, -speed - self._seeder_bonus(seeds), size, key)
             fresh = self._new_first_hours > 0 and torrent.added_on >= cutoff
-            fresh_ft = self._fresh_fast_track and fresh and size <= self.FRESH_MAX_ITEM_BYTES and self._fresh_ok(torrent)
+            fresh_ft = self._fresh_fast_track and fresh and size <= self.FRESH_LANE_MAX_BYTES and self._fresh_ok(torrent)
             return (1, (not fresh_ft) and size > self.PROBE_BACKLOG_MAX_ITEM_BYTES, not fresh,
                     -torrent.added_on if fresh else 0, key)
 
@@ -10704,6 +10709,11 @@ class QbOptimizerPlus(_PluginBase):
                 fin = [i for i in pool_items if i[0] in finisher and i[0] not in chosen | dead]
                 for cooling in (False, True):
                     select([i for i in fin if (i[0] in blocked) == cooling], remaining())
+            if fresh_lane:
+                norm_fast = [i for i in pool_items if i[0] not in slow | chosen | dead]
+                for cooling in (False, True):
+                    select([i for i in norm_fast if i[0] in hot and (i[0] in blocked) == cooling], remaining())
+                select([i for i in norm_fast if i[0] in fresh_lane and i[0] not in blocked], remaining())
 
         def has_slot(key):
             return ((key not in admit_new_hashes or len(chosen & admit_new_hashes) < slots)
@@ -10735,8 +10745,6 @@ class QbOptimizerPlus(_PluginBase):
         normal = [item for item in pool_items if item[0] not in slow | chosen | dead]
         for cooling in (False, True):
             select([i for i in normal if i[0] in hot and (i[0] in blocked) == cooling], remaining())
-        if recovery_mode == 'normal' and fresh_lane:
-            select([i for i in normal if i[0] in fresh_lane and i[0] not in blocked], remaining())
         # 先复用窗口末端已核验的候选，给正式下载保留原有队首顺序。
         window = [t for t in eff_probe_candidates if t.hash in pool_weights]
         outside = [t for t in eff_probe_candidates if t.hash not in pool_weights and t.hash not in self._checked_new]
@@ -10874,7 +10882,9 @@ class QbOptimizerPlus(_PluginBase):
                     paused_by_plugin.discard(torrent.hash)
                     new.append(torrent)
                 elif torrent.hash in paused_by_plugin:
-                    paused.append(torrent)
+                    if not (self._backoff_entries().get(torrent.hash, {}).get('reason') == 'all_moved'
+                            and self._deferred(torrent)):
+                        paused.append(torrent)
                 elif self._is_add_stopped_new(torrent):
                     new.append(torrent)
             elif self._is_downloading_state(torrent):
@@ -11063,18 +11073,31 @@ class QbOptimizerPlus(_PluginBase):
             confirmed = self._sample_slow(torrent, current if valid else None)
             if confirmed and eligible:
                 slow.add(torrent.hash)
-            if (self._fresh_fast_track and is_running and eligible and sampling and key not in slow
+            if (self._fresh_fast_track and is_running and eligible and sampling
                     and self._fresh_age_hours(torrent) is not None
                     and self._first_int_attr(torrent, ['time_active']) >= self.FRESH_PROBATION_SECONDS
                     and (getattr(torrent, 'progress', 0) or 0) < self.FINISHER_PROGRESS
                     and speed < self.FRESH_SLOW_MBPS):
-                slow.add(key)
-                fresh_slow.add(key)
                 entries = self._schedule_entries('fresh_slow_state')
                 prev = entries.get(key, {})
-                if not (prev.get('added_on') == torrent.added_on and prev.get('until', 0) > now):
-                    count = prev.get('count', 0) + 1 if prev.get('added_on') == torrent.added_on else 1
-                    entries[key] = dict(added_on=torrent.added_on, count=count, until=now + self.FRESH_SLOW_RETRY_SECONDS)
+                same_session = prev.get('added_on') == torrent.added_on
+                exhausted = same_session and prev.get('count', 0) > self.FRESH_SLOW_MAX_TRIES
+                retry_grace = (same_session and prev.get('count', 0) >= 1 and (
+                    (switch.get('action') == 'resume' and self._valid_epoch(switch.get('ts'))
+                     and 0 <= now - switch['ts'] < self.FRESH_PROBATION_SECONDS)
+                    or (self._valid_epoch(prev.get('until'))
+                        and 0 <= now - prev['until'] < self.FRESH_PROBATION_SECONDS)
+                ))
+                if not exhausted and not retry_grace and (key not in slow or same_session):
+                    slow.add(key)
+                    fresh_slow.add(key)
+                    if not (same_session and prev.get('until', 0) > now):
+                        count = prev.get('count', 0) + 1 if same_session else 1
+                        entries[key] = dict(added_on=torrent.added_on, count=count,
+                                            until=now + self.FRESH_SLOW_RETRY_SECONDS)
+                        if count <= self.FRESH_SLOW_MAX_TRIES and slow_entries.get(key, {}).get('added_on') == torrent.added_on:
+                            slow_entries[key]['confirmed_slow'] = False
+                            slow_entries[key]['slow_streak'] = 0
             blocked_guard, _ = self._candidate_guard(torrent, guards, pending)
             if not eligible or upload_blocked or blocked_guard:
                 guarded.add(torrent.hash)
@@ -11140,7 +11163,7 @@ class QbOptimizerPlus(_PluginBase):
             progress = getattr(torrent, 'progress', 0) or 0
             lane_bonus = 0.0
             if self._fresh_fast_track and not dead:
-                if key in sunk_hashes and key in slow and progress < self.ZOMBIE_PROGRESS and remaining > self.FINISHER_LEFT_BYTES:
+                if key in sunk_hashes and self._zombie_sunk(torrent, remaining=remaining, is_slow=(key in slow)):
                     sunk_bonus = 0.0
                     zombie_hashes.add(key)
                 elif key in sunk_hashes and (weight <= self.FINISHER_LEFT_BYTES
@@ -11198,8 +11221,15 @@ class QbOptimizerPlus(_PluginBase):
         yield_cooling = {key for key in blocked if switch_ts[key].get('yield_pause')}
         resumed = sorted((key for key in cooling & running_hashes if switch_ts[key].get('action') == 'resume'),
                          key=lambda key: -switch_ts[key].get('ts', 0))
-        if yield_cooling:
-            items = [item for item in items if item[0] not in yield_cooling]
+        fresh_slow_entries = self._schedule_entries('fresh_slow_state') if self._fresh_fast_track else {}
+        fresh_slow_cooling = {
+            key for key in info
+            if not info[key][5] and key not in completing
+            and fresh_slow_entries.get(key, {}).get('added_on') == info[key][0].added_on
+            and fresh_slow_entries[key].get('until', 0) > now
+        } if self._fresh_fast_track else set()
+        if yield_cooling or fresh_slow_cooling:
+            items = [item for item in items if item[0] not in yield_cooling and item[0] not in fresh_slow_cooling]
         verified_resumes = {}
 
         def can_resume(key):
@@ -11249,36 +11279,48 @@ class QbOptimizerPlus(_PluginBase):
         fresh_lane, fresh_keep = set(), set()
         fresh_started = 0
         fresh_gate = not unknown and self._fresh_gate(free_bytes / 1024 ** 3, recovery)
+        free_gb = free_bytes / 1024 ** 3
+        fresh_share = 0.75 if free_gb >= 80 else 0.65 if free_gb >= 50 else 0.50
+        lane_limit = min(self.FRESH_LANE_MAX_BYTES, max(0, admit_cap) * fresh_share)
+        running_fresh = set()
         if self._fresh_fast_track and self._new_first_hours > 0:
-            fresh_keep = {h for h in running_hashes if h in info
-                          and h not in slow | stalled | dead_hashes | guarded | escaped_reclaim
-                          and self._fresh_age_hours(info[h][0]) is not None
-                          and (h in hot or (self._active_speed(info[h][0]) or 0) >= self.FRESH_KEEP_MBPS)}
+            running_fresh = {
+                h for h in running_hashes if h in info
+                and h not in slow | stalled | dead_hashes | guarded | escaped_reclaim | fresh_slow_cooling
+                and self._fresh_age_hours(info[h][0]) is not None
+            }
+            fresh_keep_cands = [
+                h for h in running_fresh
+                if h in hot or (self._active_speed(info[h][0]) or 0) >= self.FRESH_KEEP_MBPS
+            ]
+            keep_used = 0
+            for h in sorted(fresh_keep_cands, key=lambda h: (-info[h][2], h)):
+                w = info[h][4]
+                if keep_used + w <= lane_limit or (not fresh_keep and w <= max(0, admit_cap)):
+                    fresh_keep.add(h)
+                    keep_used += w
         if fresh_gate:
-            free_gb = free_bytes / 1024 ** 3
-            share = 0.75 if free_gb >= 80 else 0.65 if free_gb >= 50 else 0.50
-            lane_limit = min(self.FRESH_LANE_MAX_BYTES, max(0, admit_cap) * share)
-
             def _fresh_pool_key(h):
                 age = self._fresh_age_hours(info[h][0])
                 return (h not in hot, -self._probe_sample('probe_speed_meta', info[h][0]).get('speed', 0),
                         age is None or age > self.FRESH_PEAK_HOURS, -info[h][0].added_on, h)
 
+            item_cap = max(self.FRESH_MAX_ITEM_BYTES, lane_limit)
             pool = sorted(
                 (h for h in recovery_new_hashes - escaped_reclaim
                  if h in info and h in start_paths
-                 and h not in slow | dead_hashes | stalled | guarded | unstartable_guard | blocked
+                 and h not in slow | dead_hashes | stalled | guarded | unstartable_guard | blocked | fresh_slow_cooling
                  and escaped_table.get(h, {}).get('added_on') != info[h][0].added_on
-                 and 0 < info[h][4] <= self.FRESH_MAX_ITEM_BYTES and self._fresh_ok(info[h][0])),
+                 and 0 < info[h][4] <= item_cap and self._fresh_ok(info[h][0])),
                 key=_fresh_pool_key)
-            used = 0
+            used = sum(info[h][4] for h in running_fresh)
             for h in pool:
                 if len(fresh_lane) >= self.FRESH_MAX_NEW_PER_RUN:
                     break
                 if used + info[h][4] <= lane_limit:
                     fresh_lane.add(h)
                     used += info[h][4]
-            if not fresh_lane:
+            if not fresh_lane and not running_fresh:
                 first = next((h for h in pool if info[h][4] <= max(0, admit_cap)), None)
                 if first:
                     fresh_lane.add(first)
@@ -11345,14 +11387,21 @@ class QbOptimizerPlus(_PluginBase):
                                        for key, weight, _ in items):
                 stalled.update(soft_candidates)
             candidates = [item for item in items if item[0] not in yielding] if yielding else items
-            forced = sprint | {key for key, weight, _ in candidates if weight <= 0 and (info[key][3] or budget_bytes > 0)}
+            forced = sprint | {key for key, weight, _ in candidates
+                               if weight <= 0 and key not in fresh_slow_cooling and (info[key][3] or budget_bytes > 0)}
             forced_weight = 0
             for key in resumed:
-                if key not in stalled and key not in forced and forced_weight + info[key][4] <= budget_bytes:
+                if key not in stalled and key not in forced and key not in fresh_slow_cooling and forced_weight + info[key][4] <= budget_bytes:
                     forced.add(key)
                     forced_weight += info[key][4]
+            small_finisher_reserve = sum(
+                info[h][4] for h in finisher_hashes
+                if h in info and h not in forced | fresh_keep | dead_hashes | guarded | unstartable_guard | blocked | yield_cooling | fresh_slow_cooling
+                and info[h][4] <= self.FINISHER_LEFT_BYTES and (info[h][3] or can_resume(h))
+            ) if self._fresh_fast_track and fresh_keep else 0
+            fresh_keep_budget = max(0, budget_bytes - small_finisher_reserve)
             for key in sorted(fresh_keep - stalled - yielding, key=lambda h: (-info[h][2], h)):
-                if key not in forced and forced_weight + info[key][4] <= budget_bytes:
+                if key not in forced and forced_weight + info[key][4] <= fresh_keep_budget:
                     forced.add(key)
                     forced_weight += info[key][4]
             if effective_block_new:
@@ -11425,14 +11474,15 @@ class QbOptimizerPlus(_PluginBase):
         if unknown and total_running <= raw_budget_bytes and not self._emergency_low_disk:
             self._skip_probe('weight_unknown')
             return False
-        if not items and not backlog_drain:
+        if not items and not backlog_drain and not (running_hashes & fresh_slow_cooling):
             resume_magnets()
             self._skip_probe('weight_unknown' if unknown else 'budget' if budget_bytes <= 0 else 'quota' if not quota else 'empty')
             report_budget()
             return False
 
         if (not backlog_drain and total_running - sprint_weight <= budget_bytes and not paused and not window
-                and completing.keys() <= sprint and not (effective_block_new and running_hashes & recovery_new_hashes)):
+                and completing.keys() <= sprint and not (effective_block_new and running_hashes & recovery_new_hashes)
+                and not (running_hashes & fresh_slow_cooling)):
             release_running_escapes(running_hashes)
             resume_magnets()
             self._skip_probe('weight_unknown' if unknown else 'no_waiting')
