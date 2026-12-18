@@ -636,10 +636,19 @@ class SearchAndSubmissionTests(OptimizerCase):
 
 class BudgetTests(SchedulingReplay):
     def test_minimum_floor_and_invalid_numbers(self):
-        for raw in (False, True, None, 1, '30', math.inf, math.nan, 10 ** 400, 'invalid', '60'):
-            p = self.module.QbOptimizerPlus()
-            p.init_plugin({'downloaders': ['qb'], 'min_disk_space_threshold': raw})
-            self.assertEqual(p._min_disk_space_threshold, 60 if raw == '60' else 50)
+        p_default = self.module.QbOptimizerPlus()
+        p_default.init_plugin({'downloaders': ['qb']})
+        self.assertEqual(p_default._min_disk_space_threshold, 50)
+        cases = (
+            (False, 50), (True, 50), (None, 50), ('', 50),
+            (1, 20), ('15', 20), ('20', 20), ('30', 30), ('60', 60),
+            (math.inf, 50), (math.nan, 50), (10 ** 400, 50), ('invalid', 50),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                p = self.module.QbOptimizerPlus()
+                p.init_plugin({'downloaders': ['qb'], 'min_disk_space_threshold': raw})
+                self.assertEqual(p._min_disk_space_threshold, expected)
         self.sized('wait', 1)
         for value in (None, True, math.inf, math.nan, 10 ** 400):
             self.assertEqual(self.plugin._disk_capacity(value), 0)

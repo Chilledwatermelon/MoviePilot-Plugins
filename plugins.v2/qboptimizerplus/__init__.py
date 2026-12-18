@@ -112,8 +112,9 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.16"
-    MIN_DISK_FLOOR_GB = 50.0
+    plugin_version = "1.12.17"
+    MIN_DISK_FLOOR_GB = 20.0
+    DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
     THRESHOLD_PAUSE_PENDING_TTL = 1800
     SEARCH_TIMEOUT_BACKOFF_SECONDS = (900, 1800, 3600, 10800)
@@ -177,6 +178,7 @@ class QbOptimizerPlus(_PluginBase):
     _seeder_weight = 0.5            # 做种数权重
     _min_score_threshold = 1.0      # 最低综合评分阈值
     _new_first_hours = 24.0         # 新种子优先：多少小时内添加的未完成种子排在下载队列最前（0为关闭）
+    _fresh_fast_track = False       # 新种快车道 + 收尾优先 + 低进度慢种降级
     
     # 磁盘空间和I/O监控配置
     _enable_disk_monitor = False     # 启用磁盘空间和I/O监控
@@ -288,6 +290,23 @@ class QbOptimizerPlus(_PluginBase):
     DISK_RECOVERY_TIGHT_MARGIN_GB = 30
     SUNK_BONUS_MAX = 6.0
     SUNK_SLOW_BUDGET_SHARE = 0.50
+    FRESH_FAST_TRACK_MARGIN_GB = 15
+    FRESH_PEAK_HOURS = 6
+    FRESH_BONUS_MAX = 3.0
+    FRESH_MAX_ITEM_BYTES = 15 * 1024 ** 3
+    FRESH_LANE_MAX_BYTES = 40 * 1024 ** 3
+    FRESH_MAX_NEW_PER_RUN = 3
+    FRESH_MAX_QUICK_PER_RUN = 1
+    FRESH_MAX_PROBES_PER_RUN = 2
+    FRESH_KEEP_MBPS = 2.0
+    FRESH_PROBATION_SECONDS = 900
+    FRESH_SLOW_MBPS = 0.5
+    FRESH_SLOW_RETRY_SECONDS = 7200
+    FRESH_SLOW_MAX_TRIES = 2
+    FINISHER_LEFT_BYTES = 5 * 1024 ** 3
+    FINISHER_PROGRESS = 0.60
+    FINISHER_BONUS = 2.0
+    ZOMBIE_PROGRESS = 0.40
     QUICK_START_CONFIRM_DELAYS = (0.2, 0.4, 0.6, 0.8)
     UPLOAD_PAUSE_BUDGET = 8.0
     _upload_pause_budget = UPLOAD_PAUSE_BUDGET
@@ -457,6 +476,7 @@ class QbOptimizerPlus(_PluginBase):
             self._min_score_threshold = float(config.get("min_score_threshold", 1.0))
             new_first = config.get("new_first_hours")
             self._new_first_hours = float(new_first) if new_first not in (None, '') else 24.0
+            self._fresh_fast_track = bool(config.get("fresh_fast_track", False))
             
             # 磁盘空间和I/O监控配置
             self._enable_disk_monitor = config.get("enable_disk_monitor", False)
@@ -469,12 +489,13 @@ class QbOptimizerPlus(_PluginBase):
             
             # 下载阈值控制配置
             self._enable_download_threshold = config.get("enable_download_threshold", False)
-            floor = config.get("min_disk_space_threshold", self.MIN_DISK_FLOOR_GB)
+            floor = config.get("min_disk_space_threshold", self.DEFAULT_MIN_DISK_SPACE_THRESHOLD)
             try:
-                floor = float(floor) if not isinstance(floor, bool) else self.MIN_DISK_FLOOR_GB
+                floor = float(floor) if not isinstance(floor, bool) else self.DEFAULT_MIN_DISK_SPACE_THRESHOLD
             except (TypeError, ValueError, OverflowError):
-                floor = self.MIN_DISK_FLOOR_GB
-            self._min_disk_space_threshold = max(self.MIN_DISK_FLOOR_GB, floor) if math.isfinite(floor) else self.MIN_DISK_FLOOR_GB
+                floor = self.DEFAULT_MIN_DISK_SPACE_THRESHOLD
+            self._min_disk_space_threshold = (max(self.MIN_DISK_FLOOR_GB, floor) if math.isfinite(floor)
+                                              else self.DEFAULT_MIN_DISK_SPACE_THRESHOLD)
 
             self._exclude_keywords = config.get("exclude_keywords") or ""
             self._exclude_categories = config.get("exclude_categories") or ""
@@ -539,6 +560,7 @@ class QbOptimizerPlus(_PluginBase):
             logger.info(f"  - 监测间隔: {self._monitor_interval}秒")
             logger.info(f"  - 下载阈值控制开关: {self._enable_download_threshold}")
             logger.info(f"  - 最小磁盘空间阈值: {self._min_disk_space_threshold}GB")
+            logger.info(f"  - 新种快车道: {self._fresh_fast_track}")
             logger.info(f"  - 排除关键字: {self._split_lines(self._exclude_keywords)}")
             logger.info(f"  - 排除分类: {self._split_lines(self._exclude_categories)}")
             logger.info(f"  - 排除标签: {self._split_lines(self._exclude_labels)}")
@@ -711,7 +733,7 @@ class QbOptimizerPlus(_PluginBase):
                 return
         self.show_status()
 
-    # 紧急低盘保护解除缓冲（GB）：若启用了下载阈值控制，必须高于最小保留空间 + 8G（默认 50+8=58G，与外部巡检对齐）才解除限速，
+    # 紧急低盘保护解除缓冲（GB）：若启用了下载阈值控制，必须高于最小保留空间 + 8G（默认 50+8=58G，最低 20+8=28G）才解除限速，
     # 防止刚回升到 20.1G 就在暂停超额种子前全速裸奔，瞬间再次击穿阈值反复震荡
     UNTHROTTLE_BUFFER_GB = 8.0
 
@@ -727,7 +749,7 @@ class QbOptimizerPlus(_PluginBase):
         若低于 disk_space_threshold，立即施加紧急下载限速并返回 True（进入紧急低盘模式）。
         注意：紧急低盘模式下不再跳过清理和阈值暂停！恰恰相反，必须继续清理已移走空壳/死种并由功能5暂停超额下载，
         仅跳过排队探测、I/O采样、新种试速与无把握重下，避免自锁。
-        解除紧急限速推迟到功能5完成暂停后再判断，且需达到安全水位（默认 58GB）。
+        解除紧急限速推迟到功能5完成暂停后再判断，且需达到安全水位（min+8GB）。
         """
         if not self._enable_disk_monitor:
             return False
@@ -1305,6 +1327,8 @@ class QbOptimizerPlus(_PluginBase):
                 tier = 0
             elif owned:
                 continue
+            elif self._fresh_fast_track and not history and size <= self.FRESH_MAX_ITEM_BYTES and self._fresh_ok(torrent):
+                tier = 1
             elif size < self.PROBE_BACKLOG_MAX_ITEM_BYTES:
                 tier = 3 if history else 1
             elif not history and speed < 20 * 1024 ** 2 and budget >= 10 * 1024 ** 3 and size <= 15 * 1024 ** 3:
@@ -1312,7 +1336,8 @@ class QbOptimizerPlus(_PluginBase):
             else:
                 continue
             sample = self._probe_sample('probe_speed_meta', torrent).get('speed', 0)
-            rank = (tier, -sample, -self._schedule_seeders(torrent) if tier == 0 else 0, -torrent.added_on, key)
+            fresh_rank = (not self._fresh_ok(torrent)) if self._fresh_fast_track else False
+            rank = (tier, fresh_rank, -sample, -self._schedule_seeders(torrent) if tier == 0 else 0, -torrent.added_on, key)
             ranked.append((rank, torrent))
 
         candidates = []
@@ -1523,10 +1548,12 @@ class QbOptimizerPlus(_PluginBase):
                 all_paused_sunk_gb=round(all_bytes / 1024 ** 3, 3),
                 resumable_sunk=len(fit_recovery), active_sunk=active_sunk)
         max_quick_new = self.HIGH_SUNK_MAX_QUICK_NEW_PER_RUN if recovery['high_sunk'] else run_slots
+        fresh_gate = not normal and self._fresh_gate(free, recovery)
+        fresh_quick_started = 0
 
         def try_candidates(batch, stage):
             nonlocal budget, local_started, local_sunk_started, quick_new_started, quick_new_start_bytes
-            nonlocal tier1_started, seq_pack_probes, skipped_quota, recovery_tried
+            nonlocal tier1_started, seq_pack_probes, skipped_quota, recovery_tried, fresh_quick_started
             recovering_sunk = stage in ('fit', 'sequential')
             for tier, torrent in batch:
                 if time.monotonic() >= deadline:
@@ -1542,6 +1569,8 @@ class QbOptimizerPlus(_PluginBase):
                     return 'spool_frozen' if self._spool_frozen or self._spool_thaw_slots is not None else 'spool_budget'
                 key = torrent.hash
                 is_guard = key in self._quick_guard_checks or key in sunk_guards
+                if stage == 'fresh' and fresh_quick_started >= self.FRESH_MAX_QUICK_PER_RUN:
+                    break
                 if tier == 1 and tier1_started >= 1:
                     continue
                 if stage == 'fit' and not classify_recovery(tier, torrent):
@@ -1554,10 +1583,11 @@ class QbOptimizerPlus(_PluginBase):
                 if stage in ('new', 'fallback') and not normal and (
                         recovery['block_new'] or quick_new_started >= max_quick_new):
                     break
-                if not is_guard and stage == 'new' and key not in self._pack_preflights:
+                if not is_guard and stage in ('new', 'fresh') and key not in self._pack_preflights:
                     size = self._candidate_size(torrent)
+                    fresh_size_ok = stage == 'fresh' or (self._fresh_fast_track and self._fresh_ok(torrent))
                     if size > budget or (size >= self.PROBE_BACKLOG_MAX_ITEM_BYTES and budget < self.LARGE_TASK_BYTES
-                                         and not self._hot_candidate(torrent)):
+                                         and not self._hot_candidate(torrent) and not fresh_size_ok):
                         stats['rejected']['budget'] += 1
                         continue
                 if self._path_conflict(self._schedule_paths(torrent), occupied, key):
@@ -1609,6 +1639,9 @@ class QbOptimizerPlus(_PluginBase):
                     elif self._last_start_escaped_new or zero or not is_guard:
                         quick_new_started += 1
                         quick_new_start_bytes += used
+                    if stage == 'fresh':
+                        fresh_quick_started += 1
+                        stats['quick_fresh_started'] = stats.get('quick_fresh_started', 0) + 1
                     if tier == 1:
                         tier1_started += 1
                     if stage == 'fallback':
@@ -1627,7 +1660,7 @@ class QbOptimizerPlus(_PluginBase):
                     if (reason not in ('deadline', 'quota', 'spool', 'disk_recovery')
                             and detail not in ('deadline', 'quota', 'spool', 'escaped_reclaim_blocked', 'high_sunk_new_cap')):
                         fail_table[key] = (torrent.added_on, time.time() + self.QUICK_RECOVERY_FAIL_BACKOFF_SECONDS)
-                elif (stage == 'new' and not is_guard
+                elif (stage in ('new', 'fresh') and not is_guard
                       and reason in ('path_conflict', 'files', 'guard', 'history', 'priority', 'all_moved')):
                     self._defer_new(torrent, reason)
             return None
@@ -1638,8 +1671,22 @@ class QbOptimizerPlus(_PluginBase):
                 early = try_candidates(((0, t) for t in guard_torrents + new_candidates), 'new')
             else:
                 early = try_candidates(((0, t) for t in guard_torrents if t.hash not in deferred_guards), 'small')
+                zombie_fit = [(tier, t) for tier, t in fit_recovery
+                              if fresh_gate and tier == 1 and (getattr(t, 'progress', 0) or 0) < self.ZOMBIE_PROGRESS]
+                zombie_fit_keys = {t.hash for _, t in zombie_fit}
                 if early is None:
-                    early = try_candidates(fit_recovery, 'fit')
+                    early = try_candidates([x for x in fit_recovery if x[1].hash not in zombie_fit_keys], 'fit')
+                if early is None and fresh_gate and stats['started'] < 3 and budget > 0 and time.monotonic() < deadline:
+                    escaped_table = self._schedule_entries('meta_escaped_reclaim')
+                    fresh_candidates = [
+                        t for t in self._build_refill_candidates(
+                            torrents, budget, occupied, speed, None, deadline=deadline, exclude_sunk=True)
+                        if self._fresh_ok(t) and self._candidate_size(t) <= self.FRESH_MAX_ITEM_BYTES
+                        and escaped_table.get(t.hash, {}).get('added_on') != t.added_on
+                    ]
+                    early = try_candidates(((0, t) for t in fresh_candidates), 'fresh')
+                if early is None and zombie_fit:
+                    early = try_candidates(zombie_fit, 'fit')
                 if early is None and oversize_seq_recovery:
                     keys = sorted(oversize_seq_recovery)
                     last = pack_cursors.get(name, '')
@@ -1842,7 +1889,11 @@ class QbOptimizerPlus(_PluginBase):
                     continue
                 est_rem = self._paused_remaining_bytes(torrent)
                 sunk_ratio = sunk_b / max(sunk_b + est_rem, 1)
-                ranked.append((tier, -(torrent.progress >= 0.70), -sunk_ratio, -(ema or 0), -total_seeds, key, torrent))
+                finisher = self._fresh_fast_track and est_rem <= self.FINISHER_LEFT_BYTES
+                if finisher:
+                    tier = 0
+                ranked.append((tier, not finisher, est_rem if finisher else 0, -(torrent.progress >= 0.70),
+                               -sunk_ratio, -(ema or 0), -total_seeds, key, torrent))
                 continue
             if probe.get('speed') == 0:
                 continue
@@ -1854,7 +1905,7 @@ class QbOptimizerPlus(_PluginBase):
                 continue
             ranked.append((-(ema or 0), -tracker.get('seeders', 0), key, torrent))
         if recovery:
-            return [(item[0], item[-1]) for item in sorted(ranked, key=lambda item: item[:6])]
+            return [(item[0], item[-1]) for item in sorted(ranked, key=lambda item: item[:8])]
         return [item[-1] for item in sorted(ranked, key=lambda item: item[:3])]
 
     def _schedule_entries(self, key):
@@ -1909,7 +1960,7 @@ class QbOptimizerPlus(_PluginBase):
                     'replacement_blocked', 'replacement_conflicts', 'moved_synced_state', 'recent_dead',
                     'slow_hard_cooldown', 'replacement_submitted', 'replacement_miss_scoped',
                     'replacement_dispatch_ts', 'wait_credit_meta', 'threshold_pause_pending',
-                    'meta_admitted', 'meta_escaped_reclaim', 'sunk_resident_cache'):
+                    'meta_admitted', 'meta_escaped_reclaim', 'sunk_resident_cache', 'fresh_slow_state'):
             data = self.get_data(key) or {}
             entries = data.get(downloader_name, {})
             kept = {}
@@ -2758,7 +2809,7 @@ class QbOptimizerPlus(_PluginBase):
             if sunk < self.SUNK_MIN_BYTES:
                 continue
             all_bytes += sunk
-            if owned:
+            if owned and not (scan_snapshot is None and self._zombie_sunk(task)):
                 owned_bytes += sunk
                 count += 1
         return owned_bytes, all_bytes, count
@@ -9977,6 +10028,56 @@ class QbOptimizerPlus(_PluginBase):
         return (cached.get('seeders', 0) > 0 or (self._probe_owned(torrent) and self._schedule_seeders(torrent) > 0)
                 or self._first_int_attr(torrent, ['num_seeds', 'connected_seeds']) > 0)
 
+    def _fresh_age_hours(self, torrent):
+        if not self._fresh_fast_track or self._new_first_hours <= 0:
+            return None
+        added = getattr(torrent, 'added_on', None)
+        if not self._valid_epoch(added):
+            return None
+        age = time.time() - added
+        return age / 3600 if 0 <= age < self._new_first_hours * 3600 else None
+
+    def _fresh_ok(self, torrent):
+        """新种且无负面证据。允许从未汇报 tracker 的新种（KSA 276 个新种全部 uncontacted）。"""
+        if self._fresh_age_hours(torrent) is None or torrent.hash in self._confirmed_dead or self._hard_cooling(torrent):
+            return False
+        if self._probe_sample('probe_speed_meta', torrent).get('speed') == 0 or self._active_speed(torrent) == 0:
+            return False
+        tracker = self._probe_sample('probed_seeders', torrent)
+        if tracker.get('source') == 'tracker' and tracker.get('seeders') == 0:
+            return False
+        slow = self._schedule_entries('slow_backlog_state').get(torrent.hash, {})
+        if slow.get('added_on') == torrent.added_on and slow.get('confirmed_slow'):
+            return False
+        retry = self._schedule_entries('fresh_slow_state').get(torrent.hash, {})
+        return not (retry.get('added_on') == torrent.added_on
+                    and (retry.get('until', 0) > time.time() or retry.get('count', 0) >= self.FRESH_SLOW_MAX_TRIES))
+
+    def _zombie_sunk(self, task):
+        """Z 类：confirmed_slow + 低进度 + 大剩余 + 不在动。只降级、排队尾，绝不删除。"""
+        progress = getattr(task, 'progress', 0)
+        if not self._fresh_fast_track or not (self._valid_counter(progress) and 0 < progress < self.ZOMBIE_PROGRESS):
+            return False
+        slow = self._schedule_entries('slow_backlog_state').get(task.hash, {})
+        return (slow.get('added_on') == task.added_on and bool(slow.get('confirmed_slow'))
+                and self._paused_remaining_bytes(task) > self.FINISHER_LEFT_BYTES
+                and (self._active_speed(task) or 0) < 1.0)
+
+    def _fresh_bonus(self, torrent):
+        age = self._fresh_age_hours(torrent)
+        if age is None or not self._fresh_ok(torrent):
+            return 0.0
+        window = self._new_first_hours
+        peak = min(self.FRESH_PEAK_HOURS, window)
+        if age <= peak or window <= peak:
+            return self.FRESH_BONUS_MAX
+        return round(self.FRESH_BONUS_MAX * max(0.0, (window - age) / (window - peak)), 3)
+
+    def _fresh_gate(self, free_gb, recovery):
+        return (self._fresh_fast_track and self._new_first_hours > 0
+                and self._valid_counter(free_gb) and free_gb >= recovery['floor_gb'] + self.FRESH_FAST_TRACK_MARGIN_GB
+                and not self._emergency_low_disk and not self._spool_blocked() and self._spool_thaw_slots is None)
+
     def _backlog_order(self, candidates, budget, quota, alerts, *, reserve_checks=0):
         cutoff = time.time() - self._new_first_hours * 3600
 
@@ -9993,7 +10094,8 @@ class QbOptimizerPlus(_PluginBase):
             if self._hot_candidate(torrent):
                 return (0, -speed - self._seeder_bonus(seeds), size, key)
             fresh = self._new_first_hours > 0 and torrent.added_on >= cutoff
-            return (1, size > self.PROBE_BACKLOG_MAX_ITEM_BYTES, not fresh,
+            fresh_ft = self._fresh_fast_track and fresh and size <= self.FRESH_MAX_ITEM_BYTES and self._fresh_ok(torrent)
+            return (1, (not fresh_ft) and size > self.PROBE_BACKLOG_MAX_ITEM_BYTES, not fresh,
                     -torrent.added_on if fresh else 0, key)
 
         ranks = {t.hash: rank(t) for t in candidates}
@@ -10541,7 +10643,8 @@ class QbOptimizerPlus(_PluginBase):
                       new_hashes, waiting_slow, *, hot=(), sprint_weight=0, long_wait=(), dead=frozenset(),
                       start_paths=None, can_resume=None, sunk=frozenset(), active_slow=frozenset(),
                       recovery_mode='normal', block_new=False, max_new_slots=None,
-                      recovery_new_hashes=None, admit_new_hashes=None):
+                      recovery_new_hashes=None, admit_new_hashes=None,
+                      fresh_lane=frozenset(), finisher=frozenset(), zombie=frozenset()):
         """按冲刺/冷却、公平轮转、实测热种、试速、普通任务和慢速软配额分配。"""
         weights = {key: weight for key, weight, _ in items}
         chosen = set(forced)
@@ -10569,25 +10672,38 @@ class QbOptimizerPlus(_PluginBase):
             eff_long_wait = () if block_new else long_wait
             eff_probe_candidates = [] if block_new else probe_candidates
             sunk_normal = [i for i in pool_items if i[0] in sunk and i[0] not in slow | chosen | dead]
+            if finisher:
+                fin = [i for i in pool_items if i[0] in finisher and i[0] not in chosen | dead]
+                for cooling in (False, True):
+                    select([i for i in fin if (i[0] in blocked) == cooling], remaining())
             for cooling in (False, True):
                 select([i for i in sunk_normal if i[0] in hot and (i[0] in blocked) == cooling], remaining())
+            if fresh_lane:
+                select([i for i in pool_items if i[0] in fresh_lane and i[0] not in slow | dead | blocked], remaining())
             for cooling in (False, True):
                 select([i for i in sunk_normal if i[0] not in hot and (i[0] in blocked) == cooling], remaining())
             sunk_slow = [i for i in pool_items if i[0] in (sunk & slow & active_slow) and i[0] not in chosen | dead]
-            sunk_slow_limit = max(
-                0, min(remaining(), non_sprint_budget * self.SUNK_SLOW_BUDGET_SHARE
-                       - sum(weights[h] for h in chosen & slow)))
-            if sunk_slow_limit > 0:
-                select([i for i in sunk_slow if i[0] not in blocked], sunk_slow_limit)
+            sunk_slow_groups = (([i for i in sunk_slow if i[0] not in zombie], [i for i in sunk_slow if i[0] in zombie])
+                                if zombie else (sunk_slow,))
+            for group in sunk_slow_groups:
+                lim = max(0, min(remaining(), non_sprint_budget * self.SUNK_SLOW_BUDGET_SHARE
+                                 - sum(weights[h] for h in chosen & slow)))
+                if lim > 0:
+                    select([i for i in group if i[0] not in blocked], lim)
             if block_new and not any(key not in chosen and key not in recent and weight <= remaining()
                                      for key, weight, _ in sunk_normal):
-                for cooling in (False, True):
-                    select([i for i in sunk_slow if (i[0] in blocked) == cooling], remaining())
+                for group in sunk_slow_groups:
+                    for cooling in (False, True):
+                        select([i for i in group if (i[0] in blocked) == cooling], remaining())
         else:
             pool_items = items
             pool_weights = weights
             eff_long_wait = long_wait
             eff_probe_candidates = probe_candidates
+            if finisher:
+                fin = [i for i in pool_items if i[0] in finisher and i[0] not in chosen | dead]
+                for cooling in (False, True):
+                    select([i for i in fin if (i[0] in blocked) == cooling], remaining())
 
         def has_slot(key):
             return ((key not in admit_new_hashes or len(chosen & admit_new_hashes) < slots)
@@ -10619,6 +10735,8 @@ class QbOptimizerPlus(_PluginBase):
         normal = [item for item in pool_items if item[0] not in slow | chosen | dead]
         for cooling in (False, True):
             select([i for i in normal if i[0] in hot and (i[0] in blocked) == cooling], remaining())
+        if recovery_mode == 'normal' and fresh_lane:
+            select([i for i in normal if i[0] in fresh_lane and i[0] not in blocked], remaining())
         # 先复用窗口末端已核验的候选，给正式下载保留原有队首顺序。
         window = [t for t in eff_probe_candidates if t.hash in pool_weights]
         outside = [t for t in eff_probe_candidates if t.hash not in pool_weights and t.hash not in self._checked_new]
@@ -10633,13 +10751,18 @@ class QbOptimizerPlus(_PluginBase):
         ordinary = [i for i in normal if i[0] not in probes]
         for cooling in (False, True):
             select([i for i in ordinary if (i[0] in blocked) == cooling], remaining())
-        quota = max(0, min(remaining(), non_sprint_budget * self.SLOW_BUDGET_SHARE
-                           - sum(weights[h] for h in chosen & slow)))
         slow_items = [i for i in pool_items if i[0] in slow and i[0] not in chosen | dead]
-        select([i for i in slow_items if i[0] not in blocked], quota)
+        slow_groups = (([i for i in slow_items if i[0] not in zombie], [i for i in slow_items if i[0] in zombie])
+                       if zombie else (slow_items,))
+        for group in slow_groups:
+            quota = max(0, min(remaining(), non_sprint_budget * self.SLOW_BUDGET_SHARE
+                               - sum(weights[h] for h in chosen & slow)))
+            if quota > 0:
+                select([i for i in group if i[0] not in blocked], quota)
         if all(key in chosen or weight > budget for key, weight, _ in ordinary):
-            for cooling in (False, True):
-                select([i for i in slow_items if (i[0] in blocked) == cooling], remaining())
+            for group in slow_groups:
+                for cooling in (False, True):
+                    select([i for i in group if (i[0] in blocked) == cooling], remaining())
         if recent and not chosen and not probes:
             recent, idle = set(), recent
             select([item for item in pool_items if item[0] in idle - dead], remaining())
@@ -10818,8 +10941,10 @@ class QbOptimizerPlus(_PluginBase):
             inventory_tasks, paused_hashes=paused_by_plugin, ignore_resident_cache=True)
         prelim = self._disk_recovery_state(free_bytes / 1024 ** 3, owned_paused_sunk_bytes)
         prelim_mode = prelim['mode']
-        priority_sunk_hashes = {t.hash for t in new if prelim_mode != 'normal'
-                                and self._sunk_bytes(t, ignore_resident_cache=True) >= self.SUNK_MIN_BYTES}
+        priority_sunk_hashes = {t.hash for t in new
+                                if (prelim_mode != 'normal' or self._fresh_fast_track)
+                                and self._sunk_bytes(t, ignore_resident_cache=True) >= self.SUNK_MIN_BYTES
+                                and not self._zombie_sunk(t)}
         probe_candidates = (self._lightweight_candidates(new, speed_ema, downloader_obj, occupied, raw_budget_bytes)
                             if backlog_drain and quota and raw_budget_bytes >= self.PROBE_RESERVE_MIN_BYTES
                             and self._probe_allowed() else [])
@@ -10859,6 +10984,7 @@ class QbOptimizerPlus(_PluginBase):
         owner_checks = set()
         low_throughput = set()
         active_slow = set()
+        fresh_slow, finisher_hashes, zombie_hashes = set(), set(), set()
         new_hashes = {torrent.hash for torrent in new}
         ema_meta = self._schedule_entries('speed_ema_meta')
         misses = self._miss_tables()
@@ -10937,6 +11063,18 @@ class QbOptimizerPlus(_PluginBase):
             confirmed = self._sample_slow(torrent, current if valid else None)
             if confirmed and eligible:
                 slow.add(torrent.hash)
+            if (self._fresh_fast_track and is_running and eligible and sampling and key not in slow
+                    and self._fresh_age_hours(torrent) is not None
+                    and self._first_int_attr(torrent, ['time_active']) >= self.FRESH_PROBATION_SECONDS
+                    and (getattr(torrent, 'progress', 0) or 0) < self.FINISHER_PROGRESS
+                    and speed < self.FRESH_SLOW_MBPS):
+                slow.add(key)
+                fresh_slow.add(key)
+                entries = self._schedule_entries('fresh_slow_state')
+                prev = entries.get(key, {})
+                if not (prev.get('added_on') == torrent.added_on and prev.get('until', 0) > now):
+                    count = prev.get('count', 0) + 1 if prev.get('added_on') == torrent.added_on else 1
+                    entries[key] = dict(added_on=torrent.added_on, count=count, until=now + self.FRESH_SLOW_RETRY_SECONDS)
             blocked_guard, _ = self._candidate_guard(torrent, guards, pending)
             if not eligible or upload_blocked or blocked_guard:
                 guarded.add(torrent.hash)
@@ -10999,7 +11137,19 @@ class QbOptimizerPlus(_PluginBase):
                 sunk_bonus = round(self.SUNK_BONUS_MAX * (0.4 * scale + 0.3 * ratio + 0.3 * efficiency), 3)
                 if key in slow:
                     sunk_bonus = min(sunk_bonus, 2.0)
-            value = speed + credit + bonus + sunk_bonus + 0.0001
+            progress = getattr(torrent, 'progress', 0) or 0
+            lane_bonus = 0.0
+            if self._fresh_fast_track and not dead:
+                if key in sunk_hashes and key in slow and progress < self.ZOMBIE_PROGRESS and remaining > self.FINISHER_LEFT_BYTES:
+                    sunk_bonus = 0.0
+                    zombie_hashes.add(key)
+                elif key in sunk_hashes and (weight <= self.FINISHER_LEFT_BYTES
+                                             or (progress >= self.FINISHER_PROGRESS and weight <= self.FRESH_MAX_ITEM_BYTES)):
+                    lane_bonus = self.FINISHER_BONUS
+                    finisher_hashes.add(key)
+                elif key not in slow:
+                    lane_bonus = self._fresh_bonus(torrent)
+            value = speed + credit + bonus + sunk_bonus + lane_bonus + 0.0001
             if is_running and not dead:
                 if limited_slow:
                     value = value * self.SLOW_RUNNING_BONUS + self.SLOW_RUNNING_MARGIN
@@ -11026,6 +11176,8 @@ class QbOptimizerPlus(_PluginBase):
             self._save_schedule_entries('slow_backlog_state')
         if len(initial) != had_initial:
             self._save_schedule_entries('probe_speed_meta')
+        if fresh_slow:
+            self._save_schedule_entries('fresh_slow_state')
         # 预留即将完成文件的跨挂载 move 瞬时双倍占盘缓冲（仅压缩放行新任务的预算上限，已高进度在跑的本身已在 move_headroom 保护内）
         move_headroom = min(sum(sorted(completing.values(), reverse=True)[:3]), self.MAX_MOVE_HEADROOM_BYTES)
         disk_admit = max(0, disk_budget_bytes - move_headroom)
@@ -11094,6 +11246,47 @@ class QbOptimizerPlus(_PluginBase):
         self._set_metric('admission', 'disk_recovery', disk_recovery)
         self._inc_metric('admission', 'new_start_bytes', 0)
         self._inc_metric('probe', 'probe_start_bytes', 0)
+        fresh_lane, fresh_keep = set(), set()
+        fresh_started = 0
+        fresh_gate = not unknown and self._fresh_gate(free_bytes / 1024 ** 3, recovery)
+        if self._fresh_fast_track and self._new_first_hours > 0:
+            fresh_keep = {h for h in running_hashes if h in info
+                          and h not in slow | stalled | dead_hashes | guarded | escaped_reclaim
+                          and self._fresh_age_hours(info[h][0]) is not None
+                          and (h in hot or (self._active_speed(info[h][0]) or 0) >= self.FRESH_KEEP_MBPS)}
+        if fresh_gate:
+            free_gb = free_bytes / 1024 ** 3
+            share = 0.75 if free_gb >= 80 else 0.65 if free_gb >= 50 else 0.50
+            lane_limit = min(self.FRESH_LANE_MAX_BYTES, max(0, admit_cap) * share)
+
+            def _fresh_pool_key(h):
+                age = self._fresh_age_hours(info[h][0])
+                return (h not in hot, -self._probe_sample('probe_speed_meta', info[h][0]).get('speed', 0),
+                        age is None or age > self.FRESH_PEAK_HOURS, -info[h][0].added_on, h)
+
+            pool = sorted(
+                (h for h in recovery_new_hashes - escaped_reclaim
+                 if h in info and h in start_paths
+                 and h not in slow | dead_hashes | stalled | guarded | unstartable_guard | blocked
+                 and escaped_table.get(h, {}).get('added_on') != info[h][0].added_on
+                 and 0 < info[h][4] <= self.FRESH_MAX_ITEM_BYTES and self._fresh_ok(info[h][0])),
+                key=_fresh_pool_key)
+            used = 0
+            for h in pool:
+                if len(fresh_lane) >= self.FRESH_MAX_NEW_PER_RUN:
+                    break
+                if used + info[h][4] <= lane_limit:
+                    fresh_lane.add(h)
+                    used += info[h][4]
+            if not fresh_lane:
+                first = next((h for h in pool if info[h][4] <= max(0, admit_cap)), None)
+                if first:
+                    fresh_lane.add(first)
+            recovery_new_hashes = recovery_new_hashes - fresh_lane
+        if self._fresh_fast_track:
+            self._set_metric('admission', 'fresh', dict(
+                gate=fresh_gate, lane=len(fresh_lane), keep=len(fresh_keep),
+                slow=len(fresh_slow), finishers=len(finisher_hashes), zombies=len(zombie_hashes)))
 
         def protect_magnets():
             self._run_deferred_metadata_starts(downloader_obj, inventory_tasks, block_auto_payload=True)
@@ -11106,7 +11299,7 @@ class QbOptimizerPlus(_PluginBase):
                     downloader_obj, inventory_tasks, max_meta_starts=left)
 
         def _on_main_sunk_started(task, used_bytes):
-            nonlocal effective_block_new, new_started_this_round
+            nonlocal effective_block_new, new_started_this_round, fresh_started
             if not self._last_start_escaped_new and self._sunk_bytes(task) >= self.SUNK_MIN_BYTES:
                 disk_recovery['active_sunk'] += 1
                 if recovery_mode == 'tight' and not effective_block_new:
@@ -11115,6 +11308,9 @@ class QbOptimizerPlus(_PluginBase):
             elif task.hash in recovery_new_hashes or self._last_start_escaped_new:
                 new_started_this_round += 1
                 self._inc_metric('admission', 'new_start_bytes', used_bytes)
+            elif task.hash in fresh_lane:
+                fresh_started += 1
+                self._inc_metric('admission', 'fresh_starts', 1)
 
         if effective_block_new or (unknown and recovery_mode != 'normal'):
             protect_magnets()
@@ -11155,6 +11351,10 @@ class QbOptimizerPlus(_PluginBase):
                 if key not in stalled and key not in forced and forced_weight + info[key][4] <= budget_bytes:
                     forced.add(key)
                     forced_weight += info[key][4]
+            for key in sorted(fresh_keep - stalled - yielding, key=lambda h: (-info[h][2], h)):
+                if key not in forced and forced_weight + info[key][4] <= budget_bytes:
+                    forced.add(key)
+                    forced_weight += info[key][4]
             if effective_block_new:
                 forced -= recovery_new_hashes
                 forced_weight = sum(info[h][4] for h in forced - sprint)
@@ -11169,7 +11369,8 @@ class QbOptimizerPlus(_PluginBase):
                                       sunk=sunk_hashes, active_slow=active_slow - stalled,
                                       recovery_mode=recovery_mode, block_new=effective_block_new,
                                       max_new_slots=max_new_slots, recovery_new_hashes=recovery_new_hashes,
-                                      admit_new_hashes=admit_new_hashes)
+                                      admit_new_hashes=admit_new_hashes, fresh_lane=fresh_lane,
+                                      finisher=finisher_hashes, zombie=zombie_hashes)
             if not yielding or plan['chosen'] - running_hashes - selected_slow - dead_hashes - guarded - blocked:
                 break
         slow.update(stalled)
@@ -11259,7 +11460,17 @@ class QbOptimizerPlus(_PluginBase):
                 pool_items = [i for i in items if i[0] not in recovery_new_hashes] if effective_block_new else items
                 sunk_pool = [i for i in pool_items if i[0] in sunk_hashes and i[0] not in dead_hashes]
                 rest_pool = [i for i in pool_items if i[0] not in sunk_hashes or i[0] in dead_hashes]
-                for group in (sunk_pool, rest_pool):
+                if finisher_hashes or fresh_lane or zombie_hashes:
+                    groups = (
+                        [i for i in pool_items if i[0] in finisher_hashes and i[0] not in dead_hashes],
+                        [i for i in sunk_pool if i[0] not in finisher_hashes | zombie_hashes],
+                        [i for i in rest_pool if i[0] in fresh_lane],
+                        [i for i in sunk_pool if i[0] in zombie_hashes],
+                        [i for i in rest_pool if i[0] not in fresh_lane],
+                    )
+                else:
+                    groups = (sunk_pool, rest_pool)
+                for group in groups:
                     for cooling in (False, True):
                         leftover = budget_bytes - sum(info[h][4] for h in chosen - sprint)
                         if leftover <= 0:
@@ -11275,6 +11486,30 @@ class QbOptimizerPlus(_PluginBase):
                             if refill:
                                 logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
                                             f"{len(refill)}个暂停冷却中的种子提前恢复")
+            elif finisher_hashes or fresh_lane or zombie_hashes:
+                groups = (
+                    [i for i in items if i[0] in finisher_hashes and i[0] not in dead_hashes],
+                    [i for i in items if i[0] in fresh_lane and i[0] not in finisher_hashes],
+                    [i for i in items if i[0] not in finisher_hashes | fresh_lane | zombie_hashes],
+                    [i for i in items if i[0] in zombie_hashes and i[0] not in finisher_hashes],
+                )
+                for cooling in (False, True):
+                    if cooling and not blocked:
+                        continue
+                    before_refill = chosen.copy()
+                    for group in groups:
+                        leftover = budget_bytes - sum(info[h][4] for h in chosen - sprint)
+                        if leftover <= 0:
+                            break
+                        self._plan_group([i for i in group if (i[0] in blocked) == cooling], leftover,
+                                         chosen, admit_new_hashes, quota, start_paths, can_resume,
+                                         cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
+                    if cooling:
+                        refill = chosen - before_refill
+                        if refill:
+                            leftover = budget_bytes - sum(info[h][4] for h in chosen - sprint)
+                            logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
+                                        f"{len(refill)}个暂停冷却中的种子提前恢复")
             else:
                 self._plan_group([i for i in items if i[0] not in blocked], budget_bytes - forced_weight,
                                  chosen, admit_new_hashes, quota, start_paths, can_resume,
@@ -11457,7 +11692,9 @@ class QbOptimizerPlus(_PluginBase):
                 break
             torrent, remaining, speed = info[torrent_hash][:3]
             waited_credit = (wait_credit.get(torrent_hash) or {}).get('credit', 0)
-            if not self._probe_owned(torrent) and self._never_started(torrent, paused_by_plugin):
+            if torrent_hash in fresh_lane:
+                speed_text = "新种快车道，首次开始下载"
+            elif not self._probe_owned(torrent) and self._never_started(torrent, paused_by_plugin):
                 speed_text = "新种子，首次开始下载"
             elif torrent_hash in speed_ema:
                 speed_text = f"上次平均 {speed:.2f}MB/s"
@@ -11634,7 +11871,22 @@ class QbOptimizerPlus(_PluginBase):
         elif self._uncertain_start:
             self._skip_probe('uncertain')
         elif effective_block_new or probe_new_left == 0:
-            self._skip_probe('disk_recovery')
+            fresh_probe = ([t for t in new if t.hash not in chosen and t.hash not in escaped_reclaim
+                            and escaped_table.get(t.hash, {}).get('added_on') != t.added_on and self._fresh_ok(t)]
+                           if fresh_gate and backlog_drain and spare > 0 and self._probe_allowed() else [])
+            if not fresh_probe:
+                self._skip_probe('disk_recovery')
+            else:
+                try:
+                    probed_names = self._probe_new_torrents(
+                        downloader_obj, fresh_probe, speed_ema, paused_by_plugin, prefix,
+                        min(spare, max(0, self._spool_admit_bytes), self.PROBE_BACKLOG_BUDGET_BYTES), occupied,
+                        lightweight=True, deadline=self._round_deadline, preferred=probe_hashes,
+                        max_starts=self.FRESH_MAX_PROBES_PER_RUN)
+                except Exception as e:
+                    self._skip_probe('exception')
+                    logger.warning(f"{prefix}新种快车道试速失败 ({type(e).__name__})")
+                    probed_names = []
         elif spare <= 0 or (not backlog_drain and spare < 5 * 1024 ** 3):
             self._skip_probe('budget')
         elif not self._probe_allowed():
@@ -13776,6 +14028,19 @@ class QbOptimizerPlus(_PluginBase):
                                         }
                                     }
                                 ]
+                            },
+                            {
+                                'component': 'VCol',
+                                'props': {'cols': 12, 'md': 8},
+                                'content': [
+                                    {
+                                        'component': 'VSwitch',
+                                        'props': {
+                                            'model': 'fresh_fast_track',
+                                            'label': '新种快车道（紧张盘也优先下新种、收尾高进度）',
+                                        }
+                                    }
+                                ]
                             }
                         ]
                     },
@@ -14078,6 +14343,8 @@ class QbOptimizerPlus(_PluginBase):
                                             'model': 'min_disk_space_threshold',
                                             'label': '最小磁盘空间阈值（GB）',
                                             'placeholder': '50',
+                                            'hint': '最低可设 20G（低于 20 按 20）',
+                                            'persistent-hint': True,
                                             'type': 'number'
                                         }
                                     }
@@ -14419,6 +14686,7 @@ class QbOptimizerPlus(_PluginBase):
             "seeder_weight": 0.5,
             "min_score_threshold": 1.0,
             "new_first_hours": 24,
+            "fresh_fast_track": False,
             # 磁盘空间和I/O监控配置
             "enable_disk_monitor": False,
             "disk_space_threshold": 10,
