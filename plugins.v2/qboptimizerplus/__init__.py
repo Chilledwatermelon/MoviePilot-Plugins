@@ -114,7 +114,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.25"
+    plugin_version = "1.12.26"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -137,6 +137,8 @@ class QbOptimizerPlus(_PluginBase):
     CONFLICT_TTL = 900
     MIN_REBALANCE_COMMIT_SECONDS = 10
     MAX_ADD_STOPPED_DEDUPE_GROUPS = 10
+    PIECE_BOUNDARY_OVERLAP_MAX_RATIO = 0.01
+    PIECE_BOUNDARY_OVERLAP_MAX_BYTES = 32 * 1024 ** 2
     MAX_ADD_STOPPED_DEDUPE_MEMBERS = 40
     MAX_RESUME_OWNER_READS = 20
     UPLOAD_PENDING_ALERT_GRACE_SECONDS = 900
@@ -7803,8 +7805,24 @@ class QbOptimizerPlus(_PluginBase):
                         continue
                     key = str(index)
                     reason = reasons.get(key)
+                    boundary_overlap = (
+                        file.priority == 0 and not completed_full and not history_unavailable
+                        and index not in skipped and index not in partial
+                        and str(getattr(torrent, 'state', '')).lower() != 'missingfiles'
+                        and not matching and key not in prior_moved and evidence == 'UNKNOWN'
+                        and reason in (None, 'progress')
+                        and previous.get(key) not in ('LOCAL_PRESENT', 'CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')
+                        and self._valid_file_evidence(file) and file.size > 0
+                        and 0 < file.progress < self.PIECE_BOUNDARY_OVERLAP_MAX_RATIO
+                        and file.size * file.progress <= self.PIECE_BOUNDARY_OVERLAP_MAX_BYTES
+                        and ((index - 1) in wanted or (index + 1) in wanted)
+                    )
                     if previous.get(key) == 'LOCAL_PRESENT' or reason == 'local_vanished':
                         reason = 'local_vanished'
+                    elif boundary_overlap:
+                        reason = None
+                        unresolved.discard(index)
+                        reasons.pop(key, None)
                     elif file.progress > 0 or completed_full:
                         reason = 'progress'
                     elif index in skipped:
