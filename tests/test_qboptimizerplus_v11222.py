@@ -15,14 +15,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ReleaseAndBudgetTests(OptimizerCase):
     def test_r1_version_constants_and_package_metadata(self):
-        self.assertEqual(self.plugin.plugin_version, '1.12.22')
+        self.assertGreaterEqual(tuple(map(int, self.plugin.plugin_version.split('.'))), (1, 12, 22))
         self.assertEqual(self.plugin.SEARCH_CALL_TIMEOUT, 30.0)
         self.assertEqual(self.plugin.ZOMBIE_SEARCH_ROUND_BUDGET_SECONDS, 90)
         self.assertEqual(self.plugin.ZOMBIE_PAGE_DELAY_SECONDS, 1.0)
         self.assertEqual(self.plugin.ZOMBIE_PAGE_MAX_RETRIES, 1)
         self.assertEqual(self.plugin.ZOMBIE_SEARCH_MAX_RETRIES, 2)
         package = json.loads((ROOT / 'package.v2.json').read_text())
-        self.assertEqual(package['QbOptimizerPlus']['version'], '1.12.22')
+        self.assertEqual(package['QbOptimizerPlus']['version'], self.plugin.plugin_version)
         self.assertIn('v1.12.22', package['QbOptimizerPlus']['history'])
 
     def test_r12_cleanup_budget_is_45_when_inactive_and_90_when_active(self):

@@ -28,6 +28,7 @@ class TrialCase(V11217Case):
         self.p._track_slow_trial_resume(task)
         for _ in range(2):
             self.clock.sleep(300)
+            task.time_active += 300
             self.p._sample_slow_trial(task, True, 0, self.clock.time())
         self.mark_slow(task, ema=0)
         return task
@@ -55,12 +56,13 @@ class TrialTests(TrialCase):
         self.assertEqual(self.p.data['threshold_switch']['old'], dict(action='resume', ts=self.clock.time()))
         for budget in (20, 1):
             self.next_round(300)
+            task.time_active += 300
             self.budget(budget)
             self.schedule()
         self.assertEqual(task.state, 'stoppedDL')
         now = self.clock.time()
         self.assertEqual(self.trials['old'], dict(added_on=task.added_on, last_resume_seq=1,
-                                                 failed_at=now, until=now + 21600))
+                                                 paused_at=now, failed_at=now, until=now + 21600))
         self.assertEqual(self.admission['fresh']['slow_trial_failed'], 1)
         self.assertEqual(self.p.data['threshold_switch']['old'], dict(action='pause', ts=now))
         self.assertEqual(self.p.data['wait_credit']['old'], dict(credit=0.0, ts=now))
@@ -99,11 +101,11 @@ class TrialTests(TrialCase):
                 ({}, {}, {}, dict(confirmed=False)), ({}, {}, {}, dict(confirmed=1)),
                 ({}, {}, {}, dict(guarded=True)), ({}, dict(state='downloading'), {}, {}),
                 ({}, dict(progress=1), {}, {}), (dict(resumed_at=0), {}, {}, {}),
-                (dict(resumed_at=now - 599), {}, {}, {}), (dict(had_progress=True), {}, {}, {}),
+                (dict(resumed_at=now - 299), {}, {}, {}), (dict(last_speed_mbps=.1), {}, {}, {}),
                 (dict(valid_samples=1), {}, {}, {}), (dict(valid_samples=2.0), {}, {}, {}),
                 (dict(resume_bytes=None), {}, {}, {}), ({}, dict(downloaded=-1), {}, {}),
                 ({}, dict(downloaded=task.downloaded - 1), {}, {}),
-                ({}, dict(downloaded=task.downloaded + 5 * MIB), {}, {}),
+                ({}, dict(downloaded=task.downloaded + 60 * MIB), {}, {}),
                 ({}, {}, dict(active_ema=.1), {}), ({}, {}, dict(active_ema=None), {}),
                 ({}, dict(dlspeed=.1 * MIB), {}, {}), ({}, dict(dlspeed=False), {}, {}),
                 ({}, {}, dict(ts=now - 600), {}), ({}, {}, dict(ts=now + 1), {}),
@@ -116,7 +118,10 @@ class TrialTests(TrialCase):
                 vars(live).update(task_changes)
                 self.assertFalse(self.p._finish_slow_trial_pause(live, now, credit, **({'confirmed': True} | flags)))
                 self.assertEqual(credit['old']['credit'], 5)
-                self.assertEqual(self.trials['old'], dict(added_on=task.added_on, last_resume_seq=1))
+                expected = dict(added_on=task.added_on, last_resume_seq=1)
+                if flags.get('confirmed', True) is True and self.p._unfinished_pause(live):
+                    expected['paused_at'] = now
+                self.assertEqual(self.trials['old'], expected)
 
     def test_sample_dedup_progress_latches_and_counter_rollback(self):
         task = self.old()
@@ -166,7 +171,7 @@ class TrialTests(TrialCase):
         self.p.data['wait_credit'] = {'old': dict(credit=5, ts=self.clock.time())}
         self.p._schedule_entries('threshold_pause_pending')['old'] = self.entry(task, yield_pause=False)
         self.assertEqual(self.p._recheck_threshold_pause_pending(self.snapshot()), {'old'})
-        self.assertEqual(self.trials['old'], dict(added_on=task.added_on, last_resume_seq=1))
+        self.assertEqual(self.trials['old'], dict(added_on=task.added_on, last_resume_seq=1, paused_at=self.clock.time()))
         self.assertEqual(self.p.data['wait_credit']['old']['credit'], 5)
 
     def test_nonrunning_and_complete_cleanup_and_valid_recovery(self):
