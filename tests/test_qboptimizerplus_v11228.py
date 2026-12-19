@@ -506,7 +506,7 @@ class SearchTests(ZombieCase):
         def sites(meta, media, name, deadline, audit):
             self.clock.sleep(88)
             audit.update(site_count=9, finished_sites=9, failed_sites=0, raw_candidates=3, search_elapsed_ms=88000)
-            return [self.candidate(f'Knot.2021.2160p.v{i}', hash=str(i), size=20000) for i in range(3)]
+            return [self.candidate(f'Knot.2021.2160p.v{i}', hash=str(i), size=5000) for i in range(3)]
 
         def parse(name, description=''):
             if '2160p' in name:

@@ -114,7 +114,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.28"
+    plugin_version = "1.12.29"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -276,6 +276,7 @@ class QbOptimizerPlus(_PluginBase):
     ULTRA_SLOW_WAIT_SECONDS = 6 * 3600
     SLOW_TRIAL_MIN_SAMPLES = 2
     SLOW_TRIAL_COOLDOWN_SECONDS = 6 * 3600
+    SLOW_TRIAL_ZERO_COOLDOWN_SECONDS = 24 * 3600
     SLOW_TRIAL_OPEN_KEYS = ('resumed_at', 'resume_seq', 'resume_active', 'resume_bytes',
                             'valid_samples', 'max_delta', 'first_sample_ts', 'last_sample_ts',
                             'last_speed_mbps', 'had_progress')
@@ -2061,6 +2062,8 @@ class QbOptimizerPlus(_PluginBase):
             resume_bytes=downloaded if self._valid_counter(downloaded) else None,
             valid_samples=0, max_delta=0, first_sample_ts=0, last_sample_ts=0,
             last_speed_mbps=None, had_progress=False)
+        if prev.get('added_on') == torrent.added_on and prev.get('zero_fail_streak'):
+            entries[torrent.hash]['zero_fail_streak'] = prev['zero_fail_streak']
         self._save_schedule_entries('slow_trial_state')
 
     def _sample_slow_trial(self, torrent, valid, current, now):
@@ -2112,7 +2115,7 @@ class QbOptimizerPlus(_PluginBase):
                     dirty |= self._clear_slow_trial_open(task, save=False)
                 elif (entry.get('added_on') == task.added_on and entry.get('had_progress')
                       and (self._active_speed(task) or 0) >= self.SLOW_RECOVER_SPEED_MBPS):
-                    for field in ('until', 'failed_at'):
+                    for field in ('until', 'failed_at', 'zero_fail_streak'):
                         if field in entry:
                             entry.pop(field)
                             dirty = True
@@ -2176,21 +2179,44 @@ class QbOptimizerPlus(_PluginBase):
             and self._valid_epoch(sampled) and resumed < sampled <= now)
 
     def _slow_trial_still_failed(self, downloader, task):
+        self._last_trial_changed_reason = None
+
+        def cancel(reason):
+            self._last_trial_changed_reason = reason
+            return False
+
         live = self._session(downloader.qbc, task.hash)
         trial = self._schedule_entries('slow_trial_state').get(task.hash, {})
-        if (not live or live.added_on != task.added_on or self._session_paths(live) != self._session_paths(task)
-                or live.state.lower() not in ('downloading', 'stalleddl') or self._get_exclude_reason(live)
-                or live.progress >= self.FINISHER_PROGRESS or live.hash in self._protected_hashes | self._recovering_hashes
-                or self._candidate_guard(live, self._read_upload_guards(), self._pending_hashes())[0]
-                or not self._is_explicit_zero_speed_limit(downloader.get_speed_limit()[0])
-                or not self._slow_trial_failure_eligible(live, trial, time.time())
-                or live.downloaded - task.downloaded >= self.SLOW_TRIAL_FAIL_DELTA_BYTES):
-            return False
+        if not live or live.added_on != task.added_on or self._session_paths(live) != self._session_paths(task):
+            return cancel('session')
+        if live.state.lower() not in ('downloading', 'stalleddl'):
+            return cancel('state')
+        if self._get_exclude_reason(live):
+            return cancel('excluded')
+        if live.progress >= self.FINISHER_PROGRESS:
+            return cancel('finisher_progress')
+        if live.hash in self._protected_hashes | self._recovering_hashes:
+            return cancel('protected')
+        if self._candidate_guard(live, self._read_upload_guards(), self._pending_hashes())[0]:
+            return cancel('guard')
+        if not self._is_explicit_zero_speed_limit(downloader.get_speed_limit()[0]):
+            return cancel('speed_limit')
+        if not self._slow_trial_failure_eligible(live, trial, time.time()):
+            return cancel('not_eligible')
+        if live.downloaded - task.downloaded >= self.SLOW_TRIAL_FAIL_DELTA_BYTES:
+            return cancel('delta_jump')
         status, files = self._get_torrent_files_state(downloader, live.hash, read_only=True)
-        remaining = self._zombie_remaining(files)
-        return (status == 'READY' and remaining is not None and remaining > self.FINISHER_LEFT_BYTES
-                and not any(f.priority and .85 <= f.progress < 1 for f in files)
-                and not self._upload_blocked(downloader, live, refresh=True, files=files, read_only=True))
+        if status != 'READY':
+            return cancel('files_not_ready')
+        finfo = self._download_file_info(live, files)
+        if not finfo or finfo[0] <= self.FINISHER_LEFT_BYTES:
+            return cancel('finisher_left')
+        if finfo[4] > 0:
+            return cancel('completing')
+        evidence = self._evidence_cache.get(live.hash) or self._evidence_cache.get(live.hash.lower())
+        if evidence and any(evidence.get(k) for k in ('blocked', 'guard_paused', 'guard_pause_pending')):
+            return cancel('upload_blocked')
+        return True
 
     def _finish_slow_trial_pause(self, torrent, now, wait_credit, *, confirmed=False, guarded=False) -> bool:
         if not self._fresh_fast_track:
@@ -2210,7 +2236,20 @@ class QbOptimizerPlus(_PluginBase):
         entry['paused_at'] = now
         failed = self._slow_trial_failure_eligible(torrent, trial, now, guarded=guarded)
         if failed:
-            entry.update(until=now + self.SLOW_TRIAL_COOLDOWN_SECONDS, failed_at=now)
+            zero_source = (
+                torrent.downloaded == trial['resume_bytes']
+                and self._valid_counter(getattr(torrent, 'num_seeds', None)) and torrent.num_seeds == 0
+                and self._valid_counter(getattr(torrent, 'num_complete', None)) and torrent.num_complete == 0
+                and self._valid_counter(getattr(torrent, 'dlspeed', None)) and torrent.dlspeed == 0)
+            streak = (int(entry.get('zero_fail_streak') or 0) + 1) if zero_source else 0
+            if streak:
+                entry['zero_fail_streak'] = streak
+            else:
+                entry.pop('zero_fail_streak', None)
+            cooldown = (self.SLOW_TRIAL_ZERO_COOLDOWN_SECONDS
+                        if streak >= 2 and self._is_confirmed_old_task(torrent, now)
+                        else self.SLOW_TRIAL_COOLDOWN_SECONDS)
+            entry.update(until=now + cooldown, failed_at=now)
             wait_credit[key] = dict(credit=0.0, ts=now)
             self._backoff_failed_replacement(torrent, now)
         elif (self._slow_trial_counters_valid(torrent, trial, guarded)
@@ -3888,7 +3927,7 @@ class QbOptimizerPlus(_PluginBase):
                 return None
         return (stamp, tuple(audit['library'])) if time.monotonic() < deadline else None
 
-    def _zombie_library_candidate(self, downloader, task, files, baseline, deadline):
+    def _zombie_library_candidate(self, downloader, task, files, baseline, deadline, local=None):
         waiting = self._schedule_entries('zombie_library_waiting')
         if self._zombie_library_checks >= self.ZOMBIE_LIBRARY_CHECK_LIMIT or time.monotonic() >= deadline:
             return False
@@ -3908,7 +3947,15 @@ class QbOptimizerPlus(_PluginBase):
         else:
             outcome = self._delete_torrent(downloader, task, [], '【僵尸在库】', zombie_library=proof,
                                            zombie_baseline=baseline, deadline=deadline)
-            self._zombie_metrics['library_removed'] += int(outcome == 'REMOVED')
+            if outcome == 'REMOVED':
+                self._zombie_metrics['library_removed'] += 1
+                if waiting.pop(task.hash, None) is not None:
+                    self._save_schedule_entries('zombie_library_waiting')
+                reclaimed = (local or {}).get('resident_bytes', 0)
+                logger.info(f'【僵尸在库】已删除 [{task.hash[:10]}] {task.name}，回收 {StringUtils.str_filesize(reclaimed)}')
+            elif outcome == 'ABORTED':
+                waiting[task.hash] = dict(added_on=task.added_on, ts=time.time())
+                self._save_schedule_entries('zombie_library_waiting')
         return True
 
     def _clean_zombie_torrents(self, downloader_obj, torrents, downloader_name, *, collect=False,
@@ -3938,7 +3985,7 @@ class QbOptimizerPlus(_PluginBase):
                 if status != 'READY':
                     continue
                 local = self._zombie_ready(task, baseline, files, scan_snapshot=scan_snapshot)
-                if not local or self._zombie_library_candidate(downloader_obj, task, files, baseline, deadline):
+                if not local or self._zombie_library_candidate(downloader_obj, task, files, baseline, deadline, local=local):
                     continue
                 if key in cooling:
                     miss = self._get_replacement_miss(key, scan_snapshot=scan_snapshot)
@@ -5391,6 +5438,7 @@ class QbOptimizerPlus(_PluginBase):
         def abort(reason):
             if zombie_mode:
                 self._last_zombie_abort_reason = reason
+                logger.info(f'【僵尸临删中止】[{torrent.hash[:10]}] {torrent.name}: {reason}')
             if guarded:
                 self._record_reject(f'delete_abort_{reason}')
             return 'ABORTED' if zombie_mode else False
@@ -13328,7 +13376,7 @@ class QbOptimizerPlus(_PluginBase):
                 if self._fresh_fast_track:
                     trial_valid = stall_valid and not blocked_guard and self._is_explicit_zero_speed_limit(speed_limit)
                     trial_dirty |= self._sample_slow_trial(torrent, trial_valid, current, now)
-                    if (trial_valid and confirmed and self._is_confirmed_old_task(torrent, now)
+                    if (trial_valid and self._is_confirmed_old_task(torrent, now)
                             and state in ('downloading', 'stalleddl') and not largest_completing
                             and remaining > self.FINISHER_LEFT_BYTES and torrent.progress < self.FINISHER_PROGRESS
                             and key not in self._rechecked_this_run | self._rebuild_slots
@@ -13909,6 +13957,7 @@ class QbOptimizerPlus(_PluginBase):
         if (swap and slow_probe_old and substitute in prio_all
                 and substitute in start_paths and substitute not in hard_unstartable):
             chosen -= slow_probe_old
+        planned_chosen = set(chosen)
         chosen -= trial_failures
         to_pause = [h for h in info if info[h][3] and h not in chosen]
         to_resume = [] if unknown else [h for h in info if not info[h][3] and h in chosen]
@@ -13942,6 +13991,36 @@ class QbOptimizerPlus(_PluginBase):
         pause_failed = False
         yield_paused = False
         confirmed_paused = {}
+        active_trial_failures = set()
+        trial_changed_hashes = set()
+        if trial_failures:
+            canceled_trials = set()
+            for torrent_hash in list(trial_failures):
+                if torrent_hash not in to_pause:
+                    continue
+                torrent = info[torrent_hash][0]
+                if time.monotonic() >= self._round_deadline:
+                    pause_failed = True
+                    self._inc_metric('rejected', 'pause_deadline', 1)
+                    break
+                if not self._slow_trial_still_failed(downloader_obj, torrent):
+                    reason = getattr(self, '_last_trial_changed_reason', None) or 'unknown'
+                    trial_changed_hashes.add(torrent_hash)
+                    self._inc_metric('rejected', 'trial_changed', 1)
+                    logger.info(f'{prefix}取消主动停跑: {torrent.name} ({reason})')
+                    if torrent_hash in planned_chosen:
+                        canceled_trials.add(torrent_hash)
+                    continue
+                active_trial_failures.add(torrent_hash)
+            if canceled_trials:
+                chosen |= canceled_trials
+                to_pause = [h for h in to_pause if h not in canceled_trials]
+                chosen_size = sum(info[h][4] for h in chosen - sprint)
+                while to_resume and chosen_size > budget_bytes:
+                    drop = to_resume.pop()
+                    chosen.discard(drop)
+                    chosen_size = sum(info[h][4] for h in chosen - sprint)
+                chosen_speed = sum(info[h][2] for h in chosen)
 
         def _pause_and_confirm_batch(batch_hashes):
             sent_targets = {}
@@ -13964,11 +14043,7 @@ class QbOptimizerPlus(_PluginBase):
                     request.update(verified_miss_ts=miss['ts'],
                                    pause_snapshot={k: getattr(torrent, k, None) for k in self.RESUME_COUNTERS})
                 try:
-                    if torrent_hash in trial_failures:
-                        if not self._slow_trial_still_failed(downloader_obj, torrent) or time.monotonic() >= self._round_deadline:
-                            batch_failed = True
-                            metric_reasons['trial_changed'] += 1
-                            continue
+                    if torrent_hash in active_trial_failures:
                         request['trial_failed'] = True
                         self._attempted_starts.add(torrent_hash)
                     stopped = downloader_obj.stop_torrents(ids=[torrent_hash])
@@ -14142,7 +14217,7 @@ class QbOptimizerPlus(_PluginBase):
             if key in paused_by_plugin and switch_ts.get(key, {}).get('action') == 'pause':
                 self._track_threshold_pause(live, paused_at, confirmed=True)
                 if self._fresh_fast_track and self._finish_slow_trial_pause(
-                        live, paused_at, wait_credit, confirmed=True, guarded=key in guarded):
+                        live, paused_at, wait_credit, confirmed=True, guarded=key in guarded or key in trial_changed_hashes):
                     fresh_metrics['slow_trial_failed'] += 1
 
         self._phase('refill')
@@ -15915,6 +15990,20 @@ class QbOptimizerPlus(_PluginBase):
                 continue
             if seeders < min_seeders:
                 stats['seeders'] += 1
+                continue
+            movie_only = not (orig_seasons or orig_episodes or requested) and not (zombie and (target_seasons or target_episodes))
+            if movie_only and size > original_torrent_info.get('available_bytes', math.inf):
+                cand_res = self._parse_resolution_rank(title)
+                if partial_search and orig_res and cand_res < orig_res:
+                    stats['resolution'] += 1
+                    continue
+                stats['budget'] += 1
+                budget_diag.update(budget_filtered=stats['budget'],
+                                   min_candidate_bytes=min(size, budget_diag['min_candidate_bytes'] or size))
+                if zombie:
+                    zombie_audit['had_budget_filtered'] = True
+                if not zombie or not unavailable:
+                    unavailable = '下载预算不足'
                 continue
             if (title, desc) not in parsed:
                 parsed[title, desc] = MetaInfo(title, desc)
