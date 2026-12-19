@@ -114,7 +114,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.24"
+    plugin_version = "1.12.25"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -433,6 +433,7 @@ class QbOptimizerPlus(_PluginBase):
         self._protected_hashes = set()
         self._zombie_intents = {}
         self._last_zombie_abort_reason = None
+        self._last_zombie_preflight_reason = None
         self._has_pending_zombie = False
         self._pending_spool_reserved = {}
         self._completed_guard_protected = set()
@@ -4534,6 +4535,7 @@ class QbOptimizerPlus(_PluginBase):
                                       deadline=math.inf):
         occupied = _PathIndex(self._started_paths)
         seen = set()
+        pending = None
         try:
             for task in snapshot:
                 key = task.hash.lower()
@@ -4548,6 +4550,14 @@ class QbOptimizerPlus(_PluginBase):
                 if files is None:
                     status, files = self._get_torrent_files_state(
                         downloader_obj, task.hash, bypass_gone=True, read_only=True)
+                    if (status == 'NO_METADATA'
+                            and str(self._field(task, 'state') or '').lower() in ('stoppeddl', 'pauseddl')):
+                        if pending is None:
+                            pending = self._pending_hashes()
+                        kind, _ = self._ownership(task, status, files, pending)
+                        if kind == 'NO_PAYLOAD':
+                            continue
+                        return None
                     if status != 'READY':
                         return None
                 if not files or not all(getattr(f, 'identity_known', False) is True for f in files):
@@ -4608,6 +4618,12 @@ class QbOptimizerPlus(_PluginBase):
         return (time.monotonic() < deadline and disk_raw_avail >= remaining and spool_raw_avail >= remaining)
 
     def _zombie_new_startable_preflight(self, downloader_obj, old, new, new_files, snapshot, entry, deadline):
+        self._last_zombie_preflight_reason = None
+
+        def fail(reason):
+            self._last_zombie_preflight_reason = reason
+            return None
+
         if (not self._zombie_clean_active() or time.monotonic() >= deadline
                 or new.hash.lower() != entry['new_hash'].lower() or new.added_on != entry.get('new_added_on')
                 or new.hash.lower() == old.hash.lower() or not self._zombie_pending_clear(old, entry)
@@ -4617,7 +4633,7 @@ class QbOptimizerPlus(_PluginBase):
                 or new.hash in self._rechecked_this_run | self._metadata_hashes or self._probe_owned(new)
                 or not self._valid_counter(new.progress) or new.progress >= 1 or not self._valid_epoch(new.size)
                 or new.hash in (self.get_data('spool_paused') or {}).get(self._current_downloader, ())):
-            return None
+            return fail('basic')
         proof, stamp = 'active', None
         if self._unfinished_pause(new):
             if (self._enable_download_threshold and self._threshold_owners().get(new.hash) == new.added_on
@@ -4629,25 +4645,31 @@ class QbOptimizerPlus(_PluginBase):
                 else:
                     stamp = self._zombie_history(new)
                     if not stamp:
-                        return None
+                        return fail('history')
                     proof = 'history'
             else:
-                return None
+                return fail('paused_proof')
         elif new.state.lower() not in self.ACTIVE_DOWNLOAD_STATES:
-            return None
+            return fail('state')
         actual_remaining = self._zombie_remaining(new_files)
         if not actual_remaining or not self._zombie_refresh_guard(downloader_obj, new, new_files):
-            return None
+            return fail('remaining_or_guard')
         kind, paths = self._ownership(new, 'READY', new_files, set())
         session = (new.hash.lower(), new.added_on)
         occupied = self._zombie_strict_occupied_paths(
             downloader_obj, snapshot, exclude_old_session=(old.hash.lower(), old.added_on),
             verified_files={session: new_files}, deadline=deadline)
         old_paths = {os.path.join(root, top) for root in self._known_roots(old) for top in entry['old_tops']}
-        if (kind != 'EXACT' or not paths or not old_paths or occupied is None or occupied.conflicts(old_paths)
-                or occupied.conflicts(paths, exclude_hash=session[0])
-                or not self._zombie_new_budget(downloader_obj, old, new, snapshot, actual_remaining, deadline)):
-            return None
+        if kind != 'EXACT' or not paths or not old_paths:
+            return fail('ownership')
+        if occupied is None:
+            return fail('occupied')
+        if occupied.conflicts(old_paths):
+            return fail('conflict_old')
+        if occupied.conflicts(paths, exclude_hash=session[0]):
+            return fail('conflict_new')
+        if not self._zombie_new_budget(downloader_obj, old, new, snapshot, actual_remaining, deadline):
+            return fail('budget')
         return dict(hash=new.hash, added_on=new.added_on, name=new.name, state=new.state, paths=self._session_paths(new),
                     size=new.size, tags=getattr(new, 'tags', ''), mp_proof=proof, history_stamp=stamp,
                     file_identity=self._file_identity(new_files), new_paths=paths, actual_remaining=actual_remaining,
@@ -4963,8 +4985,9 @@ class QbOptimizerPlus(_PluginBase):
             if not preflight or neighbors.get(new.hash.lower()) != (
                     self._neighbor_stamp(new), preflight['new_paths'], preflight['file_identity']):
                 cause = 'preflight' if not preflight else 'neighbor_mismatch'
+                detail = f" detail={self._last_zombie_preflight_reason or 'unknown'}" if not preflight else ''
                 logger.warning(f'zombie_new_blocked {old.hash} → {new.hash} {cause} '
-                               f'in_neighbors={new.hash.lower() in neighbors}')
+                               f'in_neighbors={new.hash.lower() in neighbors}{detail}')
                 raise ValueError('zombie_new_blocked')
         verified = self._zombie_verify_old(downloader_obj, current, baseline, evidence, replacement, deadline)
         return current, checked, neighbors, verified, preflight
