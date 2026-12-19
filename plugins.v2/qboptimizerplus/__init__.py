@@ -114,7 +114,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.21"
+    plugin_version = "1.12.22"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -123,7 +123,17 @@ class QbOptimizerPlus(_PluginBase):
     DISKLESS_AUDIT_SCHEMA_VERSION = 2
     REPLACEMENT_SEARCH_ROUND_BUDGET_SECONDS = 45
     MAX_REPLACEMENT_SEARCHES_PER_ROUND = 2
-    SEARCH_CALL_TIMEOUT = 20.0
+    SEARCH_CALL_TIMEOUT = 30.0
+    ZOMBIE_SEARCH_ROUND_BUDGET_SECONDS = 90
+    ZOMBIE_PAGE_DELAY_SECONDS = 1.0
+    ZOMBIE_PAGE_MAX_RETRIES = 1
+    ZOMBIE_SEARCH_MAX_RETRIES = 2
+    ZOMBIE_RETRY_BACKOFF_SECONDS = 2.0
+    ZOMBIE_RETRY_MIN_REMAINING_SECONDS = 15.0
+    ZOMBIE_ROW_SIG_FIELDS = ('enclosure', 'page_url', 'title', 'description', 'size', 'seeders', 'peers',
+                             'grabs', 'hash', 'info_hash', 'infohash', 'files', 'file_list', 'imdbid',
+                             'pubdate', 'category', 'site', 'site_name', 'downloadvolumefactor',
+                             'uploadvolumefactor', 'volume_factor')
     CONFLICT_TTL = 900
     MIN_REBALANCE_COMMIT_SECONDS = 10
     MAX_ADD_STOPPED_DEDUPE_GROUPS = 10
@@ -2382,7 +2392,8 @@ class QbOptimizerPlus(_PluginBase):
             turn = int(self.get_data('replacement_downloader_turn') or 0) % len(names)
             names = names[turn:] + names[:turn]
             self.save_data('replacement_downloader_turn', (turn + 1) % len(names))
-        cleanup_left = self.REPLACEMENT_SEARCH_ROUND_BUDGET_SECONDS
+        cleanup_left = (max(self.REPLACEMENT_SEARCH_ROUND_BUDGET_SECONDS, self.ZOMBIE_SEARCH_ROUND_BUDGET_SECONDS)
+                        if self._zombie_clean_active() else self.REPLACEMENT_SEARCH_ROUND_BUDGET_SECONDS)
         for position, downloader_name in enumerate(names):
             logger.info(f"【QB种子优化】开始处理下载器: {downloader_name}")
             
@@ -14467,6 +14478,46 @@ class QbOptimizerPlus(_PluginBase):
                 return None
         return None
 
+    @classmethod
+    def _strict_nonneg_size(cls, value):
+        parsed = cls._strict_nonneg_int(value)
+        if parsed is not None:
+            return parsed
+        if type(value) is float and math.isfinite(value) and 0 <= value <= 2 ** 53 and value.is_integer():
+            return int(value)
+        return None
+
+    def _zombie_row_sig(self, row) -> Tuple[Optional[str], bool]:
+        if row is None:
+            return None, True
+        title = getattr(row, 'title', None)
+        if not isinstance(title, str) or not title.strip():
+            return None, True
+        seeders = getattr(row, 'seeders', None)
+        if type(seeders) is not int or seeders < 0:
+            return None, True
+        size = getattr(row, 'size', None)
+        valid_int_size = type(size) is int and size > 0
+        valid_float_size = (type(size) is float and math.isfinite(size) and 0 < size <= 2 ** 53
+                            and size.is_integer())
+        if not valid_int_size and not valid_float_size:
+            return None, True
+        enclosure = getattr(row, 'enclosure', None)
+        page_url = getattr(row, 'page_url', None)
+        if enclosure is not None and not isinstance(enclosure, str):
+            return None, True
+        if page_url is not None and not isinstance(page_url, str):
+            return None, True
+        payload = {key: getattr(row, key, None) for key in self.ZOMBIE_ROW_SIG_FIELDS}
+        payload['size'] = int(size)
+        try:
+            encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
+        except (TypeError, ValueError):
+            return None, True
+        if not (enclosure or '').strip() and not (page_url or '').strip():
+            return None, False
+        return hashlib.sha256(encoded.encode('utf-8')).hexdigest(), False
+
     @staticmethod
     def _zombie_domain(site):
         raw = site.get('domain')
@@ -14520,7 +14571,7 @@ class QbOptimizerPlus(_PluginBase):
         except Exception:
             return None
 
-    def _zombie_query_site_page(self, search_chain, site, keyword, mtype, page, deadline):
+    def _zombie_query_site_page(self, search_chain, site, keyword, mtype, page, deadline, *, strict_retry_success=False):
         # 把统计快照和监听器也放在同一搜索槽内。超时线程只能返回局部数据。
         def query():
             from app.core.config import global_vars
@@ -14528,10 +14579,10 @@ class QbOptimizerPlus(_PluginBase):
             domain = self._zombie_domain(site)
             if (not domain or global_vars.is_system_stopped or SitesHelper().check(domain)[0] is not False
                     or site.get('language') == 'en' and StringUtils.is_chinese(keyword)):
-                return [dict(status='ERROR')]
+                return [dict(status='ERROR', retryable=False)]
             before = self._snapshot_site_stats([domain])
-            if before is None or time.monotonic() >= deadline:
-                return [dict(status='UNVERIFIED')]
+            if before is None:
+                return [dict(status='UNVERIFIED', retryable=False)]
             tid = threading.get_ident()
             receipts = []
             failed = False
@@ -14566,37 +14617,64 @@ class QbOptimizerPlus(_PluginBase):
             for channel in channels:
                 channel.addFilter(observe)
             try:
+                if global_vars.is_system_stopped:
+                    return [dict(status='ERROR', retryable=False)]
+                if strict_retry_success and deadline - time.monotonic() < self.ZOMBIE_RETRY_MIN_REMAINING_SECONDS:
+                    return [dict(status='TIMEOUT', retryable=False)]
+                if time.monotonic() >= deadline:
+                    return [dict(status='TIMEOUT', retryable=False)]
                 rows = search_chain.search_torrents(site=site, keyword=keyword, mtype=mtype, page=page)
             finally:
                 for channel in channels:
                     channel.removeFilter(observe)
             if failed or not isinstance(rows, list) or global_vars.is_system_stopped:
-                return [dict(status='ERROR')]
+                return [dict(status='ERROR', retryable=False)]
             after = self._snapshot_site_stats([domain])
-            if (after is None or receipts != [len(rows)] or after[domain][1] != before[domain][1]
-                    or after[domain][0] <= before[domain][0] or after[domain][2] != 0):
-                return [dict(status='UNVERIFIED')]
-            return [dict(status='OK', rows=rows, raw_count=len(rows))]
+            if after is None:
+                return [dict(status='UNVERIFIED', retryable=False)]
+            try:
+                before_state = before[domain]
+                after_state = after[domain]
+            except (KeyError, TypeError):
+                return [dict(status='UNVERIFIED', retryable=False)]
+            if (not strict_retry_success and not failed and not global_vars.is_system_stopped
+                    and isinstance(rows, list) and len(rows) == 0
+                    and receipts == [0] and before_state is not None and after_state is not None
+                    and after_state[0] == before_state[0] and after_state[1] == before_state[1] + 1
+                    and after_state[2] == 1):
+                return [dict(status='UNVERIFIED', retryable=True)]
+            if strict_retry_success:
+                verified = (receipts == [len(rows)] and after_state[0] == before_state[0] + 1
+                            and after_state[1] == before_state[1] and after_state[2] == 0)
+            else:
+                verified = (receipts == [len(rows)] and after_state[1] == before_state[1]
+                            and after_state[0] > before_state[0] and after_state[2] == 0)
+            if not verified:
+                return [dict(status='UNVERIFIED', retryable=False)]
+            return [dict(status='OK', rows=rows, raw_count=len(rows), retryable=False)]
 
         outcome = self._search_call(query, deadline)
         if isinstance(outcome, list) and outcome:
             return outcome[0]
-        return dict(status='TIMEOUT' if outcome == 'SEARCH_TIMEOUT' else 'ERROR', busy=outcome == 'SEARCH_BUSY')
+        return dict(status='TIMEOUT' if outcome == 'SEARCH_TIMEOUT' else 'ERROR',
+                    busy=outcome == 'SEARCH_BUSY', retryable=False)
 
     ZOMBIE_SEARCH_BLOCKERS = ('had_malformed', 'had_ambiguous_same', 'had_unparsed_season', 'had_size_filtered',
                               'had_identity_unconfirmed', 'had_conflict', 'had_budget_filtered')
 
     def _zombie_search_candidates(self, meta, media, name, deadline, audit):
         from app.core.config import global_vars
+        from app.helper.sites import SitesHelper
         sites = self._zombie_effective_search_sites()
         audit.update(system_stopped=bool(global_vars.is_system_stopped), incomplete=False, truncated=False,
-                     raw_candidates=0, site_count=len(sites), finished_sites=0)
+                     raw_candidates=0, site_count=len(sites), finished_sites=0, retries=0, dup_pages_stopped=0)
         audit.update(dict.fromkeys(self.ZOMBIE_SEARCH_BLOCKERS, False))
         if not sites or audit['system_stopped']:
             audit['incomplete'] = True
             return 'SEARCH_ERROR'
         chain = SearchChain()
         results = []
+        total_retries = 0
         for site in sites:
             keyword = getattr(media, 'title', None) or self._extract_search_keyword(name, meta)
             if site['language'] == 'en':
@@ -14607,8 +14685,65 @@ class QbOptimizerPlus(_PluginBase):
             if not keyword or not keyword.strip():
                 audit['incomplete'] = True
                 return 'SEARCH_ERROR'
+            prev_page_sigs = None
             for page in range(3):
-                result = self._zombie_query_site_page(chain, site, keyword.strip(), media.type, page, deadline)
+                if page >= 1:
+                    if global_vars.is_system_stopped:
+                        audit['system_stopped'] = True
+                        audit['incomplete'] = True
+                        return 'SEARCH_ERROR'
+                    if (self.ZOMBIE_PAGE_DELAY_SECONDS > 0
+                            and deadline - time.monotonic() <= self.ZOMBIE_PAGE_DELAY_SECONDS):
+                        audit['incomplete'] = True
+                        return 'SEARCH_TIMEOUT'
+                    time.sleep(self.ZOMBIE_PAGE_DELAY_SECONDS)
+                    if global_vars.is_system_stopped:
+                        audit['system_stopped'] = True
+                        audit['incomplete'] = True
+                        return 'SEARCH_ERROR'
+                    if time.monotonic() >= deadline:
+                        audit['incomplete'] = True
+                        return 'SEARCH_TIMEOUT'
+                attempt = 0
+                while True:
+                    result = self._zombie_query_site_page(
+                        chain, site, keyword.strip(), media.type, page, deadline,
+                        strict_retry_success=attempt > 0)
+                    if not result.get('retryable'):
+                        break
+                    domain = self._zombie_domain(site)
+                    retry_allowed = (not audit['system_stopped'] and not global_vars.is_system_stopped
+                                     and not _SEARCH_LOCK.locked()
+                                     and SitesHelper().check(domain)[0] is False
+                                     and attempt < self.ZOMBIE_PAGE_MAX_RETRIES
+                                     and total_retries < self.ZOMBIE_SEARCH_MAX_RETRIES
+                                     and deadline - time.monotonic() >= (self.ZOMBIE_RETRY_BACKOFF_SECONDS
+                                                                         + self.ZOMBIE_RETRY_MIN_REMAINING_SECONDS))
+                    if not retry_allowed:
+                        break
+                    total_retries += 1
+                    audit['retries'] += 1
+                    logger.warning(f"【QB种子优化】站点 {site['name']} 第 {page} 页查询结果未核验，"
+                                   f"等待 {self.ZOMBIE_RETRY_BACKOFF_SECONDS:.1f} 秒后重试")
+                    time.sleep(self.ZOMBIE_RETRY_BACKOFF_SECONDS)
+                    if global_vars.is_system_stopped:
+                        audit['system_stopped'] = True
+                        result = dict(status='ERROR', retryable=False)
+                        break
+                    if deadline - time.monotonic() < self.ZOMBIE_RETRY_MIN_REMAINING_SECONDS:
+                        result = dict(status='TIMEOUT', retryable=False)
+                        break
+                    if _SEARCH_LOCK.locked():
+                        result = dict(status='ERROR', busy=True, retryable=False)
+                        break
+                    if SitesHelper().check(domain)[0] is not False:
+                        result = dict(status='ERROR', retryable=False)
+                        break
+                    attempt += 1
+                if result.get('status') != 'OK':
+                    logger.warning(f"【QB种子优化】站点 {site['name']} 第 {page} 页查询失败，"
+                                   f"status={result.get('status')} retryable={result.get('retryable', False)} "
+                                   f"retries={audit['retries']}")
                 status = result['status']
                 audit['system_stopped'] |= bool(global_vars.is_system_stopped)
                 rows = result.get('rows')
@@ -14622,7 +14757,26 @@ class QbOptimizerPlus(_PluginBase):
                     audit['finished_sites'] += 1
                     break
                 audit['raw_candidates'] += len(rows)
-                results.extend(Context(torrent_info=row) for row in rows)
+                valid_rows = []
+                page_sigs = []
+                page_valid = bool(rows)
+                for row in rows:
+                    sig, malformed = self._zombie_row_sig(row)
+                    if malformed:
+                        audit['had_malformed'] = True
+                        page_valid = False
+                        continue
+                    valid_rows.append(row)
+                    page_sigs.append(sig)
+                page_valid = page_valid and all(sig is not None for sig in page_sigs)
+                page_valid = page_valid and len(set(page_sigs)) == len(rows)
+                if (page >= 1 and prev_page_sigs is not None and page_valid
+                        and len(page_sigs) == len(prev_page_sigs) and set(page_sigs) == prev_page_sigs):
+                    audit['dup_pages_stopped'] += 1
+                    audit['truncated'] = True
+                    break
+                results.extend(Context(torrent_info=row) for row in valid_rows)
+                prev_page_sigs = set(page_sigs) if page_valid else None
             else:
                 audit['truncated'] = True
         return results
@@ -14847,6 +15001,10 @@ class QbOptimizerPlus(_PluginBase):
             if time.monotonic() >= deadline:
                 return None, 'SEARCH_TIMEOUT'
             ti = getattr(result, 'torrent_info', None)
+            if zombie and self._zombie_row_sig(ti)[1]:
+                zombie_audit['had_malformed'] = True
+                unavailable = 'SEARCH_ERROR'
+                continue
             if not ti:
                 unavailable = 'SEARCH_ERROR'
                 if zombie:
@@ -14856,7 +15014,7 @@ class QbOptimizerPlus(_PluginBase):
             desc = str(getattr(ti, 'description', '') or '')
             if zombie:
                 seeders = self._strict_nonneg_int(getattr(ti, 'seeders', None))
-                size = self._strict_nonneg_int(getattr(ti, 'size', None))
+                size = self._strict_nonneg_size(getattr(ti, 'size', None))
             else:
                 seeders = self._to_int(getattr(ti, 'seeders', None), -1)
                 size = self._to_int(getattr(ti, 'size', None), 0)

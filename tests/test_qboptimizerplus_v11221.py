@@ -35,7 +35,7 @@ class TrialCase(V11217Case):
 
 class TrialTests(TrialCase):
     def test_version_age_and_disabled_window(self):
-        self.assertEqual(self.p.plugin_version, '1.12.21')
+        self.assertGreaterEqual(tuple(int(x) for x in self.p.plugin_version.split('.')), (1, 12, 21))
         now = self.clock.time()
         for hours, threshold in ((6, 21600), (0, 86400), (-1, 86400), (None, 86400)):
             self.p._new_first_hours = hours
