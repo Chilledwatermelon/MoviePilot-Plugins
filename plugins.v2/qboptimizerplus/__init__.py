@@ -114,7 +114,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.23"
+    plugin_version = "1.12.24"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -432,6 +432,7 @@ class QbOptimizerPlus(_PluginBase):
         self._rebuild_slots = set()
         self._protected_hashes = set()
         self._zombie_intents = {}
+        self._last_zombie_abort_reason = None
         self._has_pending_zombie = False
         self._pending_spool_reserved = {}
         self._completed_guard_protected = set()
@@ -4366,7 +4367,8 @@ class QbOptimizerPlus(_PluginBase):
 
     def _can_delete_files(self, downloader_obj, torrent, snapshot, files, verified_files=None, *,
                           force_refresh_neighbors=False, verified_neighbors=None, non_overlapping=None,
-                          resolved_paths=None, deadline=math.inf, verified_neighbor_meta=None):
+                          resolved_paths=None, deadline=math.inf, verified_neighbor_meta=None, required_neighbors=None):
+        required = {str(h).lower() for h in (required_neighbors or ()) if h}
         if not self._paths_known or not self._file_tops(files):
             self._record_reject('delete_files_blocked_paths_or_tops')
             return False
@@ -4408,7 +4410,8 @@ class QbOptimizerPlus(_PluginBase):
             if conflicting and not force_refresh_neighbors:
                 self._record_reject('delete_files_blocked_conflict')
                 return False
-            verify_active = verified_neighbor_meta is not None and other.state.lower() in self.ACTIVE_DOWNLOAD_STATES
+            verify_active = verified_neighbor_meta is not None and (
+                other.state.lower() in self.ACTIVE_DOWNLOAD_STATES or other_hash.lower() in required)
             if not verify_active and not conflicting and not self._overlap(paths, other_roots):
                 if non_overlapping is not None:
                     non_overlapping[other_hash.lower()] = self._session_paths(other)
@@ -4935,8 +4938,10 @@ class QbOptimizerPlus(_PluginBase):
         if not self._same_deletion_session(old, current) or not self._zombie_drop_still_safe_memory(current, verified['baseline']):
             raise ValueError('zombie_session_changed')
         neighbors = {}
+        required_neighbors = {replacement['new_hash'].lower()} if replacement and replacement.get('new_hash') else None
         if not self._can_delete_files(downloader_obj, current, checked, verified['files'],
-                                      force_refresh_neighbors=True, verified_neighbor_meta=neighbors, deadline=deadline):
+                                      force_refresh_neighbors=True, verified_neighbor_meta=neighbors,
+                                      required_neighbors=required_neighbors, deadline=deadline):
             raise ValueError('zombie_files_blocked')
         if self._zombie_final_invariant_check(old, snapshot, checked, neighbors) is None:
             raise ValueError('zombie_neighbors_changed')
@@ -4957,6 +4962,9 @@ class QbOptimizerPlus(_PluginBase):
             # 换种核验重新读取过文件列表，必须与第二次归属核验看到的同一份清单一致。
             if not preflight or neighbors.get(new.hash.lower()) != (
                     self._neighbor_stamp(new), preflight['new_paths'], preflight['file_identity']):
+                cause = 'preflight' if not preflight else 'neighbor_mismatch'
+                logger.warning(f'zombie_new_blocked {old.hash} → {new.hash} {cause} '
+                               f'in_neighbors={new.hash.lower() in neighbors}')
                 raise ValueError('zombie_new_blocked')
         verified = self._zombie_verify_old(downloader_obj, current, baseline, evidence, replacement, deadline)
         return current, checked, neighbors, verified, preflight
@@ -4990,6 +4998,7 @@ class QbOptimizerPlus(_PluginBase):
         return time.monotonic() < deadline
 
     def _delete_zombie(self, downloader_obj, torrent, baseline, evidence, replacement, deadline, abort):
+        self._last_zombie_abort_reason = None
         key = torrent.hash
         qbc = downloader_obj.qbc
         if self._zombie_deletes_this_run >= self._zombie_clean_max_per_round:
@@ -5076,6 +5085,8 @@ class QbOptimizerPlus(_PluginBase):
         guarded = bool(verified_drop or replacement or zombie_drop)
 
         def abort(reason):
+            if zombie_mode:
+                self._last_zombie_abort_reason = reason
             if guarded:
                 self._record_reject(f'delete_abort_{reason}')
             return 'ABORTED' if zombie_mode else False
@@ -6073,6 +6084,9 @@ class QbOptimizerPlus(_PluginBase):
                             failure = self._poll_replacement(downloader_obj, old, entry, pending, result, poll, deadline=deadline)
                     else:
                         failure = self._poll_replacement(downloader_obj, old, entry, pending, result, poll, deadline=deadline)
+                    # 旧种恢复活动时，沿用待处理对账的延后状态，具体原因保留到结案。
+                    if zombie and result['reason'] == 'zombie_stall_changed':
+                        result.update(reason='delete_deferred', detail='zombie_stall_changed')
                     if time.monotonic() >= deadline and result['status'] == 'pending':
                         result['detail'] = 'deadline'
                         break
@@ -6094,6 +6108,7 @@ class QbOptimizerPlus(_PluginBase):
         new_hash = entry.get('new_hash')
         zombie = entry.get('source') == 'zombie'
         expires = entry['submitted_at'] + self.REPLACEMENT_GRACE
+        timeout_reason = (zombie and entry.get('last_block_reason')) or '新种元数据等待超时'
         if zombie and 'quota_wait_since' in entry:
             since = entry['quota_wait_since']
             if not self._valid_epoch(since) or not entry['submitted_at'] <= since <= time.time():
@@ -6110,7 +6125,7 @@ class QbOptimizerPlus(_PluginBase):
             expired = time.time() >= expires
             if expired and not (new and entry.get('attempt_v2') is True and entry.get('new_added_on') is not None
                                 and not entry.get('attempt_recorded')):
-                return '新种元数据等待超时'
+                return timeout_reason
             if not new:
                 if entry.get('new_added_on') is not None:
                     return '新种已消失'
@@ -6141,7 +6156,7 @@ class QbOptimizerPlus(_PluginBase):
                         return
                     entry.update(recorded)
                 if expired:
-                    return '新种元数据等待超时'
+                    return timeout_reason
                 if time.monotonic() >= deadline:
                     result['detail'] = 'deadline'
                     return
@@ -6151,7 +6166,7 @@ class QbOptimizerPlus(_PluginBase):
                     return
                 if (time.time() >= expires or zombie and status != 'READY'
                         and time.time() >= entry['submitted_at'] + self.REPLACEMENT_GRACE):
-                    return '新种元数据等待超时'
+                    return timeout_reason if status == 'READY' else '新种元数据等待超时'
                 if status == 'UNKNOWN':
                     result['reason'] = 'files_unknown'
                     return
@@ -6192,7 +6207,15 @@ class QbOptimizerPlus(_PluginBase):
                     if zombie and outcome == 'DELETE_UNCERTAIN':
                         result['reason'] = outcome
                         return
-                    if not outcome or zombie and outcome != 'REMOVED':
+                    if zombie and outcome != 'REMOVED':
+                        block_reason = self._last_zombie_abort_reason or 'delete_deferred'
+                        result['reason'] = block_reason
+                        if entry.get('last_block_reason') != block_reason:
+                            blocked = dict(entry, last_block_reason=block_reason)
+                            if self.save_data('replacement_pending', {**pending, old.hash: blocked}) is not False:
+                                entry.update(blocked)
+                        return
+                    if not outcome:
                         result['reason'] = 'delete_deferred'
                         return
                     self._clear_replacement(pending, old.hash)

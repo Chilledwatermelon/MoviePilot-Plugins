@@ -19,7 +19,7 @@ def log_records(logger, prefix):
 class ActiveTrialTests(TrialCase):
     def test_release(self):
         package = json.loads((Path(__file__).resolve().parents[1] / 'package.v2.json').read_text())['QbOptimizerPlus']
-        self.assertEqual(self.p.plugin_version, '1.12.23')
+        self.assertGreaterEqual(tuple(map(int, self.p.plugin_version.split('.'))), (1, 12, 23))
         self.assertEqual(package['version'], self.p.plugin_version)
         self.assertTrue(package['history']['v1.12.23'])
         for key, expected in dict(SLOW_TRIAL_MIN_SECONDS=300, SLOW_TRIAL_MIN_SPAN_SECONDS=240,
