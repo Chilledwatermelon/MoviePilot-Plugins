@@ -1143,10 +1143,17 @@ class DeleteSequenceTests(ZombieCase):
         self.qbc.torrents_delete.assert_called_once_with(delete_files=True, torrent_hashes='old')
 
     def test_continuous_progress_retries_at_most_twice(self):
-        third = self.torrent('other', files=[self.file('third/movie.mkv')])
-        self.after_prepared(lambda: setattr(third, 'downloaded', third.downloaded + 1))
+        others = [self.torrent(f'other{i}', files=[self.file(f'third{i}/movie.mkv')]) for i in range(3)]
+        step = [0]
+
+        def advance_new():
+            idx = min(step[0], len(others) - 1)
+            others[idx].downloaded += 1
+            step[0] += 1
+
+        self.after_prepared(advance_new)
         self.assert_revoked(self.drop())
-        self.assertEqual(third.downloaded, 3)
+        self.assertEqual([t.downloaded for t in others], [1, 1, 1])
 
     def test_more_than_thirty_moving_neighbors_rejected(self):
         third = [self.torrent(str(i), files=[self.file(f'neighbor{i}/movie.mkv')]) for i in range(31)]

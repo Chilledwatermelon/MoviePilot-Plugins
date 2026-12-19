@@ -114,7 +114,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.26"
+    plugin_version = "1.12.27"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -5063,14 +5063,17 @@ class QbOptimizerPlus(_PluginBase):
                         or not replacement and not evidence['ts'] <= time.time() < evidence['ts'] + self.REPLACEMENT_RETRY_SECONDS):
                     raise ValueError('zombie_final_session')
                 changed = self._zombie_final_invariant_check(current, checked, final, neighbors, preflight)
-                if changed is None or changed and attempt == 2:
+                if changed is None:
                     raise ValueError('zombie_final_neighbors')
-                if changed:
+                unverified_moving = changed - moving_neighbors.keys()
+                if unverified_moving and attempt == 2:
+                    raise ValueError('zombie_final_neighbors')
+                if unverified_moving:
                     if not self._save_zombie_intent(key, None, previous=prepared):
                         self._protected_hashes.add(key)
                         return abort('zombie_revoke_failed')
                     prepared = None
-                    moving_neighbors = {h: neighbors[h][1:] for h in changed}
+                    moving_neighbors.update({h: neighbors[h][1:] for h in changed})
                     snapshot = final
                     continue
                 if (time.monotonic() >= deadline or not self._zombie_clean_active()
@@ -7700,6 +7703,12 @@ class QbOptimizerPlus(_PluginBase):
                     side_blocked = True
             completed_full = float(getattr(torrent, 'progress', 0)) >= 1
             completion_hint = self._first_int_attr(torrent, ['completion_on']) > 0
+            boundary_neighbors = (
+                wanted | skipped
+                | {int(k) for k in confirmed if str(k).isdigit()}
+                | {int(k) for k in prior_moved if str(k).isdigit()}
+                | {int(k) for k, st in previous.items() if st == 'CONFIRMED' and str(k).isdigit()}
+            )
             automatic = None
             for file in files:
                 index = file.index
@@ -7815,7 +7824,7 @@ class QbOptimizerPlus(_PluginBase):
                         and self._valid_file_evidence(file) and file.size > 0
                         and 0 < file.progress < self.PIECE_BOUNDARY_OVERLAP_MAX_RATIO
                         and file.size * file.progress <= self.PIECE_BOUNDARY_OVERLAP_MAX_BYTES
-                        and ((index - 1) in wanted or (index + 1) in wanted)
+                        and ((index - 1) in boundary_neighbors or (index + 1) in boundary_neighbors)
                     )
                     if previous.get(key) == 'LOCAL_PRESENT' or reason == 'local_vanished':
                         reason = 'local_vanished'
