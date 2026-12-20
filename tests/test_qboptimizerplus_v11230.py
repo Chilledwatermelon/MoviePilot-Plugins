@@ -36,6 +36,7 @@ class SpoolTests(SpoolCase):
         package = json.loads((Path(__file__).resolve().parents[1] / 'package.v2.json').read_text())
         self.assertEqual(self.p.plugin_version, package['QbOptimizerPlus']['version'])
         self.assertTrue(package['QbOptimizerPlus']['history']['v1.12.30'])
+        self.assertTrue(package['QbOptimizerPlus']['history']['v1.12.31'])
         form, defaults = self.p.get_form()
         switches = set()
 
@@ -628,6 +629,15 @@ class VersionTests(ContentCase):
             self.p._cache_mp_sources([task], deadline=self.clock.monotonic() + 5)
         self.assertNotIn('a', self.p._content_history_sessions)
         self.assertEqual(self.prepare(), {'a'})
+
+    def test_standard_tv_and_transfer_history_avoid_expensive_metainfo(self):
+        self.auto('ep', name='Knot.S01E05.2160p.HDR.mkv', kind='tv')
+        self.auto('pack', name='Knot.S01.2160p.WEB-DL.mkv', kind='tv')
+        self.records['ep'].seasons, self.records['ep'].episodes = 'S01', 'E05'
+        self.records['pack'].seasons, self.records['pack'].episodes = 'S01', ''
+        self.library_file('Knot (2024) - S01E05 - 2160p - HDR.mp4', type='tv', seasons='S01', episodes='E05')
+        with patch.object(self.module, 'MetaInfo', side_effect=AssertionError('unexpected MetaInfo call')):
+            self.assertEqual(self.prepare(), {'ep'})
 
     def test_all_episodes_require_external_live_evidence(self):
         self.auto(name='Knot.S00E01-E02.4k', kind='tv')

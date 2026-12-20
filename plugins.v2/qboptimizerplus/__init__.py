@@ -115,7 +115,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.30"
+    plugin_version = "1.12.31"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -2870,7 +2870,9 @@ class QbOptimizerPlus(_PluginBase):
                 self._batch_guards = True
                 self._recheck_probe_paused(self._ownership_torrents)
                 self._cache_mp_sources(self._ownership_torrents, deadline=self._round_deadline)
-                self._prepare_content_dup_guard(downloader_obj, self._ownership_torrents, deadline=self._round_deadline)
+                self._prepare_content_dup_guard(
+                    downloader_obj, self._ownership_torrents,
+                    deadline=min(self._round_deadline, time.monotonic() + 15.0))
                 self._recheck_upload_guard_paused(downloader_obj, self._ownership_torrents)
                 total_moved_removed += self._review_moved_shells(downloader_obj, self._ownership_torrents)
                 self._apply_spool_guard(downloader_obj, self._ownership_torrents)
@@ -2999,8 +3001,9 @@ class QbOptimizerPlus(_PluginBase):
                     self._collect_escaped_metadata(self._ownership_torrents)
                     self._release_active_escaped_ownership(self._ownership_torrents)
                     self._cache_mp_sources(self._ownership_torrents, deadline=self._round_deadline)
-                    self._prepare_content_dup_guard(downloader_obj, self._ownership_torrents,
-                                                    incremental=True, deadline=self._round_deadline)
+                    self._prepare_content_dup_guard(
+                        downloader_obj, self._ownership_torrents, incremental=True,
+                        deadline=min(self._round_deadline, time.monotonic() + 10.0))
                     self._apply_spool_guard(downloader_obj, self._ownership_torrents)
                     self._manage_download_threshold(
                         downloader_obj, self._alive(self._ownership_torrents, include_add_stopped=True), downloader_name)
@@ -12059,27 +12062,35 @@ class QbOptimizerPlus(_PluginBase):
                 text = text[sep.end():]
         return result
 
-    def _content_episodes(self, row, name):
-        meta = MetaInfo(name)
-        meta_seasons = set(getattr(meta, 'season_list', None) or ())
-        meta_episodes = set(getattr(meta, 'episode_list', None) or ())
-        if getattr(meta, 'begin_season', None) is not None:
-            meta_seasons.add(meta.begin_season)
-        if getattr(meta, 'begin_episode', None) is not None:
-            meta_episodes.add(meta.begin_episode)
+    def _content_episodes(self, row, name, *, allow_metainfo=True):
         seasons = self._field(row, 'seasons')
         if seasons in (None, ''):
             seasons = self._field(row, 'season')
         episodes = self._field(row, 'episodes')
         if episodes in (None, ''):
             episodes = self._field(row, 'episode')
-        season_ids = self._content_numbers(seasons, 'S') if seasons not in (None, '') else meta_seasons
         named_seasons = {int(value) for value in re.findall(r'(?i)(?<![a-z])S(\d+)(?=E|[^a-z0-9]|$)', name)}
-        if len(season_ids) != 1 or meta_seasons - season_ids or named_seasons - season_ids:
-            return set()
         explicit = re.search(r'(?i)S\d+[ ._-]*(E\d+(?:(?:[-~]E?|E)\d+)*)', name)
         named = self._content_numbers(explicit[1], 'E') if explicit else set()
         if explicit and not named:
+            return set()
+        # 仅在字段与标准 SxxExx 均缺失且文件名存在集数线索时才按需调用高开销的 MetaInfo。
+        has_ep_clue = bool(re.search(r'(?i)(?:(?<![a-z0-9])(?:E|EP)\s*\d+|第\s*\d+\s*[集话話])', name))
+        need_meta = allow_metainfo and (
+            (seasons in (None, '') and not named_seasons)
+            or (episodes in (None, '') and not named and has_ep_clue)
+        )
+        meta_seasons, meta_episodes = set(), set()
+        if need_meta:
+            meta = MetaInfo(name)
+            meta_seasons = set(getattr(meta, 'season_list', None) or ())
+            meta_episodes = set(getattr(meta, 'episode_list', None) or ())
+            if getattr(meta, 'begin_season', None) is not None:
+                meta_seasons.add(meta.begin_season)
+            if getattr(meta, 'begin_episode', None) is not None:
+                meta_episodes.add(meta.begin_episode)
+        season_ids = self._content_numbers(seasons, 'S') if seasons not in (None, '') else (named_seasons or meta_seasons)
+        if len(season_ids) != 1 or meta_seasons - season_ids or named_seasons - season_ids:
             return set()
         if episodes in (None, ''):
             ids = named or meta_episodes
@@ -12092,7 +12103,7 @@ class QbOptimizerPlus(_PluginBase):
         season = next(iter(season_ids))
         return {(season, episode) for episode in ids}
 
-    def _content_version_keys(self, row, name):
+    def _content_version_keys(self, row, name, *, allow_metainfo=True):
         try:
             tmdb = self._strict_nonneg_int(self._field(row, 'tmdbid'))
             kind = self._audit_media_type(self._field(row, 'type'))
@@ -12120,7 +12131,8 @@ class QbOptimizerPlus(_PluginBase):
             version = (tmdb, resolutions.pop(), effect, part)
             if kind == MediaType.MOVIE.value:
                 return {('movie', *version)}
-            return {('tv', *version, season, episode) for season, episode in self._content_episodes(row, name)}
+            return {('tv', *version, season, episode)
+                    for season, episode in self._content_episodes(row, name, allow_metainfo=allow_metainfo)}
         except Exception:
             return set()
 
@@ -12153,11 +12165,11 @@ class QbOptimizerPlus(_PluginBase):
                 continue
             dest = os.path.normpath(dest)
             dest_name = Path(dest).name
-            keys = self._content_version_keys(row, dest_name)
+            keys = self._content_version_keys(row, dest_name, allow_metainfo=False)
             if not keys:
                 src_name = Path(str(self._field(row, 'src') or '')).name
                 if src_name:
-                    keys = self._content_version_keys(row, src_name)
+                    keys = self._content_version_keys(row, src_name, allow_metainfo=False)
             first, identity = latest.setdefault(dest, (row, keys))
             if identity != keys or (self._history_order(first) == self._history_order(row)
                                     and self._audit_row_identity(first) != self._audit_row_identity(row)):
