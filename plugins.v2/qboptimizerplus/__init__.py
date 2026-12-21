@@ -15,7 +15,7 @@ import unicodedata
 from collections import Counter, defaultdict, deque
 from collections.abc import Mapping, Set
 from contextlib import contextmanager
-from copy import copy
+from copy import copy, deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -46,6 +46,8 @@ from app.utils.string import StringUtils
 
 # 所有下载器和插件实例共用一个搜索槽，超时后由实际结束的工作线程释放。
 _SPOOL_LIMIT_STATE_LOCK = threading.RLock()
+_SPOOL_STATE_LOCK = threading.RLock()
+_CONTENT_LOCK = threading.RLock()
 _SEARCH_LOCK = threading.Lock()
 _TRACKER_RPC_SEM = threading.BoundedSemaphore(2)
 _TRANSFER_COLUMN_TYPES = {}
@@ -117,7 +119,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.33"
+    plugin_version = "1.12.34"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -350,6 +352,7 @@ class QbOptimizerPlus(_PluginBase):
     SPOOL_THAW_SLOTS_PER_ROUND = 2
     SPOOL_FREEZE_LIMIT_KBPS = 1
     LIBRARY_DUP_DELETE_GRACE_SECONDS = 1800
+    LIBRARY_DUP_TAG = '已入库防重'
     MAX_LIBRARY_DUP_DELETE_PER_RUN = 5
     AUTO_DEDUP_USERNAMES = frozenset({'RSS订阅', '热门订阅', '猫眼订阅'})
     MAX_SEASON_PACK_FILE_FETCHES = 60
@@ -550,7 +553,16 @@ class QbOptimizerPlus(_PluginBase):
         self._content_auto = set()
         self._active_content_keys = set()
         self._started_content_keys = {}
-        self._content_lock = threading.RLock()
+        self._local_content_owners = defaultdict(set)
+        self._local_season_owners = defaultdict(set)
+        self._local_active_holders = set()
+        self._content_holder_ranks = {}
+        self._content_in_flight_reservations = {}
+        self._local_content_unknown = False
+        self._other_active_keys = set()
+        self._other_unexpanded_seasons = set()
+        self._content_lock = _CONTENT_LOCK
+        self._content_owner_tables = None
         self._cross_downloader_unknown = False
         self._dest_exists_cache = {}
         self._content_targets = {}
@@ -11286,12 +11298,20 @@ class QbOptimizerPlus(_PluginBase):
                 self._spool_brake_active = False
             return True
 
-    def _spool_status_text(self):
-        snapshot = self._spool_snapshot
+    def _spool_status_text(self, ended_freeze_reason=None):
+        snapshot = self._spool_snapshot or {}
         ratio = snapshot.get('ratio')
         level = f'水位 {ratio:.1%}' if ratio is not None else '采样不可用'
-        return (f"{level}，原因 {snapshot.get('reason', 'sample_unavailable')}，"
-                f"冻结触发 {snapshot.get('freeze_reason', '未知')}，低水位样本 {snapshot.get('low_samples', 0)}/2")
+        frozen = bool(snapshot.get('frozen', self._spool_frozen))
+        reason = snapshot.get('reason', 'sample_unavailable')
+        if reason == 'sample_unavailable' and not frozen and ended_freeze_reason is None:
+            samples = snapshot.get('unavailable_samples', 0)
+            return f'{level}，原因 {reason}，连续失败 {samples}/2'
+        if frozen or ended_freeze_reason is not None:
+            freeze_reason = ended_freeze_reason or snapshot.get('freeze_reason', '未知')
+            return (f'{level}，原因 {reason}，冻结触发 {freeze_reason}，'
+                    f"低水位样本 {snapshot.get('low_samples', 0)}/2")
+        return f'{level}，原因 {reason}'
 
     def _refresh_spool(self, *, read_only=False, own_reservation=0):
         if not read_only and (not self._brake_checked or self._spool_brake_active or self._enable_spool_freeze_limit):
@@ -11299,95 +11319,110 @@ class QbOptimizerPlus(_PluginBase):
             self._brake_checked = True
         if not self._enable_spool_guard and not self._quick_mode:
             return self._spool_admit_bytes if read_only else None
-        states = self.get_data('spool_backpressure_state') or {}
-        state = dict(states.get(self._current_downloader, {}))
-        before = dict(state)
-        frozen = state.get('frozen', False)
-        raw_available = 0
-        now = time.time()
-        error_text = None
-        try:
-            sample = json.loads(Path(self._spool_status_file).read_text(encoding='utf-8'))
-            stamp = self._timestamp(sample['sampled_at'])
-            age = now - stamp
-            maximum = int(sample['max_bytes'])
-            used = int(sample.get('current_used', sample.get('used_bytes', sample.get('current_used_bytes'))))
-            rejected = sample['admission_rejected']
+        notification = ended_reason = None
+        with _SPOOL_STATE_LOCK:
+            states = dict(self.get_data('spool_backpressure_state') or {})
+            state = dict(states.get(self._current_downloader, {}))
+            before = dict(state)
+            frozen = bool(state.get('frozen', False))
+            raw_available = 0
+            now = time.time()
+            error_text = None
             last = state.get('sampled_at', 0)
-            if (not 0 <= age <= 60 or stamp < last or maximum <= 0 or used < 0 or type(rejected) is not bool
-                    or sample.get('complete', True) is not True):
-                raise ValueError('采样过期、回退或字段不完整')
-            rejects = int(sample.get('rejected_total', sample.get('rejection_count', 0)))
-            reject_ts = self._timestamp(sample.get('last_rejected_at') or sample.get('last_enospc_at'))
-            new_reject = (rejects != state.get('rejects', rejects) or reject_ts > state.get('reject_ts', 0))
-            if (rejects < 0 or state.get('had_counter') and not any(key in sample for key in ('rejected_total', 'rejection_count'))
-                    or state.get('reject_ts', 0) and reject_ts < state['reject_ts']):
-                raise ValueError('缺失拒写计数或拒写时间回退')
-            ratio = used / maximum
-            collector_frozen = sample.get('frozen') or sample.get('guard_frozen')
-            pressure = rejected or new_reject or collector_frozen or ratio >= self._spool_stop_ratio
-            if rejected:
-                reason = 'admission_rejected'
-            elif new_reject:
-                reason = 'new_reject'
-            elif collector_frozen:
-                reason = 'collector_frozen'
-            else:
-                reason = 'ratio'
-            state.update(sampled_at=stamp, rejects=rejects, reject_ts=reject_ts,
-                         had_counter='rejected_total' in sample or 'rejection_count' in sample)
-            margin = (age + self._spool_schedule_seconds) * self._spool_max_write_mbps * 1024 ** 2
-            in_flight = max(int(sample.get('in_flight_completing', 0)), getattr(self, '_completing_bytes', 0))
-            raw_available = (maximum * self._spool_stop_ratio - used - in_flight - margin
-                             - (self._spool_reserved - own_reservation))
-        except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
-            reason = 'sample_unavailable'
-            error_text = str(error)
-            used = maximum = ratio = None
-            pressure = True
-        windows = list(state.get('freeze_windows', ()))
-        if pressure:
-            if not frozen:
-                state['freeze_epoch'] = now
-                windows.append([now, None])
-                state['freeze_windows'] = windows[-10:]
-            frozen = True
-            state.update(low_samples=0, thawing=False, freeze_reason=reason)
-            state.pop('thaw_rounds_left', None)
-        elif frozen:
-            if ratio > .75:
-                state['low_samples'] = 0
-            elif stamp > last:
-                state['low_samples'] = state.get('low_samples', 0) + 1
-            if state.get('low_samples', 0) >= 2:
-                frozen = False
-                state.update(thawing=True, thaw_rounds_left=self.SPOOL_THAW_RAMP_ROUNDS)
-                if windows and windows[-1][1] is None:
-                    windows[-1] = [windows[-1][0], now]
-                    state['freeze_windows'] = windows
-            else:
-                reason = 'waiting_low_samples'
-        if read_only:
-            return 0 if frozen or state.get('thawing') else raw_available
-        if not frozen:
-            reason = 'budget_exhausted' if raw_available <= 0 else 'ok'
-        self._spool_admit_bytes = 0 if frozen else max(0, raw_available)
-        state['frozen'] = self._spool_frozen = bool(frozen)
-        self._freeze_windows = windows
-        self._spool_snapshot = dict(state, reason=reason, used_bytes=used, max_bytes=maximum, ratio=ratio,
-                                    error=error_text, raw_available=raw_available)
-        if state.get('thawing') and not self._spool_thaw_initialized:
-            self._spool_thaw_slots = self.SPOOL_THAW_SLOTS_PER_ROUND
-            self._spool_thaw_initialized = True
-        if state != before:
-            states[self._current_downloader] = state
-            save_ok = self.save_data('spool_backpressure_state', states) is not False
-            if save_ok and bool(before.get('frozen')) != frozen:
-                action = '冻结下载' if frozen else '解除冻结，分轮恢复下载'
-                title = f'{self._current_downloader} 上传缓存{action}'
-                detail = self._spool_status_text()
-                logger.info(f'{title}，{detail}')
-                self._send('limit', title, detail)
+            stamp = last
+            try:
+                sample = json.loads(Path(self._spool_status_file).read_text(encoding='utf-8'))
+                stamp = self._timestamp(sample['sampled_at'])
+                age = now - stamp
+                maximum = int(sample['max_bytes'])
+                used = int(sample.get('current_used', sample.get('used_bytes', sample.get('current_used_bytes'))))
+                rejected = sample['admission_rejected']
+                if (not 0 <= age <= 60 or stamp < last or maximum <= 0 or used < 0 or type(rejected) is not bool
+                        or sample.get('complete', True) is not True):
+                    raise ValueError('采样过期、回退或字段不完整')
+                rejects = int(sample.get('rejected_total', sample.get('rejection_count', 0)))
+                reject_ts = self._timestamp(sample.get('last_rejected_at') or sample.get('last_enospc_at'))
+                new_reject = (rejects != state.get('rejects', rejects) or reject_ts > state.get('reject_ts', 0))
+                if (rejects < 0 or state.get('had_counter') and not any(key in sample for key in ('rejected_total', 'rejection_count'))
+                        or state.get('reject_ts', 0) and reject_ts < state['reject_ts']):
+                    raise ValueError('缺失拒写计数或拒写时间回退')
+                ratio = used / maximum
+                collector_frozen = sample.get('frozen') or sample.get('guard_frozen')
+                pressure = rejected or new_reject or collector_frozen or ratio >= self._spool_stop_ratio
+                if rejected:
+                    reason = 'admission_rejected'
+                elif new_reject:
+                    reason = 'new_reject'
+                elif collector_frozen:
+                    reason = 'collector_frozen'
+                else:
+                    reason = 'ratio'
+                margin = (age + self._spool_schedule_seconds) * self._spool_max_write_mbps * 1024 ** 2
+                in_flight = max(int(sample.get('in_flight_completing', 0)), getattr(self, '_completing_bytes', 0))
+                raw_available = (maximum * self._spool_stop_ratio - used - in_flight - margin
+                                 - (self._spool_reserved - own_reservation))
+                state.update(sampled_at=stamp, rejects=rejects, reject_ts=reject_ts,
+                             had_counter='rejected_total' in sample or 'rejection_count' in sample)
+                state.pop('unavailable_samples', None)
+                state.pop('unavailable_last_at', None)
+            except (OSError, KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+                reason = 'sample_unavailable'
+                error_text = str(error)
+                used = maximum = ratio = None
+                previous_at = state.get('unavailable_last_at')
+                if not self._valid_counter(previous_at) or now < previous_at:
+                    state.update(unavailable_samples=1, unavailable_last_at=now)
+                elif now - previous_at >= 60:
+                    state.update(unavailable_samples=state.get('unavailable_samples', 0) + 1,
+                                 unavailable_last_at=now)
+                pressure = frozen or state.get('unavailable_samples', 0) >= 2
+            windows = list(state.get('freeze_windows', ()))
+            if pressure:
+                if not frozen:
+                    state['freeze_epoch'] = now
+                    windows.append([now, None])
+                    state['freeze_windows'] = windows[-10:]
+                frozen = True
+                state.update(low_samples=0, thawing=False, freeze_reason=reason)
+                state.pop('thaw_rounds_left', None)
+            elif frozen:
+                if ratio > .75:
+                    state['low_samples'] = 0
+                elif stamp > last:
+                    state['low_samples'] = state.get('low_samples', 0) + 1
+                if state.get('low_samples', 0) >= 2:
+                    ended_reason = state.get('freeze_reason')
+                    frozen = False
+                    state.update(thawing=True, thaw_rounds_left=self.SPOOL_THAW_RAMP_ROUNDS)
+                    state.pop('freeze_reason', None)
+                    if windows and windows[-1][1] is None:
+                        windows[-1] = [windows[-1][0], now]
+                        state['freeze_windows'] = windows
+                else:
+                    reason = 'waiting_low_samples'
+            if read_only:
+                return 0 if frozen or state.get('thawing') or reason == 'sample_unavailable' else raw_available
+            if not frozen and reason != 'sample_unavailable':
+                reason = 'budget_exhausted' if raw_available <= 0 else 'ok'
+            self._spool_admit_bytes = 0 if frozen else max(0, raw_available)
+            state['frozen'] = self._spool_frozen = bool(frozen)
+            self._freeze_windows = windows
+            self._spool_snapshot = dict(state, reason=reason, used_bytes=used, max_bytes=maximum, ratio=ratio,
+                                        error=error_text, raw_available=raw_available)
+            if state.get('thawing') and not self._spool_thaw_initialized:
+                self._spool_thaw_slots = self.SPOOL_THAW_SLOTS_PER_ROUND
+                self._spool_thaw_initialized = True
+            if state != before:
+                states[self._current_downloader] = state
+                save_ok = self.save_data('spool_backpressure_state', states) is not False
+                if save_ok and bool(before.get('frozen')) != frozen:
+                    action = '冻结下载' if frozen else '解除冻结，分轮恢复下载'
+                    title = f'{self._current_downloader} 上传缓存{action}'
+                    detail = self._spool_status_text(ended_freeze_reason=ended_reason)
+                    logger.info(f'{title}，{detail}')
+                    notification = ('limit', title, detail)
+        if notification:
+            self._send(*notification)
 
     def _spool_blocked(self):
         self._refresh_spool()
@@ -11430,25 +11465,39 @@ class QbOptimizerPlus(_PluginBase):
             with self._content_lock:
                 if self._uncertain_start or not self._content_start_allowed(downloader_obj, torrent, deadline):
                     return False
-                reservation = {}
+                reservation = self._content_claim(torrent)
+                if reservation['keys'] or reservation['seasons']:
+                    if not self._save_content_reservation(reservation, 'pending'):
+                        self._last_start_reason = 'reservation_save_failed'
+                        return False
                 self._reserve_content(torrent, reservation)
                 accepted = False
                 try:
                     accepted = start()
                     return accepted
                 finally:
-                    if accepted or self._uncertain_start or self._last_start_status == 'started':
-                        for held, started, local in (
-                                (reservation['keys'], self._started_content_keys, self._local_content_keys),
-                                (reservation['seasons'], self._started_unexpanded_seasons, self._local_unexpanded_seasons)):
-                            if held:
-                                started[key] = (reservation['sig'], held)
-                                local.update(held)
+                    started = accepted or self._last_start_status == 'started'
+                    if started or self._uncertain_start:
+                        if started and reservation['persisted']:
+                            if not self._save_content_reservation(reservation, 'started'):
+                                self._uncertain_start = True
+                        for field, table in (('keys', self._started_content_keys),
+                                             ('seasons', self._started_unexpanded_seasons)):
+                            if reservation[field]:
+                                table[key] = (reservation['full_sig'], reservation[field])
+                            else:
+                                table.pop(key, None)
                         if reservation['keys'] or reservation['seasons']:
                             self._publish_content_keys(self._current_downloader, self._local_content_keys,
-                                                       self._local_unexpanded_seasons)
-                    else:
+                                                       self._local_unexpanded_seasons,
+                                                       unknown=self._uncertain_start or self._local_content_unknown)
+                    elif not reservation['persisted'] or self._delete_in_flight_entry(
+                            self._current_downloader, key, reservation['gen']):
                         self._release_content_reservation(reservation)
+                    else:
+                        if 'previous' not in reservation:
+                            self._reserve_content(torrent, reservation)
+                        self._uncertain_start = True
         except Exception:
             if time.monotonic() < deadline:
                 raise
@@ -11458,18 +11507,114 @@ class QbOptimizerPlus(_PluginBase):
                 self._last_start_reason = 'deadline'
                 self._last_start_detail = None
 
+    def _content_claim(self, torrent):
+        key = torrent.hash
+        return dict(key=key, downloader=self._current_downloader, sig=self._content_session_sig(torrent),
+                    full_sig=self._content_reservation_sig(torrent), gen=None, persisted=False,
+                    keys=set(self._content_selected_keys.get(key, ())),
+                    seasons=set(self._content_unexpanded_seasons.get(key, ())))
+
+    def _set_content_holder(self, key, keys, seasons, rank, active):
+        for owners, held in ((self._local_content_owners, keys), (self._local_season_owners, seasons)):
+            for item in held:
+                owners[item].add(key)
+        if rank is not None:
+            self._content_holder_ranks[key] = rank
+        if active:
+            self._local_active_holders.add(key)
+
+    def _remove_content_holder(self, key):
+        for owners in (self._local_content_owners, self._local_season_owners):
+            for item in [item for item, hashes in owners.items() if key in hashes]:
+                owners[item].remove(key)
+                if not owners[item]:
+                    del owners[item]
+        self._local_active_holders.discard(key)
+        self._content_holder_ranks.pop(key, None)
+
     def _reserve_content(self, torrent, reservation):
-        reservation.update(sig=self._content_session_sig(torrent),
-                           keys=set(self._content_selected_keys.get(torrent.hash, ())),
-                           seasons=set(self._content_unexpanded_seasons.get(torrent.hash, ())))
-        self._active_content_keys.update(reservation['keys'])
-        self._active_unexpanded_seasons.update(reservation['seasons'])
+        key = torrent.hash
+        if 'full_sig' not in reservation:
+            reservation.update(self._content_claim(torrent))
+        reservation['previous'] = (
+            {item for item, hashes in self._local_content_owners.items() if key in hashes},
+            {item for item, hashes in self._local_season_owners.items() if key in hashes},
+            self._content_holder_ranks.get(key), key in self._local_active_holders)
+        self._remove_content_holder(key)
+        self._set_content_holder(key, reservation['keys'], reservation['seasons'],
+                                 self._content_holder_rank(torrent, active_or_started=True), True)
+        self._sync_content_compat_views()
 
     def _release_content_reservation(self, reservation):
-        self._active_content_keys.difference_update(reservation['keys'])
-        self._active_unexpanded_seasons.difference_update(reservation['seasons'])
-        reservation['keys'].clear()
-        reservation['seasons'].clear()
+        previous = reservation.pop('previous', None)
+        if previous is not None:
+            key = reservation['key']
+            self._remove_content_holder(key)
+            self._set_content_holder(key, *previous)
+            self._sync_content_compat_views()
+
+    def _sync_content_compat_views(self):
+        self._local_content_keys = set(self._local_content_owners)
+        self._local_unexpanded_seasons = set(self._local_season_owners)
+        self._active_content_keys = self._local_content_keys | self._other_active_keys
+        self._active_unexpanded_seasons = self._local_unexpanded_seasons | self._other_unexpanded_seasons
+
+    @staticmethod
+    def _reservation_payload(sig, keys, seasons):
+        return dict(sig=sig, keys=[list(k) for k in sorted(keys)], seasons=[list(s) for s in sorted(seasons)])
+
+    @classmethod
+    def _valid_in_flight_entry(cls, entry):
+        if (not isinstance(entry, Mapping) or type(entry.get('gen')) is not int or entry['gen'] <= 0
+                or entry.get('state') not in ('pending', 'started') or not cls._valid_counter(entry.get('ts'))
+                or not cls._valid_epoch(entry.get('added_on'))):
+            return False
+        sig = entry.get('sig')
+        if (not isinstance(sig, list) or len(sig) != 5 or not isinstance(sig[0], str)
+                or sig[1] != entry['added_on'] or not isinstance(sig[3], list) or len(sig[3]) != 4
+                or not all(isinstance(path, str) for path in sig[3])):
+            return False
+        if sig[4] is not None and (not isinstance(sig[4], list) or not sig[4] or any(
+                not isinstance(f, list) or len(f) != 4 or type(f[0]) is not int or f[0] < 0
+                or not isinstance(f[1], str) or type(f[2]) is not int or f[2] < 0
+                or type(f[3]) is not bool for f in sig[4])):
+            return False
+        for field, lengths in (('keys', (5, 7)), ('seasons', (4,))):
+            rows = entry.get(field)
+            if not isinstance(rows, list) or any(
+                    not isinstance(row, list) or len(row) not in lengths
+                    or any(type(x) not in (str, int) for x in row)
+                    or field == 'keys' and (row[0], len(row)) not in (('movie', 5), ('tv', 7)) for row in rows):
+                return False
+        return True
+
+    def _save_content_reservation(self, reservation, state):
+        key = reservation['key']
+        name = reservation['downloader']
+        payload = self._reservation_payload(reservation['full_sig'], reservation['keys'], reservation['seasons'])
+        entry = dict(payload, gen=reservation['gen'], state=state, ts=float(time.time()), added_on=payload['sig'][1])
+        if not self._persist_in_flight_entry(name, key, entry, expected=reservation.get('pending')):
+            return False
+        reservation.update(persisted=True, gen=entry['gen'])
+        if state == 'pending':
+            reservation['pending'] = entry
+        return True
+
+    def _sync_pending_content(self, reservation):
+        previous = reservation.get('pending')
+        if previous is None:
+            if not reservation['keys'] and not reservation['seasons']:
+                return True
+            return self._save_content_reservation(reservation, 'pending')
+        payload = self._reservation_payload(reservation['full_sig'], reservation['keys'], reservation['seasons'])
+        if any(previous[field] != value for field, value in payload.items()):
+            return self._save_content_reservation(reservation, 'pending')
+        try:
+            table = self.get_data('content_in_flight_reservations') or {}
+            actual = table.get(reservation['downloader'], {}).get(reservation['key'])
+            return self._valid_in_flight_entry(actual) and actual == previous
+        except Exception:
+            return False
 
     def _metadata_final_check(self, downloader, task):
         if self._first_int_attr(task, ['size']) > 0 or not self._is_zero_payload_start(task):
@@ -11703,15 +11848,21 @@ class QbOptimizerPlus(_PluginBase):
             if not self._metadata_final_check(downloader_obj, torrent):
                 return False
         elif content_reservation is not None and (
-                content_reservation['sig'] != self._content_session_sig(torrent)
+                content_reservation['full_sig'] != self._content_reservation_sig(torrent)
                 or content_reservation['seasons'] and self._files_cache.get(key, (None,))[0] == 'READY'
                 and self._content_pack_checked.get(key) != self._file_identity(self._files_cache[key][1])):
             # 持有 _content_lock，先撤销自身占位，再用最终选择集重新检查。
             self._release_content_reservation(content_reservation)
             if not self._content_start_allowed(downloader_obj, torrent, deadline):
                 return False
+            claim = self._content_claim(torrent)
+            for field in ('sig', 'full_sig', 'keys', 'seasons'):
+                content_reservation[field] = claim[field]
             self._reserve_content(torrent, content_reservation)
         if time.monotonic() >= deadline:
+            return False
+        if content_reservation is not None and not self._sync_pending_content(content_reservation):
+            self._last_start_reason = 'reservation_save_failed'
             return False
         # 文件、回执与实时磁盘核验可能跨过 300 秒边界。
         admission, counted = admission_cost(torrent)
@@ -11831,6 +11982,10 @@ class QbOptimizerPlus(_PluginBase):
     def _advance_spool_thaw(self, tracked):
         if self._quick_mode or self._spool_frozen:
             return
+        with _SPOOL_STATE_LOCK:
+            self._advance_spool_thaw_locked(tracked)
+
+    def _advance_spool_thaw_locked(self, tracked):
         states = self.get_data('spool_backpressure_state') or {}
         state = states.get(self._current_downloader, {})
         if not state.get('thawing'):
@@ -12335,6 +12490,8 @@ class QbOptimizerPlus(_PluginBase):
                 logger.info(f"{prefix}上传缓存冻结，{self._spool_status_text()}，跳过")
             elif self._spool_brake_active:
                 logger.info(f"{prefix}上传缓存限速刹车尚未解除，跳过")
+            elif self._spool_snapshot.get('reason') == 'sample_unavailable' and not self._spool_frozen:
+                logger.info(f"{prefix}采样不可用，跳过下载阈值调度（{self._spool_status_text()}）")
             else:
                 logger.info(f"{prefix}上传缓存可准入额度不足，{self._spool_status_text()}，跳过")
             return False
@@ -12471,9 +12628,44 @@ class QbOptimizerPlus(_PluginBase):
         return (torrent.hash, getattr(torrent, 'added_on', None), getattr(torrent, 'name', None),
                 getattr(torrent, 'save_path', None), file_sig)
 
+    def _content_reservation_sig(self, torrent, files=None, status=None):
+        """返回可直接 JSON 序列化的跨轮内容占位签名。"""
+        if files is None and status is None:
+            status, files = self._files_cache.get(torrent.hash, (None, ()))
+        serialized = None
+        if status == 'READY' and files and all(getattr(file, 'identity_known', False) for file in files):
+            serialized = [[int(index), name, int(size), bool(priority)]
+                          for index, (name, size, priority) in sorted(self._file_identity(files).items())]
+        return [str(torrent.hash), getattr(torrent, 'added_on', None), getattr(torrent, 'name', None),
+                [path for path in self._session_paths(torrent)], serialized]
+
+    @classmethod
+    def _history_note_source(cls, history) -> str:
+        try:
+            note = cls._field(history, 'note')
+        except Exception:
+            return ''
+        if isinstance(note, str):
+            note = note.strip()
+            if not note.startswith('{'):
+                return ''
+            try:
+                note = json.loads(note)
+            except (json.JSONDecodeError, TypeError, ValueError, RecursionError):
+                return ''
+        if not isinstance(note, Mapping):
+            return ''
+        try:
+            source = note.get('source')
+        except Exception:
+            return ''
+        return source if isinstance(source, str) else ''
+
     def _auto_content_source(self, torrent, history):
-        if (self._field(history, 'download_hash') != torrent.hash
-                or self._field(history, 'username') not in self.AUTO_DEDUP_USERNAMES):
+        if self._field(history, 'download_hash') != torrent.hash:
+            return False
+        username = self._field(history, 'username')
+        if username not in self.AUTO_DEDUP_USERNAMES and not self._history_note_source(history).startswith('Subscribe|'):
             return False
         stamp = self._record_ts(history)
         return not stamp or self._valid_epoch(torrent.added_on) and torrent.added_on <= stamp + 86400
@@ -12704,6 +12896,85 @@ class QbOptimizerPlus(_PluginBase):
         return bool(active.intersection(keys) or unexpanded.intersection(cls._tv_seasons(keys))
                     or seasons and (unexpanded.intersection(seasons) or cls._tv_seasons(active).intersection(seasons)))
 
+    def _in_flight_partial(self, torrent):
+        progress = getattr(torrent, 'progress', None)
+        return (self._progress_unfinished(torrent) and (progress > 0
+                or self._first_int_attr(torrent, ['completed']) > 0
+                or self._first_int_attr(torrent, ['downloaded']) > 0))
+
+    def _content_owner_table(self, table):
+        cache = self._content_owner_tables
+        if cache is None:
+            return self.get_data(table) or {}
+        if table not in cache:
+            cache[table] = self.get_data(table) or {}
+        return cache[table]
+
+    def _content_pause_owned(self, name, task):
+        key = task.hash
+        owners = self._content_owner_table('threshold_paused_owners').get(name, {})
+        if owners.get(key) == task.added_on:
+            return True
+        spool = self._content_owner_table('spool_paused').get(name, ())
+        if isinstance(spool, Mapping):
+            if spool.get(key) == task.added_on:
+                return True
+        elif key in spool and key not in owners:
+            # 旧版背压暂停表仅保存 hash，会话由占位签名校验。
+            return True
+        guard = self._content_schedule_row('file_upload_guard', name, key)
+        return guard.get('added_on') == task.added_on
+
+    def _content_schedule_row(self, table, name, key):
+        rows = self._schedule_tables.get(table)
+        if rows is None or name not in rows:
+            rows = self._content_owner_table(table)
+        return rows.get(name, {}).get(key, {})
+
+    def _content_holder_yielded_for(self, downloader_name, task):
+        guard = self._content_schedule_row('file_upload_guard', downloader_name, task.hash)
+        if guard.get('added_on') == task.added_on and guard.get('guard_paused', True):
+            return False
+        for table in ('slow_hard_cooldown', 'slow_trial_state'):
+            if table == 'slow_trial_state' and not self._fresh_fast_track:
+                continue
+            row = self._content_schedule_row(table, downloader_name, task.hash)
+            if (row.get('added_on') == task.added_on and self._valid_epoch(row.get('until'))
+                    and row['until'] > time.time()):
+                return True
+        return (self._zombie_clean_active() and self._unfinished_pause(task)
+                and self._zombie_drop_still_safe_memory(
+                    task, self._content_schedule_row('zombie_stall_state', downloader_name, task.hash)))
+
+    def _content_holder_rank(self, task, *, active_or_started):
+        progress = getattr(task, 'progress', None)
+        progress = round(float(progress), 6) if self._valid_counter(progress) else 0.0
+        completed = max(self._first_int_attr(task, ['completed']), self._first_int_attr(task, ['downloaded']))
+        added_on = getattr(task, 'added_on', None)
+        added_on = added_on if self._valid_epoch(added_on) else 0
+        return (1 if active_or_started else 0, progress, completed, -added_on, str(getattr(task, 'hash', '')))
+
+    def _sibling_conflict_for(self, torrent):
+        return self._owners_block_content(torrent, self._content_selected_keys.get(torrent.hash, ()),
+                                         self._content_unexpanded_seasons.get(torrent.hash, ()))
+
+    def _owners_block_content(self, torrent, keys, seasons):
+        if self._sibling_conflict(keys, seasons, self._other_active_keys, self._other_unexpanded_seasons):
+            return True
+        holders = set()
+        for content_key in keys:
+            holders.update(self._local_content_owners.get(content_key, ()))
+        for season in self._tv_seasons(keys).union(seasons):
+            holders.update(self._local_season_owners.get(season, ()))
+        if seasons:
+            for content_key, owners in self._local_content_owners.items():
+                if self._tv_seasons([content_key]).intersection(seasons):
+                    holders.update(owners)
+        holders.discard(torrent.hash)
+        ranks = self._content_holder_ranks
+        return any(holder in self._local_active_holders or torrent.hash not in ranks
+                   or ranks[holder] > ranks[torrent.hash] for holder in holders)
+
     @staticmethod
     def _postgres_fileitem_type(bind, model):
         from sqlalchemy import text
@@ -12874,7 +13145,8 @@ class QbOptimizerPlus(_PluginBase):
                     if batch is None:
                         return None
                     rows.extend(batch)
-            latest, conflicts, seen_dests = {}, set(), set()
+            seen_identity, order_seen, latest_success = {}, {}, {}
+            conflicts, seen_dests = set(), set()
             for row in sorted(rows, key=self._history_order, reverse=True):
                 if time.monotonic() >= deadline:
                     return None
@@ -12905,13 +13177,17 @@ class QbOptimizerPlus(_PluginBase):
                     src_name = Path(str(self._field(row, 'src') or '')).name
                     if src_name:
                         keys = self._content_version_keys(row, src_name, allow_metainfo=False)
-                first, identity = latest.setdefault(raw_dest, (row, keys))
-                if identity != keys or (self._history_order(first) == self._history_order(row)
-                                        and self._audit_row_identity(first) != self._audit_row_identity(row)):
+                if seen_identity.setdefault(raw_dest, keys) != keys:
                     conflicts.add(raw_dest)
+                order_key = (raw_dest, self._history_order(row))
+                identity = self._audit_row_identity(row)
+                if order_seen.setdefault(order_key, identity) != identity:
+                    conflicts.add(raw_dest)
+                if self._field(row, 'status') in (True, 1):
+                    latest_success.setdefault(raw_dest, (row, keys))
             targets = defaultdict(list)
-            for dest, (row, keys) in latest.items():
-                if dest in conflicts or self._field(row, 'status') not in (True, 1):
+            for dest, (row, keys) in latest_success.items():
+                if dest in conflicts:
                     continue
                 owner = str(self._field(row, 'download_hash') or '').lower()
                 for key in keys:
@@ -13019,12 +13295,14 @@ class QbOptimizerPlus(_PluginBase):
                 uncertain = True
         return None if uncertain else True
 
-    def _publish_content_keys(self, name, keys, seasons=()):
+    def _publish_content_keys(self, name, keys, seasons=(), *, unknown=False):
         snapshots = self.get_data('content_dup_active_keys') or {}
         snapshots[name] = dict(v=2, ts=time.time(), keys=[list(k) for k in sorted(keys)],
-                               unexpanded_seasons=[list(s) for s in sorted(seasons)])
+                               unexpanded_seasons=[list(s) for s in sorted(seasons)], unknown=bool(unknown))
         if self.save_data('content_dup_active_keys', snapshots) is False:
             raise RuntimeError('保存活跃版本快照失败')
+        if not hasattr(self, '_cross_downloader_content_keys'):
+            self._cross_downloader_content_keys = {}
         self._cross_downloader_content_keys[name] = snapshots[name]
 
     def _probe_content_keys(self, name, deadline):
@@ -13039,14 +13317,17 @@ class QbOptimizerPlus(_PluginBase):
             tasks = []
             for item in result[0]:
                 task = self._as_torrent_obj(item)
-                if task.state.lower() not in self.CONTENT_ACTIVE_STATES or self._get_exclude_reason(task):
+                if self._is_content_completed(task) or self._get_exclude_reason(task):
                     continue
                 if not self._valid_torrent_progress(task):
                     return None
-                if not self._is_content_completed(task):
-                    if not task.hash or not task.name or not self._valid_epoch(task.added_on):
-                        return None
-                    tasks.append(task)
+                active = task.state.lower() in self.CONTENT_ACTIVE_STATES
+                if not active and not (self._unfinished_pause(task) and self._in_flight_partial(task)
+                                       and not self._content_holder_yielded_for(name, task)):
+                    continue
+                if not task.hash or not task.name or not self._valid_epoch(task.added_on):
+                    return None
+                tasks.append(task)
             if not tasks:
                 return set(), set()
             histories = self._bounded_rpc(DownloadHistoryOper().get_by_hashes, deadline, [t.hash for t in tasks])
@@ -13068,7 +13349,7 @@ class QbOptimizerPlus(_PluginBase):
                 if not files:
                     seasons.add(season_key)
                     continue
-                if any(not getattr(f, 'identity_known', False) for f in files):
+                if any(not getattr(f, 'identity_known', False) or not self._valid_file_evidence(f) for f in files):
                     return None
                 expanded = self._expand_season_pack(version, files)
                 if expanded is None:
@@ -13086,9 +13367,11 @@ class QbOptimizerPlus(_PluginBase):
         keys, seasons = set(), set()
         for name in set(self._downloaders or ()) - {self._current_downloader}:
             try:
-                row = self._cross_downloader_content_keys.get(name) or snapshots.get(name) or {}
+                row = snapshots.get(name) or self._cross_downloader_content_keys.get(name) or {}
                 if (row.get('v') == 2 and self._valid_epoch(row.get('ts')) and 0 <= time.time() - row['ts'] <= 600
                         and isinstance(row.get('keys'), list) and isinstance(row.get('unexpanded_seasons'), list)):
+                    if row.get('unknown') is True:
+                        self._cross_downloader_unknown = True
                     keys.update(tuple(k) for k in row['keys'])
                     seasons.update(tuple(s) for s in row['unexpanded_seasons'])
                     continue
@@ -13283,6 +13566,14 @@ class QbOptimizerPlus(_PluginBase):
                 raise RuntimeError('保存背压暂停归属失败')
         if released:
             self._save_threshold_paused(set(self._threshold_paused_hashes() or ()) | released, torrents)
+        if not self._quick_mode:
+            for task in torrents:
+                if time.monotonic() >= deadline:
+                    break
+                if task.hash in retained and task.hash in self._library_dup_confirmed:
+                    self._add_torrent_tag(downloader, task)
+                elif task.hash in released:
+                    self._remove_torrent_tag(downloader, task)
         for table, before, after in (('library_dup_paused', owned, keep_paused),
                                      ('library_dup_state', previous, retained)):
             if before != after:
@@ -13376,15 +13667,482 @@ class QbOptimizerPlus(_PluginBase):
             self._cache_mp_sources(torrents, deadline=deadline)
             return
         with self._content_lock:
-            self._evaluate_content(downloader_obj, torrents, deadline, incremental=incremental, single=False)
+            # 轮内按表读取一次暂停和冷却状态，避免每个半成品重复加载整个下载器的记录。
+            self._content_owner_tables = {}
+            try:
+                self._evaluate_content(downloader_obj, torrents, deadline, incremental=incremental, single=False)
+            finally:
+                self._content_owner_tables = None
 
     def _refresh_single_content_dup(self, downloader, torrent, deadline):
         # 启动窗口只能更新当前会话，不能根据旧快照暂停、移交或删除其他任务。
         self._evaluate_content(downloader, [torrent], deadline, incremental=True, single=True)
 
+    def _persist_in_flight_entry(self, name, key, entry, *, expected=None):
+        # 写入前核验旧记录，防止一次迟到的重检或回执覆盖更新的会话。
+        try:
+            table = deepcopy(self.get_data('content_in_flight_reservations') or {})
+            bucket = table.setdefault(name, {})
+            current = bucket.get(key)
+            if entry['gen'] is None:
+                sequence = table.get('_seq', 0)
+                if type(sequence) is not int or sequence < 0:
+                    return False
+                if isinstance(current, Mapping) and type(current.get('gen')) is int:
+                    sequence = max(sequence, current['gen'])
+                table['_seq'] = sequence + 1
+                entry['gen'] = table['_seq']
+            elif (not self._valid_in_flight_entry(current) or current['gen'] != entry['gen']
+                  or expected is not None and (current != expected or current['state'] != 'pending')):
+                return False
+            if not self._valid_in_flight_entry(entry):
+                return False
+            bucket[key] = deepcopy(entry)
+            if self.save_data('content_in_flight_reservations', table) is False:
+                return False
+            actual = (self.get_data('content_in_flight_reservations') or {}).get(name, {}).get(key)
+            if actual != entry or not self._valid_in_flight_entry(actual):
+                return False
+            self._content_in_flight_reservations[key] = entry
+            return True
+        except Exception as error:
+            logger.warning(f'保存订阅在途占位失败 {key} ({type(error).__name__})')
+            return False
+
+    def _delete_in_flight_entry(self, name, key, gen):
+        try:
+            table = deepcopy(self.get_data('content_in_flight_reservations') or {})
+            bucket = table.get(name, {})
+            if key not in bucket:
+                return True
+            current = bucket[key]
+            if (current.get('gen') if isinstance(current, Mapping) else None) != gen:
+                return False
+            del bucket[key]
+            if not bucket:
+                table.pop(name, None)
+            if self.save_data('content_in_flight_reservations', table) is False:
+                return False
+            self._content_in_flight_reservations.pop(key, None)
+            return True
+        except Exception as error:
+            logger.warning(f'清除订阅在途占位失败 {key} ({type(error).__name__})')
+            return False
+
+    def _reconcile_in_flight_reservations(self, downloader, tasks, selected, unexpanded, deadline):
+        name = self._current_downloader
+        table = self._content_owner_table('content_in_flight_reservations')
+        self._content_in_flight_reservations.clear()
+        unknown = set()
+        now = time.time()
+        for key, raw in (table.get(name) or {}).items():
+            task = tasks.get(key)
+            gen = raw.get('gen') if isinstance(raw, Mapping) else None
+            if (not self._valid_in_flight_entry(raw) or not self._content_holder_eligible(task)
+                    or raw['sig'][:4] != self._content_reservation_sig(task)[:4]
+                    or self._content_holder_yielded_for(name, task)):
+                if not self._delete_in_flight_entry(name, key, gen):
+                    unknown.add(key)
+                continue
+            entry = dict(raw)
+            old_files = raw['sig'][4]
+            status, files = self._files_cache.get(key, (None, ()))
+            if old_files is not None and status != 'READY' and key not in unexpanded:
+                if status == 'NO_METADATA':
+                    self._files_cache.pop(key, None)
+                status, files = self._pack_files(downloader, task, deadline)
+            sig = self._content_reservation_sig(task, files, status)
+            if old_files is not None and (sig[4] is None or time.monotonic() >= deadline):
+                unknown.add(key)
+                self._content_in_flight_reservations[key] = raw
+                continue
+            if sig[4] is not None and (old_files is None or raw['seasons']) and (key in selected or key in unexpanded):
+                entry.update(self._reservation_payload(sig, selected.get(key, ()), unexpanded.get(key, ())))
+            elif old_files is not None and old_files != sig[4]:
+                if not self._delete_in_flight_entry(name, key, gen):
+                    unknown.add(key)
+                continue
+            if (entry['state'] == 'pending' and (task.state.lower() in self.CONTENT_ACTIVE_STATES
+                                                 or self._in_flight_partial(task))):
+                entry.update(state='started', ts=now)
+            expired = False
+            if self._dup_stopped_empty(task):
+                age = now - entry['ts']
+                if entry['state'] == 'pending':
+                    expired = age >= 120
+                else:
+                    expired = age >= 300 and not self._content_pause_owned(name, task)
+            if expired or not (entry['keys'] or entry['seasons']):
+                if not self._delete_in_flight_entry(name, key, gen):
+                    unknown.add(key)
+                continue
+            if entry != raw and not self._persist_in_flight_entry(name, key, entry):
+                unknown.add(key)
+            self._content_in_flight_reservations[key] = entry
+        return unknown
+
+    def _content_holder_eligible(self, task):
+        return (task is not None and not self._is_content_completed(task) and not self._get_exclude_reason(task)
+                and task.hash not in self._removed_hashes and task.hash not in self._external_gone_hashes
+                and task.hash not in self._library_dup_confirmed and task.hash not in self._moved_shells)
+
+    def _build_content_owners(self, tasks):
+        self._local_content_owners.clear()
+        self._local_season_owners.clear()
+        self._local_active_holders.clear()
+        self._content_holder_ranks.clear()
+        for key, task in tasks.items():
+            if not self._content_holder_eligible(task):
+                continue
+            active = task.state.lower() in self.CONTENT_ACTIVE_STATES
+            partial = (self._unfinished_pause(task) and self._in_flight_partial(task)
+                       and not self._content_holder_yielded_for(self._current_downloader, task))
+            entry = self._content_in_flight_reservations.get(key)
+            started = key in self._started_content_keys or key in self._started_unexpanded_seasons
+            if not (active or partial or entry or started):
+                continue
+            keys = set(self._content_selected_keys.get(key, ()))
+            seasons = set(self._content_unexpanded_seasons.get(key, ()))
+            if entry:
+                if not (keys or seasons) or not (active or partial) or key in self._content_dup_unknown:
+                    keys = {tuple(k) for k in entry['keys']}
+                    seasons = {tuple(s) for s in entry['seasons']}
+                active = active or entry['state'] == 'pending'
+            elif started:
+                keys.update(self._started_content_keys.get(key, (None, ()))[1])
+                seasons.update(self._started_unexpanded_seasons.get(key, (None, ()))[1])
+            rank = self._content_holder_rank(task, active_or_started=active or started)
+            self._set_content_holder(key, keys, seasons, rank, active or started)
+        self._sync_content_compat_views()
+
+    def _content_key_in_library(self, torrent, key, targets, deadline):
+        return self._content_library_hit(torrent, targets, deadline, keys={key})
+
+    def _key_blocked_by_sibling(self, torrent, key):
+        return self._owners_block_content(torrent, {key}, ())
+
+    def _protect_content_pack(self, key):
+        self._content_dup_unknown.add(key)
+        self._protected_hashes.add(key)
+        if key in self._content_holder_ranks or key in self._content_in_flight_reservations:
+            self._local_content_unknown = self._cross_downloader_unknown = True
+        self._last_start_reason = 'library_dup_unknown'
+        return False
+
+    def _refresh_content_pack_caches(self, torrent, files):
+        key = torrent.hash
+        self._window_records.pop(key, None)
+        self._occupied_cache.pop(key, None)
+        self._evidence_cache.pop(key, None)
+        self._files_cache[key] = 'READY', files
+        version = self._season_pack_version(self._content_histories.get(key), torrent.name)
+        expanded = self._expand_season_pack(version, files) if version else None
+        if not expanded:
+            return self._protect_content_pack(key)
+        self._content_keys[key], selected = expanded
+        self._content_selected_keys[key] = selected
+        self._content_unexpanded_seasons.pop(key, None)
+        self._content_selected_indexes[key] = self._selected_indexes(files)
+        self._content_pack_checked[key] = self._file_identity(files)
+        self._content_file_identities[key] = self._content_pack_checked[key]
+        self._content_dup_checked[key] = self._content_history_sessions[key] = self._content_session_sig(torrent)
+        sig = self._content_reservation_sig(torrent)
+        if key in self._started_content_keys or key in self._started_unexpanded_seasons:
+            self._started_unexpanded_seasons.pop(key, None)
+            self._started_content_keys[key] = (sig, selected)
+        if key in self._content_holder_ranks:
+            rank = self._content_holder_ranks[key]
+            active = key in self._local_active_holders
+            self._remove_content_holder(key)
+            self._set_content_holder(key, selected, (), rank, active)
+            self._sync_content_compat_views()
+        entry = self._content_in_flight_reservations.get(key)
+        if entry and entry['sig'][:4] == sig[:4]:
+            updated = dict(entry, **self._reservation_payload(sig, selected, ()))
+            expected = entry if entry['state'] == 'pending' else None
+            if not self._persist_in_flight_entry(self._current_downloader, key, updated, expected=expected):
+                self._protect_content_pack(key)
+                self._last_start_reason = 'reservation_save_failed'
+                return False
+            # 启动重检中，原预写快照也要同步，供最终提交校验。
+            entry.update(updated)
+        return True
+
+    def _pack_session_matches(self, torrent, record):
+        return (isinstance(record, Mapping) and record.get('added_on') == torrent.added_on
+                and record.get('name') == torrent.name and record.get('paths') == list(self._session_paths(torrent)))
+
+    def _save_skipped_pack(self, key, record):
+        name = self._current_downloader
+        try:
+            table = deepcopy(self.get_data('content_pack_skipped_files') or {})
+            bucket = table.setdefault(name, {})
+            if record and record.get('files'):
+                bucket[key] = record
+            else:
+                bucket.pop(key, None)
+            if self.save_data('content_pack_skipped_files', table) is not False:
+                saved = self.get_data('content_pack_skipped_files') or {}
+                if saved.get(name, {}).get(key) == bucket.get(key):
+                    return True
+        except Exception as error:
+            logger.warning(f'保存整季跳过记录失败 {key} ({type(error).__name__})')
+        self._last_start_reason = 'reservation_save_failed'
+        return False
+
+    def _fresh_pack_files(self, downloader, torrent, deadline, *, check_session=False, paused=False):
+        if time.monotonic() >= deadline:
+            return []
+        try:
+            if check_session:
+                live = self._session(downloader.qbc, torrent.hash)
+                if (not live or live.added_on != torrent.added_on or live.name != torrent.name
+                        or self._session_paths(live) != self._session_paths(torrent)
+                        or not self._progress_unfinished(live) or self._is_content_completed(live)
+                        or self._get_exclude_reason(live) or paused and not self._unfinished_pause(live)
+                        or time.monotonic() >= deadline):
+                    return []
+            files = self._get_torrent_files(downloader, torrent.hash, force_refresh=True)
+            return files if time.monotonic() < deadline else []
+        except Exception as error:
+            logger.warning(f'整季文件复核失败 {torrent.hash} ({type(error).__name__})')
+            return []
+
+    def _matches_skipped_file(self, file, record):
+        return (getattr(file, 'identity_known', False) and self._valid_file_evidence(file)
+                and file.name == record.get('name') and int(file.size) == record.get('size'))
+
+    def _set_pack_priority(self, downloader, key, ids, priority, deadline):
+        if time.monotonic() >= deadline:
+            return False
+        try:
+            return downloader.qbc.torrents_file_priority(
+                torrent_hash=key, file_ids=ids, priority=priority) is not False
+        except Exception as error:
+            logger.warning(f'修改整季文件优先级失败 {key} ({type(error).__name__})')
+            return False
+
+    def _restore_pack_priorities(self, downloader, torrent, record, indexes, deadline):
+        # 回滚和正常恢复都以逐文件回读为准，RPC 失败也可能已部分生效。
+        groups = defaultdict(list)
+        for index in indexes:
+            groups[record['files'][str(index)]['orig_priority']].append(index)
+        for priority, ids in groups.items():
+            self._set_pack_priority(downloader, torrent.hash, ids, priority, deadline)
+        files = self._fresh_pack_files(downloader, torrent, deadline)
+        current = {f.index: f for f in files}
+        for index in indexes:
+            item = record['files'][str(index)]
+            file = current.get(index)
+            if self._matches_skipped_file(file, item) and file.priority == item['orig_priority']:
+                del record['files'][str(index)]
+        return files
+
+    def _restore_content_packs(self, downloader, tasks, targets, deadline):
+        bucket = (self.get_data('content_pack_skipped_files') or {}).get(self._current_downloader, {})
+        for key, record in list(bucket.items()):
+            task = tasks.get(key)
+            if (task is None or key in self._removed_hashes or key in self._external_gone_hashes
+                    or self._is_content_completed(task) or not self._pack_session_matches(task, record)):
+                self._save_skipped_pack(key, None)
+            elif (key in self._content_auto and key not in self._content_dup_unknown
+                  and not self._cross_downloader_unknown and time.monotonic() < deadline):
+                self._restore_season_pack_skipped_files(downloader, task, targets, deadline)
+
+    def _restore_season_pack_skipped_files(self, downloader, torrent, targets, deadline):
+        key = torrent.hash
+        table = self.get_data('content_pack_skipped_files') or {}
+        record = deepcopy(table.get(self._current_downloader, {}).get(key))
+        if not record:
+            return True
+        if not self._pack_session_matches(torrent, record) or self._is_content_completed(torrent):
+            return self._save_skipped_pack(key, None)
+        if not isinstance(record.get('files'), Mapping):
+            return self._protect_content_pack(key)
+        files = self._fresh_pack_files(downloader, torrent, deadline)
+        if not files:
+            return self._protect_content_pack(key)
+        current = {f.index: f for f in files}
+        restore = []
+        dirty = False
+        for raw_index, item in list(record['files'].items()):
+            if (not isinstance(raw_index, str) or not raw_index.isdecimal() or len(raw_index) > 12
+                    or str(int(raw_index)) != raw_index or not isinstance(item, Mapping)
+                    or type(item.get('orig_priority')) is not int or item['orig_priority'] <= 0
+                    or not isinstance(item.get('keys'), list) or not item['keys']
+                    or any(not isinstance(ek, list) or len(ek) != 7 or ek[0] != 'tv'
+                           or any(type(value) not in (str, int) for value in ek) for ek in item['keys'])):
+                return self._protect_content_pack(key)
+            index = int(raw_index)
+            file = current.get(index)
+            if file and (not getattr(file, 'identity_known', False) or not self._valid_file_evidence(file)):
+                return self._protect_content_pack(key)
+            if not self._matches_skipped_file(file, item) or file.priority > 0 or file.progress > 0:
+                del record['files'][raw_index]
+                dirty = True
+                continue
+            episodes = [tuple(ek) for ek in item['keys']]
+            hits = [self._content_key_in_library(torrent, ek, targets, deadline) for ek in episodes]
+            if None not in hits and any(hit is False and not self._key_blocked_by_sibling(torrent, ek)
+                                        for ek, hit in zip(episodes, hits)):
+                restore.append(index)
+        if restore:
+            files = self._fresh_pack_files(downloader, torrent, deadline, check_session=True)
+            current = {f.index: f for f in files}
+            for index in restore:
+                file = current.get(index)
+                if (not self._matches_skipped_file(file, record['files'][str(index)])
+                        or file.priority != 0 or file.progress != 0):
+                    return self._protect_content_pack(key)
+            files = self._restore_pack_priorities(downloader, torrent, record, restore, deadline)
+        if dirty or restore:
+            if not self._save_skipped_pack(key, record):
+                return self._protect_content_pack(key)
+            if any(str(index) in record['files'] for index in restore):
+                return self._protect_content_pack(key)
+        if dirty or restore or self._content_pack_checked.get(key) != self._file_identity(files):
+            return self._refresh_content_pack_caches(torrent, files)
+        return True
+
+    def _rollback_pack_skip(self, downloader, torrent, record, ids, deadline):
+        files = self._fresh_pack_files(downloader, torrent, deadline, check_session=True)
+        current = {f.index: f for f in files}
+        rollback = []
+        for index in ids:
+            file = current.get(index)
+            if not self._matches_skipped_file(file, record['files'][str(index)]):
+                continue
+            if file.priority > 0:
+                del record['files'][str(index)]
+            else:
+                rollback.append(index)
+        if rollback:
+            files = self._restore_pack_priorities(downloader, torrent, record, rollback, deadline)
+        if not self._save_skipped_pack(torrent.hash, record) or any(str(i) in record['files'] for i in ids):
+            return self._protect_content_pack(torrent.hash)
+        if self._refresh_content_pack_caches(torrent, files):
+            self._last_start_reason = 'priority'
+        return False
+
+    def _trim_season_pack_dup_files(self, downloader, torrent, deadline):
+        key = torrent.hash
+        status, files = self._files_cache.get(key, (None, ()))
+        if (key not in self._content_auto or key not in self._content_pack_checked
+                or key in self._content_unexpanded_seasons
+                or status != 'READY' or not files or not self._unfinished_pause(torrent)
+                or not all(getattr(file, 'identity_known', False) for file in files)):
+            return True
+        version = self._season_pack_version(self._content_histories.get(key), torrent.name)
+        if not version:
+            return True
+        if self._content_pack_checked[key] != self._file_identity(files):
+            return self._protect_content_pack(key)
+        records = {}
+        remaining = False
+        for file in files:
+            if not file.name.lower().endswith(self.MEDIA_EXTS) or file.priority <= 0:
+                continue
+            episodes = self._parse_season_pack_media_file(file.name, version)
+            if not episodes or not self._valid_file_evidence(file) or file.progress != 0:
+                remaining = True
+                continue
+            sibling = False
+            for episode in episodes:
+                if self._content_key_in_library(torrent, episode, self._content_targets, deadline) is True:
+                    continue
+                if not self._key_blocked_by_sibling(torrent, episode):
+                    remaining = True
+                    break
+                sibling = True
+            else:
+                records[str(file.index)] = dict(name=file.name, size=int(file.size), orig_priority=file.priority,
+                                                reason='sibling_dup' if sibling else 'library_dup',
+                                                keys=[list(ek) for ek in sorted(episodes)])
+        if not remaining:
+            sibling = any(row['reason'] == 'sibling_dup' for row in records.values())
+            self._last_start_reason = 'sibling_dup' if sibling else 'library_dup'
+            return False
+        if not records:
+            return True
+        live = self._fresh_pack_files(downloader, torrent, deadline, check_session=True, paused=True)
+        if (not live or not all(getattr(f, 'identity_known', False) for f in live)
+                or self._file_identity(live) != self._file_identity(files)):
+            return self._protect_content_pack(key)
+        current = {f.index: f for f in live}
+        ids = [int(index) for index in records]
+        for index in ids:
+            file = current[index]
+            item = records[str(index)]
+            if (not self._matches_skipped_file(file, item) or file.progress != 0
+                    or file.priority != item['orig_priority']):
+                return self._protect_content_pack(key)
+        table = self.get_data('content_pack_skipped_files') or {}
+        record = deepcopy(table.get(self._current_downloader, {}).get(key))
+        if not self._pack_session_matches(torrent, record):
+            record = dict(added_on=torrent.added_on, name=torrent.name, paths=list(self._session_paths(torrent)), files={})
+        record['files'].update(records)
+        if not self._save_skipped_pack(key, record):
+            return False
+        if self._set_pack_priority(downloader, key, ids, 0, deadline):
+            live = self._fresh_pack_files(downloader, torrent, deadline)
+            current = {f.index: f for f in live}
+            if all(self._matches_skipped_file(current.get(i), records[str(i)]) and current[i].priority == 0
+                   for i in ids):
+                return self._refresh_content_pack_caches(torrent, live)
+        return self._rollback_pack_skip(downloader, torrent, record, ids, deadline)
+
+    def _add_torrent_tag(self, downloader, torrent_or_key, tag=None):
+        tag = tag or self.LIBRARY_DUP_TAG
+        key = torrent_or_key if isinstance(torrent_or_key, str) else self._field(torrent_or_key, 'hash')
+        current = '' if isinstance(torrent_or_key, str) else self._field(torrent_or_key, 'tags', '')
+        tags = [item.strip() for item in str(current or '').split(',') if item.strip()]
+        if tag in tags:
+            return True
+        try:
+            qbc = getattr(downloader, 'qbc', None)
+            method = getattr(qbc, 'torrents_add_tags', None)
+            if callable(method):
+                result = method(tags=tag, torrent_hashes=key)
+            else:
+                method = getattr(downloader, 'set_torrents_tag', None)
+                if not callable(method):
+                    logger.warning(f'无法为已入库任务补充标签 {key}')
+                    return False
+                result = method(ids=[key], tags=[tag])
+            if result is not False and not isinstance(torrent_or_key, str):
+                joined = [*tags, tag]
+                torrent_or_key.tags = ','.join(joined)
+            return result is not False
+        except Exception as error:
+            logger.warning(f'补充已入库防重标签失败 {key} ({type(error).__name__})')
+            return False
+
+    def _remove_torrent_tag(self, downloader, torrent_or_key, tag=None):
+        tag = tag or self.LIBRARY_DUP_TAG
+        key = torrent_or_key if isinstance(torrent_or_key, str) else self._field(torrent_or_key, 'hash')
+        current = '' if isinstance(torrent_or_key, str) else self._field(torrent_or_key, 'tags', '')
+        tags = [item.strip() for item in str(current or '').split(',') if item.strip()]
+        if tag not in tags:
+            return True
+        try:
+            method = getattr(downloader, 'remove_torrents_tag', None)
+            if callable(method):
+                result = method(ids=[key], tag=tag)
+            else:
+                qbc = getattr(downloader, 'qbc', None)
+                method = getattr(qbc, 'torrents_remove_tags', None)
+                if not callable(method):
+                    logger.warning(f'无法移除已入库任务标签 {key}')
+                    return False
+                result = method(tags=tag, torrent_hashes=key)
+            if result is not False and not isinstance(torrent_or_key, str):
+                torrent_or_key.tags = ','.join(item for item in tags if item != tag)
+            return result is not False
+        except Exception as error:
+            logger.warning(f'移除已入库防重标签失败 {key} ({type(error).__name__})')
+            return False
+
     def _evaluate_content(self, downloader, torrents, deadline, *, incremental, single):
-        if not hasattr(self, '_cross_downloader_content_keys'):
-            self._cross_downloader_content_keys = {}
         name = self._current_downloader
         previous = (self.get_data('library_dup_state') or {}).get(name, {})
         owned = (self.get_data('library_dup_paused') or {}).get(name, {})
@@ -13398,6 +14156,7 @@ class QbOptimizerPlus(_PluginBase):
         persisted = {k for k, t in tasks.items() if previous.get(k, {}).get('added_on') == t.added_on
                      and self._valid_epoch(t.added_on)}
         eligible = {}
+        protected_holders = {}
         unknown, auto, confirmed = set(), set(), set()
         for key, task in tasks.items():
             if (self._is_content_completed(task) or key in self._removed_hashes
@@ -13407,11 +14166,17 @@ class QbOptimizerPlus(_PluginBase):
                 unknown.add(key)
             elif self._dup_eligible(task, pending):
                 eligible[key] = task
-            elif key in persisted or owned.get(key) == task.added_on:
-                unknown.add(key)
-        self._cache_mp_sources(list(eligible.values()), deadline=deadline,
+            else:
+                if key in persisted or owned.get(key) == task.added_on:
+                    unknown.add(key)
+                if (not single and key in self._protected_hashes and self._content_holder_eligible(task)
+                        and (task.state.lower() in self.CONTENT_ACTIVE_STATES
+                             or self._unfinished_pause(task) and self._in_flight_partial(task))):
+                    protected_holders[key] = task
+        self._cache_mp_sources(list(eligible.values()) + list(protected_holders.values()), deadline=deadline,
                                force_hashes=set(eligible) if single else ())
         prev_keys = self._content_keys
+        prev_selected = self._content_selected_keys
         prev_unexpanded = self._content_unexpanded_seasons
         checked, keys, selected, packs = {}, {}, {}, {}
         refresh_ids = set()
@@ -13447,6 +14212,9 @@ class QbOptimizerPlus(_PluginBase):
                 query_failed = True
             elif single:
                 targets = result[0]
+                self._content_targets = {k: rows for k, rows in self._content_targets.items()
+                                         if k[1] not in refresh_ids}
+                self._content_targets.update({k: rows for k, rows in targets.items() if k[1] in refresh_ids})
                 stale_ids = set(refresh_ids)
                 for dest in result[1]:
                     self._dest_exists_cache.pop(dest, None)
@@ -13457,10 +14225,15 @@ class QbOptimizerPlus(_PluginBase):
             else:
                 affected_ids = self._merge_content_targets(refresh_ids, result, incremental=incremental)
                 targets = self._content_targets
+        pack_priority = persisted
         if single:
             other_keys, other_seasons = self._active_content_keys, self._active_unexpanded_seasons
         else:
             other_keys, other_seasons = self._other_content_keys(deadline)
+            # 有文件签名的占位在本轮优先展开，避免冷缓存下重建为整季锁。
+            reservations = self._content_owner_table('content_in_flight_reservations').get(name, {})
+            pack_priority = persisted.union(k for k in packs if self._valid_in_flight_entry(reservations.get(k))
+                                            and reservations[k]['sig'][4] is not None)
         interesting = self._tv_seasons(targets) | self._tv_seasons(other_keys) | other_seasons
         for versions in selected.values():
             interesting.update(self._tv_seasons(versions))
@@ -13469,10 +14242,46 @@ class QbOptimizerPlus(_PluginBase):
         interesting.update((v[1], v[2], v[3], v[5]) for k, v in packs.items()
                            if tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES)
         expanded, unexpanded, failed = self._expand_content_packs(
-            downloader, tasks, packs, interesting, persisted, deadline, single=single)
+            downloader, tasks, packs, interesting, pack_priority, deadline, single=single)
         unknown.update(failed)
         for key, (all_keys, wanted) in expanded.items():
             keys[key], selected[key] = all_keys, wanted
+        # 受 _protected_hashes 保护的在途半成品（如上传确认中）不参与在库删停，但必须继续保留在途占位。
+        for key, task in protected_holders.items():
+            sig = self._content_session_sig(task)
+            if time.monotonic() >= deadline or self._content_history_sessions.get(key) != sig:
+                unknown.add(key)
+                continue
+            history = self._content_histories.get(key)
+            if not self._auto_content_source(task, history):
+                continue
+            pack = self._season_pack_version(history, task.name)
+            if not pack:
+                selected[key] = self._content_version_keys(history, task.name)
+                continue
+            season = (pack[1], pack[2], pack[3], pack[5])
+            status_p, files_p = self._files_cache.get(key, (None, ()))
+            if status_p != 'READY':
+                status_p, files_p = self._pack_files(downloader, task, deadline)
+            if status_p == 'READY':
+                if any(not getattr(f, 'identity_known', False) for f in files_p):
+                    unknown.add(key)
+                    unexpanded[key] = {season}
+                else:
+                    self._content_history_sessions[key] = self._content_session_sig(task)
+                    res = self._expand_season_pack(pack, files_p)
+                    if res:
+                        selected[key] = res[1]
+                    else:
+                        unexpanded[key] = {season}
+            elif key in prev_selected and prev_selected[key]:
+                selected[key] = set(prev_selected[key])
+            elif key in prev_unexpanded and prev_unexpanded[key]:
+                unexpanded[key] = set(prev_unexpanded[key])
+            else:
+                unexpanded[key] = {season}
+                if status_p != 'NO_METADATA':
+                    unknown.add(key)
 
         for key, versions in keys.items():
             task = tasks[key]
@@ -13512,33 +14321,31 @@ class QbOptimizerPlus(_PluginBase):
             self._content_tasks.update(tasks)
             return
 
-        local, seasons = set(), set()
-        active_unknown = False
-        for key, task in tasks.items():
-            if task.state.lower() in self.CONTENT_ACTIVE_STATES:
-                local.update(selected.get(key, ()))
-                seasons.update(unexpanded.get(key, ()))
-                if key in unknown and key not in selected:
-                    active_unknown = True
-        for table, reserved in ((self._started_content_keys, local), (self._started_unexpanded_seasons, seasons)):
-            for key, (sig, held) in list(table.items()):
-                if (key not in tasks or self._is_content_completed(tasks[key]) or key in self._removed_hashes
-                        or key in self._external_gone_hashes or self._content_session_sig(tasks[key])[:4] != sig[:4]):
-                    del table[key]
-                else:
-                    reserved.update(held)
         self._content_tasks, self._content_auto = tasks, auto
         self._content_keys, self._content_selected_keys = keys, selected
         self._content_unexpanded_seasons = unexpanded
         self._content_dup_checked, self._content_dup_unknown = checked, unknown
         self._library_dup_confirmed, self._library_dup_hashes = confirmed, hits
-        self._local_content_keys, self._local_unexpanded_seasons = local, seasons
-        self._active_content_keys = local | other_keys
-        self._active_unexpanded_seasons = seasons | other_seasons
-        if active_unknown:
-            self._cross_downloader_unknown = True
-        elif time.monotonic() < deadline:
-            self._publish_content_keys(name, local, seasons)
+        self._other_active_keys, self._other_unexpanded_seasons = other_keys, other_seasons
+        reservation_unknown = self._reconcile_in_flight_reservations(downloader, tasks, selected, unexpanded, deadline)
+        unknown.update(reservation_unknown)
+        for table in (self._started_content_keys, self._started_unexpanded_seasons):
+            for key, (sig, _) in list(table.items()):
+                task = tasks.get(key)
+                if (not self._content_holder_eligible(task) or self._content_reservation_sig(task)[:4] != sig[:4]
+                        or key not in self._content_in_flight_reservations and key in reservations):
+                    del table[key]
+        self._build_content_owners(tasks)
+        self._local_content_unknown = bool(reservation_unknown) or any(
+            key in tasks and (not self._valid_torrent_progress(tasks[key])
+                              or key in self._content_holder_ranks or key in self._content_in_flight_reservations)
+            for key in unknown)
+        self._cross_downloader_unknown |= self._local_content_unknown
+        if not self._quick_mode:
+            self._restore_content_packs(downloader, tasks, targets, deadline)
+        if time.monotonic() < deadline:
+            self._publish_content_keys(name, self._local_content_keys, self._local_unexpanded_seasons,
+                                       unknown=self._local_content_unknown)
         self._stop_library_duplicates(downloader, torrents, deadline, previous, owned, pending)
 
     def _content_start_allowed(self, downloader, torrent, deadline):
@@ -13557,9 +14364,12 @@ class QbOptimizerPlus(_PluginBase):
             self._last_start_reason = 'library_dup'
         elif key in self._content_auto and self._cross_downloader_unknown:
             self._last_start_reason = 'cross_downloader_unknown'
-        elif self._sibling_conflict(self._content_selected_keys.get(key, ()),
-                                    self._content_unexpanded_seasons.get(key, ()),
-                                    self._active_content_keys, self._active_unexpanded_seasons):
+        elif key in self._content_auto and not self._restore_season_pack_skipped_files(
+                downloader, torrent, self._content_targets, deadline):
+            return False
+        elif not self._trim_season_pack_dup_files(downloader, torrent, deadline):
+            return False
+        elif self._sibling_conflict_for(torrent):
             self._last_start_reason = 'sibling_dup'
         else:
             return time.monotonic() < deadline and not self._is_content_completed(torrent)
@@ -14753,8 +15563,7 @@ class QbOptimizerPlus(_PluginBase):
     def _plan_group(self, group, limit, chosen, new_hashes, slots, start_paths, can_resume, *,
                     cap_hashes=frozenset(), cap_slots=None):
         """仅对求解所得任务核实冲突方并预留最终复核次数。冲突或解冻额满后用余量再选。"""
-        planned_keys = self._active_content_keys.copy()
-        planned_seasons = self._active_unexpanded_seasons.copy()
+        planned_keys, planned_seasons = set(), set()
         claimed = _PathIndex()
         for key in chosen & start_paths.keys():
             planned_keys.update(self._content_selected_keys.get(key, ()))
@@ -14780,6 +15589,8 @@ class QbOptimizerPlus(_PluginBase):
                     versions = self._content_selected_keys.get(key, ())
                     seasons = self._content_unexpanded_seasons.get(key, ())
                     if (self._is_content_dup_isolated(key)
+                            or (key in self._content_tasks and key not in self._content_pack_checked
+                                and self._sibling_conflict_for(self._content_tasks[key]))
                             or self._sibling_conflict(versions, seasons, planned_keys, planned_seasons)
                             or (thaw is not None and thaw <= 0)
                             or claimed.conflicts(paths) or (can_resume and not can_resume(key))):
@@ -19879,7 +20690,7 @@ class QbOptimizerPlus(_PluginBase):
                                 ('enable_spool_guard', '启用上传背压及逐文件强回执'),
                                 ('enable_spool_freeze_limit', '上传缓存冻结时全局下载限速 1 KB/s'),
                                 ('enable_library_dup_guard', '拦截自动订阅同版本已入库任务并限制并发重复下载'),
-                                ('enable_library_dup_auto_delete', '持续命中已入库 30 分钟且零载荷时仅删除任务记录，保留文件'),
+                                ('enable_library_dup_auto_delete', '默认暂停并标记「已入库防重」。开启后，持续命中 30 分钟的零载荷任务仅删除记录，保留文件'),
                                 ('spool_status_file', '上传水位采样文件'),
                                 ('spool_receipts_file', '上传回执文件'),
                                 ('spool_account_id', '目标账户 ID（整理记录未提供时使用）'),

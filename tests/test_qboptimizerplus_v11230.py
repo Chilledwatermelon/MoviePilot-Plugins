@@ -658,8 +658,10 @@ class VersionTests(ContentCase):
         latest.id = 2
         latest.status = False
         self.rows.append(latest)
+        self.assertEqual(self.prepare(), {'a'})
+        latest.tmdbid = 99
         self.assertFalse(self.prepare())
-        latest.status, latest.tmdbid = True, 99
+        latest.status = True
         self.assertFalse(self.prepare())
         self.rows.pop()
         path = Path(row.dest)

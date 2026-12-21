@@ -34,9 +34,8 @@ class ContentQueryTests(ContentCase):
 
     def test_plugin_and_package_version(self):
         plugin = json.loads((ROOT / 'package.v2.json').read_text())['QbOptimizerPlus']
-        self.assertEqual(self.p.plugin_version, '1.12.33')
-        self.assertEqual(plugin['version'], self.p.plugin_version)
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.33')
+        self.assertEqual(self.p.plugin_version, plugin['version'])
+        self.assertIn('v1.12.33', plugin['history'])
         self.assertTrue(plugin['history']['v1.12.33'])
 
 
