@@ -119,7 +119,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.34"
+    plugin_version = "1.12.35"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -321,6 +321,7 @@ class QbOptimizerPlus(_PluginBase):
     HIGH_SUNK_MAX_QUICK_NEW_PER_RUN = 1
     DISK_RECOVERY_SUNK_BYTES = 30 * 1024 ** 3
     DISK_RECOVERY_HIGH_SUNK_BYTES = 100 * 1024 ** 3
+    DISK_RECOVERY_ALL_HIGH_SUNK_BYTES = 150 * 1024 ** 3
     DISK_RECOVERY_SOFT_MARGIN_GB = 60
     DISK_RECOVERY_TIGHT_MARGIN_GB = 30
     SUNK_BONUS_MAX = 6.0
@@ -456,6 +457,11 @@ class QbOptimizerPlus(_PluginBase):
 
     def _zombie_clean_active(self):
         return self._enable_zombie_partial_clean is True and self._enable_auto_redownload is True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._content_eval_cursor = {}
+        self._content_tail_retry_queue = {}
 
     def _reset_run_state(self):
         if self._cleanup_deadline == math.inf:
@@ -1871,7 +1877,7 @@ class QbOptimizerPlus(_PluginBase):
                     and ready_for_quick and key not in pending and not self._get_exclude_reason(torrent)):
                 guard_candidates.append((torrent, set(entry.get('unresolved') or ())))
         owned_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(torrents)
-        recovery = self._disk_recovery_state(free, owned_bytes)
+        recovery = self._disk_recovery_state(free, owned_bytes, all_sunk_bytes=all_bytes)
         normal = recovery['mode'] == 'normal'
         guard_sunk_payload, guard_small_payload, guard_deferred_new = [], [], []
         if not normal:
@@ -1954,12 +1960,14 @@ class QbOptimizerPlus(_PluginBase):
                             for f in ('num_seeds', 'connected_seeds')))
             )
             recovery = self._disk_recovery_state(
-                free, owned_bytes, resumable_sunk=len(fit_recovery), active_sunk=active_sunk)
+                free, owned_bytes, all_sunk_bytes=all_bytes, resumable_sunk=len(fit_recovery), active_sunk=active_sunk)
             stats['disk_recovery'] = dict(
                 mode=recovery['mode'], high_sunk=recovery['high_sunk'], block_new=recovery['block_new'],
+                all_sunk_overload=recovery['all_sunk_overload'],
                 owned_paused_sunk_gb=round(owned_bytes / 1024 ** 3, 3),
                 all_paused_sunk_gb=round(all_bytes / 1024 ** 3, 3),
                 resumable_sunk=len(fit_recovery), active_sunk=active_sunk)
+        overload = bool(recovery.get('all_sunk_overload'))
         max_quick_new = self.HIGH_SUNK_MAX_QUICK_NEW_PER_RUN if recovery['high_sunk'] else run_slots
         fresh_gate = not normal and self._fresh_gate(free, recovery)
         fresh_quick_started = 0
@@ -1982,8 +1990,11 @@ class QbOptimizerPlus(_PluginBase):
                     return 'spool_frozen' if self._spool_frozen or self._spool_thaw_slots is not None else 'spool_budget'
                 key = torrent.hash
                 is_guard = key in self._quick_guard_checks or key in sunk_guards
-                if stage == 'fresh' and fresh_quick_started >= self.FRESH_MAX_QUICK_PER_RUN:
-                    break
+                if stage == 'fresh':
+                    if fresh_quick_started >= self.FRESH_MAX_QUICK_PER_RUN:
+                        break
+                    if overload and (recovery['block_new'] or quick_new_started >= max_quick_new):
+                        break
                 if tier == 1 and tier1_started >= 1:
                     continue
                 if stage == 'fit' and not classify_recovery(tier, torrent):
@@ -2042,7 +2053,8 @@ class QbOptimizerPlus(_PluginBase):
                         self._save_schedule_entries('probe_paused')
                     switches[key] = dict(ts=time.time(), action='resume')
                     self.save_data('threshold_switch', switches)
-                    if not self._last_start_escaped_new and self._sunk_bytes(torrent) >= self.SUNK_MIN_BYTES:
+                    started_sunk = not self._last_start_escaped_new and self._sunk_bytes(torrent) >= self.SUNK_MIN_BYTES
+                    if started_sunk:
                         local_sunk_started += 1
                         if stats['disk_recovery'] is not None:
                             stats['disk_recovery']['active_sunk'] += 1
@@ -2050,7 +2062,8 @@ class QbOptimizerPlus(_PluginBase):
                             stats['quick_sunk_recovery_started'] += 1
                         if recovery['mode'] == 'tight' and local_sunk_started:
                             recovery['block_new'] = stats['disk_recovery']['block_new'] = True
-                    elif self._last_start_escaped_new or zero or not is_guard:
+                    if (overload and stage == 'fresh') or (
+                            not started_sunk and (self._last_start_escaped_new or zero or not is_guard)):
                         quick_new_started += 1
                         quick_new_start_bytes += used
                     if stage == 'fresh':
@@ -3241,9 +3254,9 @@ class QbOptimizerPlus(_PluginBase):
                             self._run_deferred_metadata_starts(
                                 downloader_obj, self._ownership_torrents, block_auto_payload=True)
                         elif self._deferred_metadata_start:
-                            owned_bytes, _, _ = self._owned_paused_sunk_inventory(
+                            owned_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(
                                 self._ownership_torrents, conservative_unverified_probe=True)
-                            recovery = self._disk_recovery_state(free_gb, owned_bytes)
+                            recovery = self._disk_recovery_state(free_gb, owned_bytes, all_sunk_bytes=all_bytes)
                             max_meta = self.HIGH_SUNK_MAX_NEW_PER_RUN if recovery['high_sunk'] else None
                             self._run_deferred_metadata_starts(
                                 downloader_obj, self._ownership_torrents, max_meta_starts=max_meta)
@@ -4008,12 +4021,15 @@ class QbOptimizerPlus(_PluginBase):
                 count += 1
         return owned_bytes, all_bytes, count
 
-    def _disk_recovery_state(self, free_gb, sunk_bytes, *, resumable_sunk=0, active_sunk=0):
+    def _disk_recovery_state(self, free_gb, sunk_bytes, *, all_sunk_bytes=None, resumable_sunk=0, active_sunk=0):
         floor_gb = max(self.MIN_DISK_FLOOR_GB, self._min_disk_space_threshold)
         soft_free_gb = max(floor_gb + self.DISK_RECOVERY_SOFT_MARGIN_GB, 120)
         tight_free_gb = floor_gb + self.DISK_RECOVERY_TIGHT_MARGIN_GB
-        high_sunk = sunk_bytes >= self.DISK_RECOVERY_HIGH_SUNK_BYTES
-        if sunk_bytes >= self.DISK_RECOVERY_SUNK_BYTES:
+        valid_total = all_sunk_bytes is not None and self._valid_counter(all_sunk_bytes)
+        all_sunk = all_sunk_bytes if valid_total else sunk_bytes
+        all_sunk_overload = valid_total and all_sunk >= self.DISK_RECOVERY_ALL_HIGH_SUNK_BYTES
+        high_sunk = sunk_bytes >= self.DISK_RECOVERY_HIGH_SUNK_BYTES or all_sunk_overload
+        if sunk_bytes >= self.DISK_RECOVERY_SUNK_BYTES or all_sunk_overload:
             if free_gb < tight_free_gb or (high_sunk and free_gb < soft_free_gb):
                 mode = 'tight'
             elif free_gb < soft_free_gb or high_sunk:
@@ -4032,6 +4048,8 @@ class QbOptimizerPlus(_PluginBase):
             soft_free_gb=soft_free_gb,
             tight_free_gb=tight_free_gb,
             sunk_bytes=sunk_bytes,
+            all_sunk_bytes=all_sunk,
+            all_sunk_overload=all_sunk_overload,
             resumable_sunk=resumable_sunk,
             active_sunk=active_sunk,
         )
@@ -4073,6 +4091,7 @@ class QbOptimizerPlus(_PluginBase):
         now = time.time() if now is None else now
         now_ns = int(now * 1e9)
         payload_files, records, seen, inodes = [], [], set(), set()
+        unselected_present = set()
         allocated = resident = 0
         for root in sorted(roots):
             for file in files:
@@ -4093,6 +4112,8 @@ class QbOptimizerPlus(_PluginBase):
                         raise ValueError('zombie_hardlink')
                     if file.index in seen or st.st_size > file.size or st.st_mtime_ns > now_ns:
                         raise ValueError('zombie_payload_changed')
+                    if not file.priority:
+                        unselected_present.add(file.index)
                     seen.add(file.index)
                     inodes.add(inode)
                     records.append((candidate, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
@@ -4107,13 +4128,14 @@ class QbOptimizerPlus(_PluginBase):
         if require_stall_seconds is not None and now - max_mtime < require_stall_seconds:
             raise ValueError('zombie_mtime')
         return dict(local_files_sig=signature, last_file_mtime=max_mtime, allocated_bytes=allocated,
-                    resident_bytes=resident, payload_files=payload_files)
+                    resident_bytes=resident, payload_files=payload_files, unselected_present=sorted(unselected_present))
 
     def _zombie_guard_clean(self, torrent, *, evidence=None, guard_entry=None):
         if evidence is None:
             evidence = self._evidence_cache.get(torrent.hash)
         if (not isinstance(evidence, Mapping) or not evidence.get('media') or evidence.get('moved')
-                or any(evidence.get(k) is not False for k in ('blocked', 'side_blocked', 'backlog'))
+                or any(evidence.get(k) is not False for k in ('blocked', 'backlog'))
+                or (evidence.get('side_blocked') is not False and not evidence.get('boundary_side_only'))
                 or any(evidence.get(k) for k in ('all_moved', 'receipt_errors', 'skipped', 'unresolved',
                                                  'guard_paused', 'guard_pause_pending'))):
             return False
@@ -4218,11 +4240,25 @@ class QbOptimizerPlus(_PluginBase):
                     last_activity=getattr(task, 'last_activity', None), last_file_mtime=local['last_file_mtime'],
                     local_files_sig=local['local_files_sig'])
 
+    @classmethod
+    def _valid_zombie_stall_metrics(cls, row, now=None) -> bool:
+        if not isinstance(row, Mapping):
+            return False
+        since, last = row.get('stall_since'), row.get('last_observed_ts')
+        eff = row.get('effective_stall_seconds')
+        return (cls._valid_epoch(since) and cls._valid_epoch(last) and since <= last
+                and type(row.get('observations')) is int and row['observations'] > 0
+                and cls._valid_counter(eff) and eff <= last - since + 1e-6
+                and type(row.get('freeze_interrupted_gap')) is bool
+                and (row.get('plugin_rotation') is None or isinstance(row['plugin_rotation'], Mapping))
+                and (now is None or (last <= now and eff <= now - since + 1e-6)))
+
     @staticmethod
     def _zombie_stall_sig(row):
         # 观测次数、观测时刻和插件空转时间可以增加，载荷和停滞起点必须原样匹配。
         stable = {k: v for k, v in row.items() if k not in (
-            'time_active', 'observations', 'last_observed_ts', 'plugin_rotation', 'managed_paused')}
+            'time_active', 'observations', 'last_observed_ts', 'plugin_rotation', 'managed_paused',
+            'effective_stall_seconds', 'freeze_interrupted_gap')}
         return hashlib.sha256(json.dumps(stable, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
     def _zombie_interruptions(self):
@@ -4231,11 +4267,12 @@ class QbOptimizerPlus(_PluginBase):
             'threshold_paused_owners', 'probe_paused', 'probe_pause_pending', 'probe_speed_meta',
             'file_upload_guard', 'spool_paused')} | {'partfile_pending': self.get_data('partfile_pending') or {}}
 
-    def _zombie_interrupted(self, task, since, tables):
+    def _zombie_interrupted(self, task, since, tables, *, ignore_freeze=False):
         key = task.hash
         probe = tables['probe_speed_meta'].get(key, {})
         guard = tables['file_upload_guard'].get(key, {})
-        return (self._spool_freeze_or_brake_active() or key in tables['spool_paused'] or self._probe_owned(task)
+        return ((not ignore_freeze and self._spool_freeze_or_brake_active())
+                or key in tables['spool_paused'] or self._probe_owned(task)
                 or any(tables[k].get(key, {}).get('added_on') == task.added_on
                        for k in ('probe_paused', 'probe_pause_pending'))
                 or probe.get('added_on') == task.added_on and probe.get('ts', 0) >= since
@@ -4249,18 +4286,77 @@ class QbOptimizerPlus(_PluginBase):
         except Exception:
             return False
 
-    def _clear_zombie_observations(self):
-        for key in ('zombie_stall_state', 'zombie_zero_sources'):
-            entries = self._schedule_entries(key)
-            if entries:
-                entries.clear()
-                self._save_schedule_entries(key)
+    def _has_freeze_or_brake_overlap(self, last, now) -> bool:
+        if self._spool_freeze_or_brake_active():
+            return True
+        state = (self.get_data('spool_backpressure_state') or {}).get(self._current_downloader, {})
+        if 'last_brake_ts' in state:
+            stamp = state['last_brake_ts']
+            if not self._valid_epoch(stamp) or last < stamp <= now:
+                return True
+        windows = state.get('freeze_windows', ())
+        if not isinstance(windows, (list, tuple)):
+            return True
+        previous_start = 0
+        for window in windows:
+            if not isinstance(window, (list, tuple)) or len(window) != 2:
+                return True
+            start, end = window
+            if (not self._valid_epoch(start) or start < previous_start
+                    or end is not None and (not self._valid_epoch(end) or end < start)):
+                return True
+            if start <= now and (end is None or end > last):
+                return True
+            previous_start = start
+        return False
+
+    def _clear_zombie_observations(self, tasks=None, *, full_snapshot=False, tables=None):
+        sources = self._schedule_entries('zombie_zero_sources')
+        if sources:
+            sources.clear()
+            self._save_schedule_entries('zombie_zero_sources')
+        entries = self._schedule_entries('zombie_stall_state')
+        if not entries:
+            return
+        if tasks is None:
+            entries.clear()
+            self._save_schedule_entries('zombie_stall_state')
+            return
+        task_map = {t.hash: t for t in tasks}
+        if tables is None:
+            tables = self._zombie_interruptions()
+        now = time.time()
+        changed = False
+        scope = list(entries) if full_snapshot else entries.keys() & task_map.keys()
+        for key in scope:
+            row, task = entries[key], task_map.get(key)
+            keep = (task is not None and self._valid_zombie_stall_metrics(row, now)
+                    and row.get('managed_paused') is True and not (row.get('plugin_rotation') or {}).get('active')
+                    and now - row['last_observed_ts'] <= 24 * 3600.0
+                    and self._unfinished_pause(task) and self._valid_epoch(task.added_on)
+                    and tables['threshold_paused_owners'].get(key) == task.added_on
+                    and self._valid_counter(task.dlspeed) and not task.dlspeed
+                    and row.get('paths') == [*self._session_paths(task), self._temp_path]
+                    and self._zombie_counters_match(task, row)
+                    and not self._zombie_interrupted(task, row['stall_since'], tables, ignore_freeze=True))
+            if not keep:
+                del entries[key]
+                changed = True
+            elif not row['freeze_interrupted_gap']:
+                row['freeze_interrupted_gap'] = True
+                changed = True
+        if changed:
+            self._save_schedule_entries('zombie_stall_state')
+
+    def _zombie_counters_match(self, task, row):
+        return all(k in row and row[k] == getattr(task, k, None)
+                   for k in (*self.RESUME_COUNTERS, 'added_on', 'size', 'time_active', 'last_activity'))
 
     def _observe_zombie_sources(self, tasks, downloader_obj=None):
         if not self._zombie_clean_active():
             return
         if self._spool_freeze_or_brake_active():
-            self._clear_zombie_observations()
+            self._clear_zombie_observations(tasks, full_snapshot=False)
             return
         if downloader_obj is None:
             downloader_obj = self._resolve_qb_downloader_by_name(self._current_downloader)
@@ -4324,7 +4420,7 @@ class QbOptimizerPlus(_PluginBase):
                 known, files = self._files_ready_known(downloader, task.hash, force_refresh=True)
                 if not known or not self._zombie_refresh_guard(downloader, task, files):
                     return False
-            if time.monotonic() >= deadline or not self._zombie_ready(task, baseline, files):
+            if time.monotonic() >= deadline or not self._zombie_ready(task, baseline, files, deadline=deadline):
                 return False
             return not library or bool(self._zombie_library_proof(task, files, deadline))
         except Exception as error:
@@ -4352,7 +4448,7 @@ class QbOptimizerPlus(_PluginBase):
         if not self._zombie_clean_active():
             return
         if self._spool_freeze_or_brake_active():
-            self._clear_zombie_observations()
+            self._clear_zombie_observations(torrents, full_snapshot=True)
             return
         self._observe_zombie_sources(torrents, downloader_obj)
         table = self.get_data('zombie_stall_state') or {}
@@ -4377,11 +4473,22 @@ class QbOptimizerPlus(_PluginBase):
                 local = self._zombie_local_files_check(task, files, now=now)
                 row = self._zombie_observation(task, files, local)
                 managed = self._unfinished_pause(task) and tables['threshold_paused_owners'].get(key) == task.added_on
-                rotation = prior.get('plugin_rotation') or {}
+                valid = self._valid_zombie_stall_metrics(prior, now)
+                rotation = (prior.get('plugin_rotation') or {}) if valid else {}
                 rotating = (rotation.get('active') is True and rotation.get('added_on') == task.added_on
                             and self._valid_epoch(rotation.get('started_at')) and rotation['started_at'] <= now)
                 active = task.state.lower() in ('downloading', 'stalleddl', 'queueddl') and rotating
-                stable = (self._zombie_stall_window(prior, now)
+                last = prior['last_observed_ts'] if valid else now
+                had_freeze_gap = valid and (prior['freeze_interrupted_gap']
+                                            or self._has_freeze_or_brake_overlap(last, now))
+                if had_freeze_gap:
+                    continuous = (prior.get('managed_paused') is True and managed and not rotating
+                                  and not rotation.get('active') and task.time_active == prior.get('time_active'))
+                    delta = 0.0
+                else:
+                    continuous = valid and self._zombie_stall_window(prior, now)
+                    delta = max(0.0, now - last)
+                stable = (valid and continuous and now - last <= 24 * 3600.0
                           and all(k in prior and prior[k] == value for k, value in row.items())
                           and (managed or active) and self._valid_counter(task.dlspeed) and not task.dlspeed
                           and self._valid_counter(task.time_active) and self._valid_counter(prior.get('time_active'))
@@ -4390,10 +4497,13 @@ class QbOptimizerPlus(_PluginBase):
                           and not self._zombie_interrupted(task, prior['stall_since'], tables))
                 if stable and managed and rotating:
                     rotation = dict(rotation, active=False, ended_at=now)
+                since = prior['stall_since'] if stable else now
+                eff = min(now - since, prior['effective_stall_seconds'] + delta) if stable else 0.0
                 row.update(time_active=task.time_active, managed_paused=managed,
+                           effective_stall_seconds=eff, freeze_interrupted_gap=False,
                            plugin_rotation=(rotation or None) if stable else None,
                            observations=prior['observations'] + int(now > prior['last_observed_ts']) if stable else 1,
-                           stall_since=prior['stall_since'] if stable else now, last_observed_ts=now)
+                           stall_since=since, last_observed_ts=now)
                 if row != prior:
                     entries[key] = row
                     changed = True
@@ -4406,13 +4516,14 @@ class QbOptimizerPlus(_PluginBase):
                 raise RuntimeError('半成品停滞基线保存失败')
             self._schedule_tables.pop('zombie_stall_state', None)
 
-    def _zombie_drop_still_safe_memory(self, task, baseline):
-        if self._spool_freeze_or_brake_active_mem():
+    def _zombie_drop_still_safe_memory(self, task, baseline, *, spool_interrupted=None):
+        if (self._spool_freeze_or_brake_active_mem() if spool_interrupted is None else bool(spool_interrupted)):
             return False
         now = time.time()
         stall = self._zombie_clean_stall_hours * 3600
-        if (not self._zombie_clean_active() or not baseline or not self._zombie_stall_window(baseline, now)
-                or baseline['observations'] < 3 or now - baseline['stall_since'] < stall
+        if (not self._zombie_clean_active() or not self._valid_zombie_stall_metrics(baseline, now)
+                or baseline['freeze_interrupted_gap'] or baseline['effective_stall_seconds'] < stall
+                or not self._zombie_stall_window(baseline, now) or baseline['observations'] < 3
                 or not self._valid_epoch(task.added_on) or now - task.added_on < self._zombie_clean_age_hours * 3600
                 or baseline.get('added_on') != task.added_on or baseline['stall_since'] < task.added_on
                 or not baseline.get('managed_paused') or not self._unfinished_pause(task)
@@ -4430,10 +4541,90 @@ class QbOptimizerPlus(_PluginBase):
         if hasattr(task, 'last_activity') and (not self._valid_epoch(task.last_activity)
                                               or now - task.last_activity < stall):
             return False
-        return all(k in baseline and baseline[k] == getattr(task, k, None)
-                   for k in (*self.RESUME_COUNTERS, 'size', 'time_active', 'last_activity'))
+        return self._zombie_counters_match(task, baseline)
 
-    def _zombie_ready(self, task, baseline, files, *, scan_snapshot=None):
+    def _is_unselected_micro_progress(self, file) -> bool:
+        return (file is not None and file.priority == 0 and self._valid_file_evidence(file)
+                and file.size > 0 and 0 < file.progress < self.PIECE_BOUNDARY_OVERLAP_MAX_RATIO
+                and file.size * file.progress <= self.PIECE_BOUNDARY_OVERLAP_MAX_BYTES)
+
+    def _is_unselected_boundary_progress(self, file, selected_indexes) -> bool:
+        return (self._is_unselected_micro_progress(file)
+                and (file.index - 1 in selected_indexes or file.index + 1 in selected_indexes))
+
+    def _zombie_files_eligible(self, files, local=None) -> bool:
+        if not files or not all(self._valid_file_evidence(f) for f in files):
+            return False
+        selected_indexes = {f.index for f in files if f.priority}
+        videos = [f for f in files if f.priority and f.name.lower().endswith(self.MEDIA_EXTS)]
+        if not videos or any(f.progress >= 0.85 for f in videos):
+            return False
+        if local is not None and local.get('unselected_present'):
+            return False
+        return all(f.priority or f.progress == 0 or self._is_unselected_boundary_progress(f, selected_indexes)
+                   for f in files)
+
+    def _zombie_pack_skip_clear(self, torrent, files, *, verify_library=False, deadline=math.inf) -> bool:
+        if all(f.priority for f in files):
+            return True
+        table = self.get_data('content_pack_skipped_files') or {}
+        bucket = table.get(self._current_downloader, {}) if isinstance(table, Mapping) else None
+        if not isinstance(bucket, Mapping):
+            return False
+        if torrent.hash not in bucket:
+            return True
+        record = bucket[torrent.hash]
+        if not isinstance(record, Mapping) or not self._valid_epoch(record.get('added_on')):
+            return False
+        if record['added_on'] != torrent.added_on:
+            return True
+        if not self._pack_session_matches(torrent, record) or not isinstance(record.get('files'), Mapping):
+            return False
+        if verify_library:
+            if not self._enable_library_dup_guard or time.monotonic() >= deadline:
+                return False
+            try:
+                history = self._bounded_rpc(self._get_download_history, deadline, torrent.hash)
+            except Exception:
+                return False
+            if time.monotonic() >= deadline:
+                return False
+        else:
+            history = self._content_histories.get(torrent.hash)
+        version = self._season_pack_version(history, torrent.name)
+        if not version or not record['files']:
+            return False
+        current = {str(f.index): f for f in files}
+        skipped_keys = set()
+        for index, item in record['files'].items():
+            file = current.get(index)
+            if (not isinstance(item, Mapping) or item.get('reason') != 'library_dup'
+                    or not self._matches_skipped_file(file, item) or file.priority != 0
+                    or not file.name.lower().endswith(self.MEDIA_EXTS)):
+                return False
+            episodes = item.get('keys')
+            if (not isinstance(episodes, list) or not episodes
+                    or any(not isinstance(ek, list) or len(ek) != 7 or ek[0] != 'tv'
+                           or any(type(value) not in (str, int) for value in ek) for ek in episodes)):
+                return False
+            parsed = self._parse_season_pack_media_file(file.name, version)
+            if not parsed or len(parsed) != len(episodes) or parsed != {tuple(ek) for ek in episodes}:
+                return False
+            skipped_keys.update(parsed)
+        if not verify_library:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        result = self._content_transfer_targets({ek[1] for ek in skipped_keys}, deadline)
+        if result is None or time.monotonic() >= deadline:
+            return False
+        targets, destinations = result
+        for dest in destinations:
+            self._dest_exists_cache.pop(dest, None)
+        return (self._content_library_hit(torrent, targets, deadline, fresh=True, keys=skipped_keys) is True
+                and time.monotonic() < deadline)
+
+    def _zombie_ready(self, task, baseline, files, *, scan_snapshot=None, deadline=math.inf):
         if not self._zombie_drop_still_safe_memory(task, baseline):
             return None
         name = self._current_downloader
@@ -4460,15 +4651,14 @@ class QbOptimizerPlus(_PluginBase):
                 or entry.get('confirmed_slow') is not True or speed is None or speed > self._zombie_clean_max_ema_mbps
                 or self._resident_bytes(task, scan_snapshot=scan_snapshot) < self.SUNK_MIN_BYTES
                 or remaining is None or remaining <= self.FINISHER_LEFT_BYTES
-                or not self._zombie_guard_clean(task, guard_entry=guard)
-                or not files or not all(self._valid_file_evidence(f) and f.priority and
-                                        (f.progress < 0.85 or not f.name.lower().endswith(self.MEDIA_EXTS)) for f in files)):
+                or not self._zombie_guard_clean(task, guard_entry=guard)):
             return None
         local = self._zombie_local_files_check(task, files, expected_sig=baseline['local_files_sig'],
                                                require_stall_seconds=self._zombie_clean_stall_hours * 3600)
-        if all(baseline.get(k) == v for k, v in self._zombie_observation(task, files, local).items()):
+        if (self._zombie_files_eligible(files, local=local)
+                and all(baseline.get(k) == v for k, v in self._zombie_observation(task, files, local).items())
+                and self._zombie_pack_skip_clear(task, files, verify_library=scan_snapshot is None, deadline=deadline)):
             return local
-
 
     def _zombie_library_proof(self, torrent, files, deadline, identity=None):
         """每次重新读取整理历史、回执与目标。返回足以发现 prepared 期间覆盖的证据。"""
@@ -4485,7 +4675,8 @@ class QbOptimizerPlus(_PluginBase):
                 or self._full_disc(torrent.name, '') or time.monotonic() >= deadline):
             return None
         if media.type == MediaType.MOVIE:
-            if (len(videos) != 1 or not year or str(year) != str(getattr(media, 'year', None))
+            all_media = [f for f in files if f.name.lower().endswith(self.MEDIA_EXTS)]
+            if (len(videos) != 1 or len(all_media) != 1 or not year or str(year) != str(getattr(media, 'year', None))
                     or re.search(r'(?i)合集|全集|(?:^|[ ._-])(?:collection|trilogy|pack)(?:[ ._-]|$)', torrent.name)):
                 return None
             for name in (torrent.name, Path(videos[0].name).name):
@@ -5213,12 +5404,16 @@ class QbOptimizerPlus(_PluginBase):
 
     def _can_delete_files(self, downloader_obj, torrent, snapshot, files, verified_files=None, *,
                           force_refresh_neighbors=False, verified_neighbors=None, non_overlapping=None,
-                          resolved_paths=None, deadline=math.inf, verified_neighbor_meta=None, required_neighbors=None):
+                          resolved_paths=None, deadline=math.inf, verified_neighbor_meta=None, required_neighbors=None,
+                          zombie_local=None):
         required = {str(h).lower() for h in (required_neighbors or ()) if h}
         if not self._paths_known or not self._file_tops(files):
             self._record_reject('delete_files_blocked_paths_or_tops')
             return False
-        safe = all(file.priority != 0 for file in files)
+        # 仅停滞半成品有逐根目录的 lstat 证据。仍以完整清单检查路径归属和邻居。
+        safe = (all(file.priority != 0 for file in files)
+                or zombie_local is not None and 'unselected_present' in zombie_local
+                and self._zombie_files_eligible(files, local=zombie_local))
         block_reason = None if safe else 'unselected'
         if not safe and not force_refresh_neighbors:
             self._record_reject('delete_files_blocked_unselected')
@@ -5678,6 +5873,30 @@ class QbOptimizerPlus(_PluginBase):
             rows = self._backoff_table.get(name, {})
             if self._field(rows.get(key), 'added_on') == added:
                 rows.pop(key)
+        with self._content_lock:
+            try:
+                skipped = (self.get_data('content_pack_skipped_files') or {}).get(name, {}).get(key)
+                if self._field(skipped, 'added_on') == added and not self._save_skipped_pack(key, None):
+                    complete = False
+            except Exception as error:
+                complete = False
+                logger.warning(f'半成品跳过记录清理失败 {key} ({type(error).__name__})')
+            try:
+                raw = (self.get_data('content_in_flight_reservations') or {}).get(name, {}).get(key)
+                sig = self._field(raw, 'sig')
+                if isinstance(sig, (list, tuple)) and len(sig) > 1 and sig[1] == added:
+                    if not self._delete_in_flight_entry(name, key, raw.get('gen')):
+                        complete = False
+            except Exception as error:
+                complete = False
+                logger.warning(f'半成品在途占位清理失败 {key} ({type(error).__name__})')
+            for started in (self._started_content_keys, self._started_unexpanded_seasons):
+                if key in started and started[key][0][1] == added:
+                    started.pop(key)
+            checked = self._content_dup_checked.get(key)
+            if not checked or checked[1] == added:
+                self._content_pack_checked.pop(key, None)
+                self._content_dup_checked.pop(key, None)
         for cache in (self._files_cache, self._files_cache_meta, self._occupied_cache, self._evidence_cache,
                       self._moved_shells, self._mp_sources):
             cache.pop(key, None)
@@ -5805,7 +6024,7 @@ class QbOptimizerPlus(_PluginBase):
         known, files = self._files_ready_known(downloader_obj, old.hash, force_refresh=True, bypass_gone=True)
         if not known or not self._zombie_refresh_guard(downloader_obj, old, files):
             raise ValueError('zombie_upload_blocked')
-        local = self._zombie_ready(old, saved, files)
+        local = self._zombie_ready(old, saved, files, deadline=deadline)
         if not local:
             raise ValueError('zombie_not_stalled')
         identity = self._zombie_original_identity(old)
@@ -5839,7 +6058,8 @@ class QbOptimizerPlus(_PluginBase):
     def _zombie_prepare(self, downloader_obj, old, snapshot, baseline, evidence, replacement, deadline, zombie_library=False):
         # A. 两次严格文件归属检查之间更新会话集，第二次强制读取重叠邻居的文件。
         verified = self._zombie_verify_old(downloader_obj, old, baseline, evidence, replacement, deadline, zombie_library)
-        if not self._can_delete_files(downloader_obj, old, snapshot, verified['files'], deadline=deadline):
+        if not self._can_delete_files(downloader_obj, old, snapshot, verified['files'], deadline=deadline,
+                                      zombie_local=verified['local']):
             raise ValueError('zombie_files_blocked')
         if time.monotonic() >= deadline:
             raise ValueError('deadline')
@@ -5852,7 +6072,8 @@ class QbOptimizerPlus(_PluginBase):
         required_neighbors = {replacement['new_hash'].lower()} if replacement and replacement.get('new_hash') else None
         if not self._can_delete_files(downloader_obj, current, checked, verified['files'],
                                       force_refresh_neighbors=True, verified_neighbor_meta=neighbors,
-                                      required_neighbors=required_neighbors, deadline=deadline):
+                                      required_neighbors=required_neighbors, deadline=deadline,
+                                      zombie_local=verified['local']):
             raise ValueError('zombie_files_blocked')
         if self._zombie_final_invariant_check(old, snapshot, checked, neighbors) is None:
             raise ValueError('zombie_neighbors_changed')
@@ -5902,8 +6123,15 @@ class QbOptimizerPlus(_PluginBase):
                 old_files = files
                 if self._zombie_file_progress_sig(files) != verified['baseline']['file_progress_sig']:
                     return False
-                self._zombie_local_files_check(current, files, expected_sig=verified['baseline']['local_files_sig'],
-                                               require_stall_seconds=self._zombie_clean_stall_hours * 3600)
+                local = self._zombie_local_files_check(
+                    current, files, expected_sig=verified['baseline']['local_files_sig'],
+                    require_stall_seconds=self._zombie_clean_stall_hours * 3600)
+                if not self._zombie_files_eligible(files, local=local):
+                    return False
+                # 在库删除稍后通过 _zombie_ready 重查跳过集，其余两条路径在这里重查。
+                if not verified.get('zombie_library') and not self._zombie_pack_skip_clear(
+                        current, files, verify_library=True, deadline=deadline):
+                    return False
             elif (not 0 < self._zombie_remaining(files) <= proof['actual_remaining']
                   or any(f.progress < proof['file_progress'][f.index] for f in files)):
                 return False
@@ -5911,7 +6139,7 @@ class QbOptimizerPlus(_PluginBase):
             return False
         if verified.get('zombie_library'):
             if (not old_files or not self._zombie_refresh_guard(downloader_obj, current, old_files)
-                    or not self._zombie_ready(current, verified['baseline'], old_files)
+                    or not self._zombie_ready(current, verified['baseline'], old_files, deadline=deadline)
                     or self._zombie_library_proof(current, old_files, deadline) != verified['zombie_library']):
                 return False
         if new_preflight and new_preflight['mp_proof'] == 'history':
@@ -6685,7 +6913,7 @@ class QbOptimizerPlus(_PluginBase):
             try:
                 known, files = self._files_ready_known(downloader_obj, torrent.hash, force_refresh=True, bypass_gone=True)
                 if (not known or not self._zombie_refresh_guard(downloader_obj, torrent, files)
-                        or not self._zombie_ready(torrent, baseline, files)):
+                        or not self._zombie_ready(torrent, baseline, files, deadline=deadline)):
                     return False, None
             except (ValueError, OSError, KeyError, TypeError, AttributeError):
                 return False, None
@@ -6704,7 +6932,8 @@ class QbOptimizerPlus(_PluginBase):
         if zombie:
             info.update(known=known, zombie_baseline=baseline, history_stamp=list(stamp))
         guard = self._evidence_cache[torrent.hash]
-        if (not guard['media'] or guard['side_blocked'] or not info['added_on'] or not self._file_tops(files)):
+        side_blocked = guard['side_blocked'] and not (zombie and guard.get('boundary_side_only'))
+        if (not guard['media'] or side_blocked or not info['added_on'] or not self._file_tops(files)):
             return False, None
         pairs = set()
         if original.type == MediaType.TV:
@@ -8671,6 +8900,7 @@ class QbOptimizerPlus(_PluginBase):
         library = set()
         media = {file.index for file in files if file.index in selected and file.name.lower().endswith(self.MEDIA_EXTS)}
         blocked = backlog = side_blocked = history_unavailable = False
+        boundary_side = False
         try:
             present, partial = self._local_files(torrent, files)
             missing = selected - present
@@ -8856,6 +9086,12 @@ class QbOptimizerPlus(_PluginBase):
                         reasons[key] = reason
                         unresolved.add(index)
                         blocked = True
+                elif (file.name.lower().endswith(self.SUB_EXTS) and not exists and not completed_full
+                      and not completion_hint and not history_unavailable and not matching and evidence == 'UNKNOWN'
+                      and previous.get(str(index)) in (None, 'UNKNOWN')
+                      and self._is_unselected_boundary_progress(file, wanted)):
+                    # 通用上传保护仍拦截，只有停滞清理随后还会核验本地载荷和跳过记录。
+                    boundary_side = True
                 elif (evidence in ('TRANSFER_FAILED', 'UPLOAD_PENDING')
                       or (file.name.lower().endswith(self.SUB_EXTS) and evidence != 'CONFIRMED' and (exists or completed_full or completion_hint or file.progress))
                       or (exists and not file.name.lower().endswith(self.SIDE_EXTS + self.SUB_EXTS))
@@ -8894,9 +9130,13 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'逐文件核验失败，保留 {torrent.name}: {error}')
             blocked = backlog = side_blocked = True
             states = previous
+        boundary_side_only = boundary_side and not side_blocked
+        side_blocked |= boundary_side
         self._evidence_cache[torrent_hash] = dict(blocked=blocked, moved=moved, media=media, missing=missing, library=library,
                                                  exact=exact, live_cache=live_cache,
                                                  partial=partial, backlog=backlog, side_blocked=side_blocked)
+        if boundary_side_only:
+            self._evidence_cache[torrent_hash]['boundary_side_only'] = True
         if read_only:
             self._evidence_cache[torrent_hash].update(receipt_errors=receipt_errors, skipped=skipped, unresolved=unresolved)
             return bool(blocked or receipt_errors or skipped or unresolved)
@@ -11153,7 +11393,8 @@ class QbOptimizerPlus(_PluginBase):
         if name == self._current_downloader and self._spool_freeze_or_brake_active_mem():
             return True
         with _SPOOL_LIMIT_STATE_LOCK:
-            active = (self.get_data('spool_speed_limit') or {}).get(name, {}).get('active')
+            entry = (self.get_data('spool_speed_limit') or {}).get(name, {})
+            active = entry.get('active') or entry.get('uncertain')
             if active and name == self._current_downloader:
                 self._spool_brake_active = True
         return bool(active or (self.get_data('spool_backpressure_state') or {}).get(name, {}).get('frozen'))
@@ -11161,7 +11402,7 @@ class QbOptimizerPlus(_PluginBase):
     def _sync_brake_active(self):
         with _SPOOL_LIMIT_STATE_LOCK:
             entry = (self.get_data('spool_speed_limit') or {}).get(self._current_downloader, {})
-            self._spool_brake_active = bool(entry.get('active'))
+            self._spool_brake_active = bool(entry.get('active') or entry.get('uncertain'))
 
     def _set_limit_owner(self, table, name, value):
         owners = self.get_data(table) or {}
@@ -11200,6 +11441,19 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'冻结限速写入结果未知，回读确认 ({type(error).__name__})')
         return self._read_speed_limits(downloader_obj)[0]
 
+    def _record_spool_brake_ts(self, name, ts=None):
+        try:
+            with _SPOOL_STATE_LOCK:
+                states = dict(self.get_data('spool_backpressure_state') or {})
+                state = states[name] = dict(states.get(name, {}))
+                prev = state.get('last_brake_ts')
+                now = time.time() if ts is None else ts
+                state['last_brake_ts'] = max(prev, now) if self._valid_epoch(prev) else now
+                if self.save_data('spool_backpressure_state', states) is False:
+                    raise RuntimeError('保存失败')
+        except Exception as error:
+            logger.warning(f'{name} 冻结限速时间记录失败 ({type(error).__name__})')
+
     def _apply_spool_speed_limit(self, downloader_obj, state):
         name = self._current_downloader
         with _SPOOL_LIMIT_STATE_LOCK:
@@ -11218,11 +11472,13 @@ class QbOptimizerPlus(_PluginBase):
             target = self.SPOOL_FREEZE_LIMIT_KBPS
             if entry.get('active'):
                 if not self._matches_spool_brake(current, entry['applied_limit_kbps']):
+                    self._record_spool_brake_ts(name)
                     entry.update(active=False, uncertain=False, manual_override=True, freeze_epoch=epoch)
                     if current > 0:
                         self._set_limit_owner('protected_manual_limit', name, current)
                     self.save_data('spool_speed_limit', limits)
                 elif entry.get('uncertain'):
+                    self._record_spool_brake_ts(name)
                     entry['uncertain'] = False
                     self.save_data('spool_speed_limit', limits)
                     self._set_limit_owner('io_limit', name, None)
@@ -11245,12 +11501,15 @@ class QbOptimizerPlus(_PluginBase):
             if self.save_data('spool_speed_limit', limits) is False:
                 return
             self._spool_brake_active = True
+            self._record_spool_brake_ts(name)
             actual = self._write_and_verify_limit(downloader_obj, target, upload)
             if actual == target:
+                self._record_spool_brake_ts(name)
                 limits[name]['uncertain'] = False
                 self._set_limit_owner('io_limit', name, None)
                 logger.info(f'{name} 上传缓存冻结，下载限速 {current} → {target} KB/s')
             elif actual == current:
+                self._record_spool_brake_ts(name)
                 del limits[name]
             else:
                 return
@@ -11291,6 +11550,7 @@ class QbOptimizerPlus(_PluginBase):
             elif current > 0 and current != entry.get('previous_io_limit') and not (
                     entry.get('previous_was_low_disk') and current == entry.get('previous_limit_kbps')):
                 self._set_limit_owner('protected_manual_limit', name, current)
+            self._record_spool_brake_ts(name)
             del limits[name]
             if self.save_data('spool_speed_limit', limits) is False:
                 return False
@@ -12405,7 +12665,9 @@ class QbOptimizerPlus(_PluginBase):
                                        and t.hash in waiting and waiting[t.hash].get('paused')
                                        and waiting[t.hash].get('added_on', t.added_on) == t.added_on}
             upper, _, _ = self._owned_paused_sunk_inventory(torrents, paused_hashes=preview_paused, upper_bound=True)
-            defer_auto_payload = self._disk_recovery_state(free_gb, upper)['mode'] != 'normal'
+            _, real_all_bytes, _ = self._owned_paused_sunk_inventory(torrents, paused_hashes=preview_paused)
+            defer_auto_payload = self._disk_recovery_state(
+                free_gb, upper, all_sunk_bytes=real_all_bytes)['mode'] != 'normal'
         self._deferred_metadata_start = defer_auto_payload
         if defer_auto_payload:
             for torrent in running:
@@ -12942,9 +13204,15 @@ class QbOptimizerPlus(_PluginBase):
             if (row.get('added_on') == task.added_on and self._valid_epoch(row.get('until'))
                     and row['until'] > time.time()):
                 return True
-        return (self._zombie_clean_active() and self._unfinished_pause(task)
-                and self._zombie_drop_still_safe_memory(
-                    task, self._content_schedule_row('zombie_stall_state', downloader_name, task.hash)))
+        if not self._zombie_clean_active() or not self._unfinished_pause(task):
+            return False
+        try:
+            interrupted = self._spool_freeze_or_brake_active(downloader_name)
+        except Exception:
+            interrupted = True
+        return self._zombie_drop_still_safe_memory(
+            task, self._content_schedule_row('zombie_stall_state', downloader_name, task.hash),
+            spool_interrupted=interrupted)
 
     def _content_holder_rank(self, task, *, active_or_started):
         progress = getattr(task, 'progress', None)
@@ -13487,7 +13755,7 @@ class QbOptimizerPlus(_PluginBase):
         now = time.time()
         stopped = removed = 0
         self._content_stops.clear()
-        for task in torrents:
+        for task in sorted(torrents, key=lambda t: t.state.lower() not in self.CONTENT_ACTIVE_STATES):
             key = task.hash
             if (self._is_content_completed(task) or key in self._removed_hashes
                     or key in self._external_gone_hashes or self._get_exclude_reason(task)):
@@ -13610,11 +13878,14 @@ class QbOptimizerPlus(_PluginBase):
         self._invalidate_transfer_records(key)
         return status, files
 
-    def _expand_content_packs(self, downloader, tasks, packs, interesting, persisted, deadline, *, single):
+    def _expand_content_packs(self, downloader, tasks, packs, interesting, persisted, deadline, *, single,
+                              queue_deadline=None, reserved_fetches=0):
         priority, queue = [], []
         for key in packs:
             active = tasks[key].state.lower() in self.CONTENT_ACTIVE_STATES
             (priority if active or key in persisted or single else queue).append(key)
+        priority.sort(key=lambda k: (tasks[k].state.lower() not in self.CONTENT_ACTIVE_STATES, k))
+        queue.sort()
         name = self._current_downloader
         cursors = self.get_data('season_pack_fetch_cursor') or {}
         start = cursors.get(name, 0) % max(1, len(queue))
@@ -13635,7 +13906,15 @@ class QbOptimizerPlus(_PluginBase):
                 continue
             else:
                 before = self._season_pack_fetches
-                status, files = self._pack_files(downloader, task, deadline)
+                if status != 'READY':
+                    limited = not single and task.state.lower() not in self.CONTENT_ACTIVE_STATES
+                    eff_deadline = queue_deadline if limited and queue_deadline is not None else deadline
+                    if limited and (time.monotonic() >= eff_deadline
+                                    or before + reserved_fetches >= self.MAX_SEASON_PACK_FILE_FETCHES):
+                        unknown.add(key)
+                        unexpanded[key] = {season}
+                        continue
+                    status, files = self._pack_files(downloader, task, eff_deadline)
                 if index >= len(priority) and before != self._season_pack_fetches:
                     advance = index - len(priority) + 1
                 if status == 'READY':
@@ -13729,13 +14008,17 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'清除订阅在途占位失败 {key} ({type(error).__name__})')
             return False
 
-    def _reconcile_in_flight_reservations(self, downloader, tasks, selected, unexpanded, deadline):
+    def _reconcile_in_flight_reservations(self, downloader, tasks, selected, unexpanded, deadline, *,
+                                          queue_deadline=None):
         name = self._current_downloader
         table = self._content_owner_table('content_in_flight_reservations')
         self._content_in_flight_reservations.clear()
         unknown = set()
         now = time.time()
-        for key, raw in (table.get(name) or {}).items():
+        entries = table.get(name) or {}
+        active = {k for k in entries if k in tasks and tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES}
+        for key in sorted(entries, key=lambda k: (k not in active, k)):
+            raw = entries[key]
             task = tasks.get(key)
             gen = raw.get('gen') if isinstance(raw, Mapping) else None
             if (not self._valid_in_flight_entry(raw) or not self._content_holder_eligible(task)
@@ -13747,21 +14030,28 @@ class QbOptimizerPlus(_PluginBase):
             entry = dict(raw)
             old_files = raw['sig'][4]
             status, files = self._files_cache.get(key, (None, ()))
+            fetched = False
+            item_deadline = deadline if key in active or queue_deadline is None else queue_deadline
             if old_files is not None and status != 'READY' and key not in unexpanded:
+                if time.monotonic() >= item_deadline:
+                    unknown.add(key)
+                    self._content_in_flight_reservations[key] = raw
+                    continue
                 if status == 'NO_METADATA':
                     self._files_cache.pop(key, None)
-                status, files = self._pack_files(downloader, task, deadline)
+                status, files = self._pack_files(downloader, task, item_deadline)
+                fetched = True
             sig = self._content_reservation_sig(task, files, status)
-            if old_files is not None and (sig[4] is None or time.monotonic() >= deadline):
+            if old_files is not None and (sig[4] is None or (fetched and time.monotonic() >= item_deadline)):
                 unknown.add(key)
                 self._content_in_flight_reservations[key] = raw
                 continue
-            if sig[4] is not None and (old_files is None or raw['seasons']) and (key in selected or key in unexpanded):
-                entry.update(self._reservation_payload(sig, selected.get(key, ()), unexpanded.get(key, ())))
-            elif old_files is not None and old_files != sig[4]:
+            if old_files is not None and old_files != sig[4]:
                 if not self._delete_in_flight_entry(name, key, gen):
                     unknown.add(key)
                 continue
+            if sig[4] is not None and (old_files is None or raw['seasons']) and (key in selected or key in unexpanded):
+                entry.update(self._reservation_payload(sig, selected.get(key, ()), unexpanded.get(key, ())))
             if (entry['state'] == 'pending' and (task.state.lower() in self.CONTENT_ACTIVE_STATES
                                                  or self._in_flight_partial(task))):
                 entry.update(state='started', ts=now)
@@ -13963,6 +14253,7 @@ class QbOptimizerPlus(_PluginBase):
         if not files:
             return self._protect_content_pack(key)
         current = {f.index: f for f in files}
+        selected_indexes = {f.index for f in files if f.priority}
         restore = []
         dirty = False
         for raw_index, item in list(record['files'].items()):
@@ -13975,12 +14266,16 @@ class QbOptimizerPlus(_PluginBase):
                 return self._protect_content_pack(key)
             index = int(raw_index)
             file = current.get(index)
-            if file and (not getattr(file, 'identity_known', False) or not self._valid_file_evidence(file)):
+            if not self._matches_skipped_file(file, item):
                 return self._protect_content_pack(key)
-            if not self._matches_skipped_file(file, item) or file.priority > 0 or file.progress > 0:
+            if file.priority > 0 or (file.progress > 0 and not self._is_unselected_micro_progress(file)):
                 del record['files'][raw_index]
                 dirty = True
                 continue
+            if file.progress > 0 and not self._is_unselected_boundary_progress(file, selected_indexes):
+                return self._protect_content_pack(key)
+            if time.monotonic() >= deadline:
+                return self._protect_content_pack(key)
             episodes = [tuple(ek) for ek in item['keys']]
             hits = [self._content_key_in_library(torrent, ek, targets, deadline) for ek in episodes]
             if None not in hits and any(hit is False and not self._key_blocked_by_sibling(torrent, ek)
@@ -13989,10 +14284,12 @@ class QbOptimizerPlus(_PluginBase):
         if restore:
             files = self._fresh_pack_files(downloader, torrent, deadline, check_session=True)
             current = {f.index: f for f in files}
+            current_selected_indexes = {f.index for f in files if f.priority}
             for index in restore:
                 file = current.get(index)
                 if (not self._matches_skipped_file(file, record['files'][str(index)])
-                        or file.priority != 0 or file.progress != 0):
+                        or file.priority != 0 or (file.progress != 0 and not self._is_unselected_boundary_progress(
+                            file, current_selected_indexes))):
                     return self._protect_content_pack(key)
             files = self._restore_pack_priorities(downloader, torrent, record, restore, deadline)
         if dirty or restore:
@@ -14142,8 +14439,40 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'移除已入库防重标签失败 {key} ({type(error).__name__})')
             return False
 
+    def _content_eval_order(self, eligible, persisted, active_res):
+        name = self._current_downloader
+        head, tail = [], []
+        for key, task in eligible.items():
+            if task.state.lower() in self.CONTENT_ACTIVE_STATES:
+                head.append((0, key))
+            elif key in persisted:
+                head.append((1, key))
+            elif key in active_res:
+                head.append((2, key))
+            else:
+                tail.append(key)
+        tail.sort()
+        if not tail:
+            self._content_eval_cursor.pop(name, None)
+        tail_set = set(tail)
+        retry_q = list(dict.fromkeys(k for k in self._content_tail_retry_queue.get(name, ()) if k in tail_set))
+        if retry_q:
+            self._content_tail_retry_queue[name] = retry_q
+        else:
+            self._content_tail_retry_queue.pop(name, None)
+            cursor = self._content_eval_cursor.get(name, '')
+            idx = next((i for i, k in enumerate(tail) if k > cursor), 0)
+            tail = tail[idx:] + tail[:idx]
+        return [k for _, k in sorted(head)], tail, retry_q
+
     def _evaluate_content(self, downloader, torrents, deadline, *, incremental, single):
         name = self._current_downloader
+        tail_deadline = parse_tail_deadline = deadline
+        if not single and math.isfinite(deadline):
+            now0 = time.monotonic()
+            total_budget = max(0.0, deadline - now0)
+            tail_deadline = deadline - min(3.0, total_budget * 0.25)
+            parse_tail_deadline = now0 + max(0.0, tail_deadline - now0) * 0.4
         previous = (self.get_data('library_dup_state') or {}).get(name, {})
         owned = (self.get_data('library_dup_paused') or {}).get(name, {})
         pending = self._pending_hashes()
@@ -14180,15 +14509,23 @@ class QbOptimizerPlus(_PluginBase):
         prev_unexpanded = self._content_unexpanded_seasons
         checked, keys, selected, packs = {}, {}, {}, {}
         refresh_ids = set()
-        for key, task in eligible.items():
+        reservations, active_res = {}, set()
+        head, tail, retry_q = list(eligible), [], []
+        if not single:
+            reservations = self._content_owner_table('content_in_flight_reservations').get(name, {})
+            active_res = {k for k, v in reservations.items() if self._valid_in_flight_entry(v)}
+            head, tail, retry_q = self._content_eval_order(eligible, persisted, active_res)
+
+        def parse_task(key):
+            task = eligible[key]
             sig = self._content_session_sig(task)
-            if time.monotonic() >= deadline or self._content_history_sessions.get(key) != sig:
+            if self._content_history_sessions.get(key) != sig:
                 unknown.add(key)
-                continue
+                return
             history = self._content_histories.get(key)
             if not self._auto_content_source(task, history):
                 checked[key] = sig
-                continue
+                return
             auto.add(key)
             pack = self._season_pack_version(history, task.name)
             if pack:
@@ -14202,6 +14539,34 @@ class QbOptimizerPlus(_PluginBase):
                 refresh_ids.update(ids)
             else:
                 refresh_ids.update(ids - self._content_targets_ids)
+
+        for key in head:
+            if time.monotonic() >= deadline:
+                unknown.add(key)
+            else:
+                parse_task(key)
+
+        # 独立重试只借用一轮尾部预算，不能因自身超时再次插队。
+        solo = bool(retry_q)
+        step2_parsed_tail = []
+        if solo:
+            if time.monotonic() < tail_deadline:
+                key = retry_q.pop(0)
+                if not retry_q:
+                    self._content_tail_retry_queue.pop(name, None)
+                parse_task(key)
+                step2_parsed_tail.append(key)
+            unknown.update(set(tail).difference(step2_parsed_tail))
+        else:
+            for key in tail:
+                if time.monotonic() >= parse_tail_deadline:
+                    break
+                parse_task(key)
+                step2_parsed_tail.append(key)
+                if time.monotonic() >= tail_deadline:
+                    break
+            unknown.update(tail[len(step2_parsed_tail):])
+        tail_incomplete = len(step2_parsed_tail) < len(tail) or not unknown.isdisjoint(step2_parsed_tail)
 
         targets = self._content_targets
         affected_ids = set()
@@ -14231,9 +14596,7 @@ class QbOptimizerPlus(_PluginBase):
         else:
             other_keys, other_seasons = self._other_content_keys(deadline)
             # 有文件签名的占位在本轮优先展开，避免冷缓存下重建为整季锁。
-            reservations = self._content_owner_table('content_in_flight_reservations').get(name, {})
-            pack_priority = persisted.union(k for k in packs if self._valid_in_flight_entry(reservations.get(k))
-                                            and reservations[k]['sig'][4] is not None)
+            pack_priority = persisted.union(k for k in packs if k in active_res and reservations[k]['sig'][4] is not None)
         interesting = self._tv_seasons(targets) | self._tv_seasons(other_keys) | other_seasons
         for versions in selected.values():
             interesting.update(self._tv_seasons(versions))
@@ -14241,15 +14604,31 @@ class QbOptimizerPlus(_PluginBase):
         interesting.update(season for season, count in counts.items() if count >= 2)
         interesting.update((v[1], v[2], v[3], v[5]) for k, v in packs.items()
                            if tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES)
+        # 活跃保护项和旧签名占位可能属于同一个任务，只预留一次。
+        protected_fetches = {
+            k for k, task in protected_holders.items()
+            if task.state.lower() in self.CONTENT_ACTIVE_STATES and self._files_cache.get(k, (None,))[0] != 'READY'
+            and self._season_pack_version(self._content_histories.get(k), task.name)
+        }
+        reservation_fetches = {
+            k for k, raw in reservations.items()
+            if k in active_res and raw['sig'][4] is not None and k in tasks and k not in packs
+            and tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES and self._files_cache.get(k, (None,))[0] != 'READY'
+        }
         expanded, unexpanded, failed = self._expand_content_packs(
-            downloader, tasks, packs, interesting, pack_priority, deadline, single=single)
+            downloader, tasks, packs, interesting, pack_priority, deadline, single=single,
+            queue_deadline=tail_deadline, reserved_fetches=len(protected_fetches | reservation_fetches))
         unknown.update(failed)
         for key, (all_keys, wanted) in expanded.items():
             keys[key], selected[key] = all_keys, wanted
         # 受 _protected_hashes 保护的在途半成品（如上传确认中）不参与在库删停，但必须继续保留在途占位。
-        for key, task in protected_holders.items():
+        remaining_reservations = None
+        for key in sorted(protected_holders, key=lambda k: (tasks[k].state.lower() not in self.CONTENT_ACTIVE_STATES, k)):
+            task = tasks[key]
+            active = task.state.lower() in self.CONTENT_ACTIVE_STATES
+            item_deadline = deadline if active else tail_deadline
             sig = self._content_session_sig(task)
-            if time.monotonic() >= deadline or self._content_history_sessions.get(key) != sig:
+            if time.monotonic() >= item_deadline or self._content_history_sessions.get(key) != sig:
                 unknown.add(key)
                 continue
             history = self._content_histories.get(key)
@@ -14262,7 +14641,16 @@ class QbOptimizerPlus(_PluginBase):
             season = (pack[1], pack[2], pack[3], pack[5])
             status_p, files_p = self._files_cache.get(key, (None, ()))
             if status_p != 'READY':
-                status_p, files_p = self._pack_files(downloader, task, deadline)
+                if not active:
+                    if remaining_reservations is None:
+                        remaining_reservations = {k for k in reservation_fetches
+                                                  if self._files_cache.get(k, (None,))[0] != 'READY'}
+                    if (time.monotonic() >= tail_deadline
+                            or self._season_pack_fetches + len(remaining_reservations) >= self.MAX_SEASON_PACK_FILE_FETCHES):
+                        unknown.add(key)
+                        unexpanded[key] = {season}
+                        continue
+                status_p, files_p = self._pack_files(downloader, task, item_deadline)
             if status_p == 'READY':
                 if any(not getattr(f, 'identity_known', False) for f in files_p):
                     unknown.add(key)
@@ -14283,21 +14671,33 @@ class QbOptimizerPlus(_PluginBase):
                 if status_p != 'NO_METADATA':
                     unknown.add(key)
 
+        last_step6_tail = None
+        step6_timeout_keys = []
+        parsed_tail = set(step2_parsed_tail)
+        # keys 依次按优先层和本轮尾部解析顺序插入，季包展开只更新值。
         for key, versions in keys.items():
             task = tasks[key]
             sig = self._content_session_sig(task)
-            if key in unknown or query_failed or time.monotonic() >= deadline:
+            in_tail = key in parsed_tail
+            item_deadline = tail_deadline if in_tail else deadline
+            if key in unknown or query_failed or time.monotonic() >= item_deadline:
                 unknown.add(key)
+                tail_incomplete |= in_tail
                 continue
+            if in_tail:
+                last_step6_tail = key
             if (incremental and not single and self._content_dup_checked.get(key) == sig
                     and key in prev_keys and prev_keys[key] == versions
                     and (key in prev_unexpanded) == (key in unexpanded)
                     and not any(v[1] in affected_ids for v in versions)):
                 hit = key in self._library_dup_confirmed
             else:
-                hit = self._content_library_hit(task, targets, deadline, keys=versions)
-            if hit is None or time.monotonic() >= deadline:
+                hit = self._content_library_hit(task, targets, item_deadline, keys=versions)
+            if hit is None or time.monotonic() >= item_deadline:
                 unknown.add(key)
+                if in_tail:
+                    tail_incomplete = True
+                    step6_timeout_keys.append(key)
                 continue
             checked[key] = sig
             if hit:
@@ -14306,6 +14706,17 @@ class QbOptimizerPlus(_PluginBase):
                 if status_f == 'READY' and files_f and all(getattr(f, 'identity_known', False) for f in files_f):
                     self._content_file_identities[key] = self._file_identity(files_f)
                     self._content_selected_indexes[key] = self._selected_indexes(files_f)
+        if tail and not solo:
+            if not tail_incomplete:
+                self._content_eval_cursor[name] = ''
+            elif last_step6_tail is not None:
+                if step6_timeout_keys:
+                    self._content_tail_retry_queue[name] = list(dict.fromkeys(step6_timeout_keys))
+                self._content_eval_cursor[name] = last_step6_tail
+            elif step2_parsed_tail:
+                if time.monotonic() >= tail_deadline:
+                    self._content_tail_retry_queue[name] = list(dict.fromkeys(step2_parsed_tail))
+                self._content_eval_cursor[name] = step2_parsed_tail[-1]
         hits = confirmed | (persisted & unknown)
         if single:
             for table, updates in ((self._content_dup_checked, checked), (self._content_keys, keys),
@@ -14327,7 +14738,8 @@ class QbOptimizerPlus(_PluginBase):
         self._content_dup_checked, self._content_dup_unknown = checked, unknown
         self._library_dup_confirmed, self._library_dup_hashes = confirmed, hits
         self._other_active_keys, self._other_unexpanded_seasons = other_keys, other_seasons
-        reservation_unknown = self._reconcile_in_flight_reservations(downloader, tasks, selected, unexpanded, deadline)
+        reservation_unknown = self._reconcile_in_flight_reservations(
+            downloader, tasks, selected, unexpanded, deadline, queue_deadline=tail_deadline)
         unknown.update(reservation_unknown)
         for table in (self._started_content_keys, self._started_unexpanded_seasons):
             for key, (sig, _) in list(table.items()):
@@ -14341,12 +14753,12 @@ class QbOptimizerPlus(_PluginBase):
                               or key in self._content_holder_ranks or key in self._content_in_flight_reservations)
             for key in unknown)
         self._cross_downloader_unknown |= self._local_content_unknown
+        self._stop_library_duplicates(downloader, torrents, deadline, previous, owned, pending)
         if not self._quick_mode:
-            self._restore_content_packs(downloader, tasks, targets, deadline)
+            self._restore_content_packs(downloader, tasks, targets, tail_deadline)
         if time.monotonic() < deadline:
             self._publish_content_keys(name, self._local_content_keys, self._local_unexpanded_seasons,
                                        unknown=self._local_content_unknown)
-        self._stop_library_duplicates(downloader, torrents, deadline, previous, owned, pending)
 
     def _content_start_allowed(self, downloader, torrent, deadline):
         key = torrent.hash
@@ -15178,6 +15590,10 @@ class QbOptimizerPlus(_PluginBase):
         return round(self.FRESH_BONUS_MAX * max(0.0, (window - age) / (window - peak)), 3)
 
     def _fresh_gate(self, free_gb, recovery):
+        if recovery.get('all_sunk_overload') and recovery.get('mode') == 'tight':
+            tight = recovery.get('tight_free_gb', recovery['floor_gb'] + self.DISK_RECOVERY_TIGHT_MARGIN_GB)
+            if recovery.get('block_new') or not self._valid_counter(free_gb) or free_gb < tight:
+                return False
         return (self._fresh_fast_track and self._new_first_hours > 0
                 and self._valid_counter(free_gb) and free_gb >= recovery['floor_gb'] + self.FRESH_FAST_TRACK_MARGIN_GB
                 and not self._emergency_low_disk and not self._spool_blocked() and self._spool_thaw_slots is None)
@@ -16200,9 +16616,10 @@ class QbOptimizerPlus(_PluginBase):
         occupied = self._occupied_paths(downloader_obj, self._ownership_torrents or running)
         if occupied is None:
             inventory_tasks = self._ownership_torrents or torrents
-            owned_paused_sunk_bytes, _, _ = self._owned_paused_sunk_inventory(
+            owned_paused_sunk_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(
                 inventory_tasks, paused_hashes=paused_by_plugin, ignore_resident_cache=True)
-            if self._disk_recovery_state(free_bytes / 1024 ** 3, owned_paused_sunk_bytes)['mode'] != 'normal':
+            if self._disk_recovery_state(
+                    free_bytes / 1024 ** 3, owned_paused_sunk_bytes, all_sunk_bytes=all_bytes)['mode'] != 'normal':
                 self._run_deferred_metadata_starts(downloader_obj, inventory_tasks, block_auto_payload=True)
             self._skip_probe('deadline')
             return False
@@ -16216,9 +16633,10 @@ class QbOptimizerPlus(_PluginBase):
             quota = min(quota, self._spool_thaw_slots)
         self._phase('window')
         inventory_tasks = self._ownership_torrents or torrents
-        owned_paused_sunk_bytes, _, _ = self._owned_paused_sunk_inventory(
+        owned_paused_sunk_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(
             inventory_tasks, paused_hashes=paused_by_plugin, ignore_resident_cache=True)
-        prelim = self._disk_recovery_state(free_bytes / 1024 ** 3, owned_paused_sunk_bytes)
+        prelim = self._disk_recovery_state(
+            free_bytes / 1024 ** 3, owned_paused_sunk_bytes, all_sunk_bytes=all_bytes)
         prelim_mode = prelim['mode']
         priority_sunk_hashes = {t.hash for t in new
                                 if (prelim_mode != 'normal' or self._fresh_fast_track)
@@ -16572,14 +16990,16 @@ class QbOptimizerPlus(_PluginBase):
             and 0 < info[h][4] <= admit_cap and can_resume(h)
         )
         recovery = self._disk_recovery_state(
-            free_bytes / 1024 ** 3, owned_paused_sunk_bytes,
+            free_bytes / 1024 ** 3, owned_paused_sunk_bytes, all_sunk_bytes=all_paused_sunk_bytes,
             resumable_sunk=resumable_sunk, active_sunk=healthy_active_sunk)
         recovery_mode = recovery['mode']
+        overload = bool(recovery.get('all_sunk_overload'))
         effective_block_new = recovery['block_new']
         high_sunk_new_cap = self.HIGH_SUNK_MAX_NEW_PER_RUN if recovery['high_sunk'] and not effective_block_new else None
         new_started_this_round = 0 if self._qb_stop_on_metadata else self._metadata_starts
         max_new_slots = None if high_sunk_new_cap is None else max(0, high_sunk_new_cap - new_started_this_round)
         disk_recovery = dict(mode=recovery_mode, block_new=effective_block_new, high_sunk=recovery['high_sunk'],
+                             all_sunk_overload=recovery['all_sunk_overload'],
                              owned_paused_sunk_gb=round(owned_paused_sunk_bytes / 1024 ** 3, 3),
                              all_paused_sunk_gb=round(all_paused_sunk_bytes / 1024 ** 3, 3),
                              resumable_sunk=resumable_sunk, active_sunk=healthy_active_sunk)
@@ -16624,17 +17044,20 @@ class QbOptimizerPlus(_PluginBase):
                  and 0 < info[h][4] <= item_cap and self._fresh_ok(info[h][0])),
                 key=_fresh_pool_key)
             used = sum(info[h][4] for h in running_fresh)
+            fresh_cap = (min(self.FRESH_MAX_NEW_PER_RUN, self.HIGH_SUNK_MAX_NEW_PER_RUN)
+                         if overload else self.FRESH_MAX_NEW_PER_RUN)
             for h in pool:
-                if len(fresh_lane) >= self.FRESH_MAX_NEW_PER_RUN:
+                if len(fresh_lane) >= fresh_cap:
                     break
                 if used + info[h][4] <= lane_limit:
                     fresh_lane.add(h)
                     used += info[h][4]
-            if not fresh_lane and not running_fresh:
+            if fresh_cap and not fresh_lane and not running_fresh:
                 first = next((h for h in pool if info[h][4] <= max(0, admit_cap)), None)
                 if first:
                     fresh_lane.add(first)
-            recovery_new_hashes = recovery_new_hashes - fresh_lane
+            if not overload:
+                recovery_new_hashes = recovery_new_hashes - fresh_lane
 
         slow_probe_old = set()
         hard_unstartable = (running_hashes | guarded | unstartable_guard | pending | self._protected_hashes
@@ -16672,6 +17095,8 @@ class QbOptimizerPlus(_PluginBase):
                     protect_magnets()
             if task.hash in fresh_lane:
                 fresh_started += 1
+                if overload:
+                    new_started_this_round += 1
                 self._inc_metric('admission', 'fresh_starts', 1)
                 self._inc_metric('admission', 'fresh_lane_started', 1)
             elif task.hash in recovery_new_hashes or self._last_start_escaped_new:
@@ -17145,7 +17570,8 @@ class QbOptimizerPlus(_PluginBase):
             return high_sunk_new_cap is not None and new_started_this_round >= high_sunk_new_cap
 
         def start_main(task, available):
-            if task.hash in recovery_new_hashes and (effective_block_new or cap_full()):
+            if (task.hash in recovery_new_hashes or overload and task.hash in fresh_lane) and (
+                    effective_block_new or cap_full()):
                 self._last_start_status = 'rejected'
                 self._last_start_reason = 'disk_recovery'
                 self._last_start_detail = 'escaped_reclaim_blocked' if effective_block_new else 'high_sunk_new_cap'
@@ -17367,7 +17793,7 @@ class QbOptimizerPlus(_PluginBase):
         elif effective_block_new or probe_new_left == 0:
             fresh_probe = ([t for t in new if t.hash not in chosen and t.hash not in escaped_reclaim
                             and escaped_table.get(t.hash, {}).get('added_on') != t.added_on and self._fresh_ok(t)]
-                           if fresh_gate and backlog_drain and spare > 0 and self._probe_allowed() else [])
+                           if fresh_gate and not overload and backlog_drain and spare > 0 and self._probe_allowed() else [])
             if not fresh_probe:
                 self._skip_probe('disk_recovery')
             else:

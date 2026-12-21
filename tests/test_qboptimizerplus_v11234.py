@@ -13,7 +13,7 @@ class VersionAndHistoryTests(ContentCase):
     def test_version_and_history_are_forward_compatible(self):
         package = json.loads((ROOT / 'package.v2.json').read_text())
         plugin = package['QbOptimizerPlus']
-        self.assertEqual(self.p.plugin_version, '1.12.34')
+        self.assertTrue(tuple(map(int, self.p.plugin_version.split('.'))) >= (1, 12, 34))
         self.assertEqual(plugin['version'], self.p.plugin_version)
         self.assertTrue(plugin['history']['v1.12.34'])
 
