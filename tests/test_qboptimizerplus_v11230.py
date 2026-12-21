@@ -794,14 +794,14 @@ class LibraryTests(ContentCase):
         self.library_file()
         self.p._enable_library_dup_auto_delete = True
         self.prepare()
-        self.advance(1799)
+        self.advance(self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS - 1)
         self.prepare()
         self.qbc.torrents_delete.assert_not_called()
         task.added_on += 1
         self.advance(1)
         self.prepare()
         self.qbc.torrents_delete.assert_not_called()
-        self.advance(1800)
+        self.advance(self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS)
         self.prepare()
         self.qbc.torrents_delete.assert_called_once_with(delete_files=False, torrent_hashes='a')
         self.assertFalse(self.p.data['library_dup_state']['qb'])
@@ -816,7 +816,7 @@ class LibraryTests(ContentCase):
         self.auto('partial', files=[self.file('partial.mkv', progress=.1)])
         self.auto('error', state='error')
         self.prepare()
-        self.advance(1800)
+        self.advance(self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS)
         self.prepare()
         self.qbc.torrents_delete.assert_not_called()
 
@@ -825,7 +825,7 @@ class LibraryTests(ContentCase):
         self.library_file()
         self.p._enable_library_dup_auto_delete = True
         self.prepare()
-        self.advance(1800)
+        self.advance(self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS)
         with patch.object(self.module.os.path, 'isfile', side_effect=[True, False]):
             self.prepare()
         self.assertIn('a', self.torrents)

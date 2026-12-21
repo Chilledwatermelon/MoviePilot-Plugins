@@ -338,7 +338,7 @@ class LibraryDeleteTests(ContentCase):
             tasks.append(self.auto('active', state='downloading'))
         self.p._library_dup_confirmed = {t.hash for t in tasks}
         self.p._content_keys = {t.hash: {('movie', 42, '2160p', 'SDR', '')} for t in tasks}
-        previous = {t.hash: dict(added_on=t.added_on, first_seen=self.clock.now - 3600) for t in tasks}
+        previous = {t.hash: dict(added_on=t.added_on, first_seen=self.clock.now - (self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS + 60)) for t in tasks}
         self.p._stop_library_duplicates(self.downloader, tasks, deadline, previous=previous)
 
     def attempts(self):

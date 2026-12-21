@@ -232,7 +232,7 @@ class SeasonPackTests(ContentCase):
         self.library_file()
         task = self.auto('cold', name='Knot.2021.2160p', state='stoppedDL', progress=0, downloaded=0, completed=0)
         self.p.data['library_dup_state'] = {
-            'qb': {'cold': {'added_on': task.added_on, 'first_seen': self.clock.time() - 3600}}
+            'qb': {'cold': {'added_on': task.added_on, 'first_seen': self.clock.time() - (self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS + 60)}}
         }
         self.p._files_cache.clear()
         self.p._content_keys['cold'] = {('movie', 42, '2160p', 'SDR', '')}
