@@ -48,6 +48,8 @@ from app.utils.string import StringUtils
 _SPOOL_LIMIT_STATE_LOCK = threading.RLock()
 _SEARCH_LOCK = threading.Lock()
 _TRACKER_RPC_SEM = threading.BoundedSemaphore(2)
+_TRANSFER_COLUMN_TYPES = {}
+_TRANSFER_COLUMN_LOCK = threading.Lock()
 _UNSET = object()
 
 
@@ -115,7 +117,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.32"
+    plugin_version = "1.12.33"
     MIN_DISK_FLOOR_GB = 20.0
     DEFAULT_MIN_DISK_SPACE_THRESHOLD = 50.0
     ACTIVE_DOWNLOAD_STATES = frozenset({'downloading', 'stalleddl', 'queueddl', 'forceddl'})
@@ -348,6 +350,7 @@ class QbOptimizerPlus(_PluginBase):
     SPOOL_THAW_SLOTS_PER_ROUND = 2
     SPOOL_FREEZE_LIMIT_KBPS = 1
     LIBRARY_DUP_DELETE_GRACE_SECONDS = 1800
+    MAX_LIBRARY_DUP_DELETE_PER_RUN = 5
     AUTO_DEDUP_USERNAMES = frozenset({'RSS订阅', '热门订阅', '猫眼订阅'})
     MAX_SEASON_PACK_FILE_FETCHES = 60
     TRUSTED_DIGIT_RELEASE_GROUPS = frozenset({'sa89', 'b2b', '2hd', 'd3g', 'c4k', 'f4st', 'p2p', 'r00t', 't3nzin'})
@@ -605,6 +608,7 @@ class QbOptimizerPlus(_PluginBase):
         self._reset_run_state()
         self._recovery_count = 0
         self._file_progress_recheck_used = 0
+        self._library_dup_deletes_this_run = 0
         self._qb_log_warned = {}
         self._corrupted_progress_warned = {}
         self._zombie_metrics = Counter()
@@ -3117,6 +3121,7 @@ class QbOptimizerPlus(_PluginBase):
         self._ai_calls_this_run = 0
         self._recovery_count = 0
         self._file_progress_recheck_used = 0
+        self._library_dup_deletes_this_run = 0
         self._events = {'replaced': [], 'kept': [], 'deleted': [], 'moved': [], 'synced': []}
         self._last_free_gb = None
         self._threshold_paused_hashes()
@@ -12700,23 +12705,59 @@ class QbOptimizerPlus(_PluginBase):
                     or seasons and (unexpanded.intersection(seasons) or cls._tv_seasons(active).intersection(seasons)))
 
     @staticmethod
-    def _query_content_transfers(ids):
+    def _postgres_fileitem_type(bind, model):
+        from sqlalchemy import text
+
+        engine = bind if hasattr(bind, 'url') else bind.engine
+        key = (str(engine.url), model.__tablename__)
+        with _TRANSFER_COLUMN_LOCK:
+            if key not in _TRANSFER_COLUMN_TYPES:
+                try:
+                    with engine.connect() as connection:
+                        actual = connection.execute(text("""
+                            SELECT data_type FROM information_schema.columns
+                            WHERE table_schema = current_schema() AND table_name = :tbl
+                              AND column_name = 'dest_fileitem'
+                        """), {'tbl': model.__tablename__}).scalar()
+                except Exception:
+                    return str(model.dest_fileitem.type).lower()
+                if isinstance(actual, str):
+                    actual = actual.lower()
+                if actual:
+                    _TRANSFER_COLUMN_TYPES[key] = actual
+                return actual
+            return _TRANSFER_COLUMN_TYPES[key]
+
+    @staticmethod
+    def _query_content_transfers(ids, deadline=math.inf):
         from app.db import ScopedSession
         from app.db.models.transferhistory import TransferHistory
-        with ScopedSession() as session:
-            dest = TransferHistory.dest
-            matches = TransferHistory.tmdbid.in_(ids)
+
+        dest = TransferHistory.dest
+
+        def predicate(session, batch):
+            matches = TransferHistory.tmdbid.in_(batch)
             destinations = session.query(dest).filter(matches, dest != '')
-            predicate = matches | dest.in_(destinations)
+            return matches | dest.in_(destinations)
+
+        with ScopedSession() as session:
             if not hasattr(TransferHistory, '__table__'):
-                return session.query(TransferHistory).filter(predicate).all()
+                return session.query(TransferHistory).filter(predicate(session, ids)).all()
 
             from sqlalchemy import String, cast, func, or_, text
-            dialect = session.get_bind().dialect.name
+            bind = session.get_bind()
+            dialect = bind.dialect.name
             col = TransferHistory.dest_fileitem
+            if dialect not in ('sqlite', 'postgresql'):
+                return None
+            backslash = func.instr if dialect == 'sqlite' else func.strpos
             base_anomalous = or_(dest.contains('/./'), dest.contains('//'), dest.contains('/../'),
-                                 dest.contains('\\'), dest.endswith('/'), dest.endswith('/.'))
+                                 backslash(dest, '\\') > 0, dest.endswith('/'), dest.endswith('/.'),
+                                 dest.endswith('/..'))
+            raw_json = True
             if dialect == 'sqlite':
+                batch_size = 400
+                base_anomalous |= text("instr(CAST(coalesce(dest, '') AS BLOB), X'00') > 0")
                 anomalous = base_anomalous | ((func.coalesce(dest, '') == '') & col.isnot(None))
                 # json_each 对损坏的 JSON 会抛异常，必须以惰性 CASE 保护。
                 invalid = text("""
@@ -12731,21 +12772,77 @@ class QbOptimizerPlus(_PluginBase):
                     ELSE 1 END
                 """)
                 anomalous = anomalous | (col.isnot(None) & invalid)
-                # JSON 列反序列化会丢失重复键，额外保留原文交给 Python 校验。
-                rows = session.query(TransferHistory, cast(col, String)).filter(predicate | anomalous).all()
-                return [dict(vars(row), dest_fileitem=raw) for row, raw in rows]
-            if dialect != 'postgresql' or str(col.type).lower() not in ('json', 'jsonb'):
-                return None
-            from sqlalchemy.dialects.postgresql import JSONB
-            jb = cast(col, JSONB)
-            path = jb.op('->>')('path')
-            non_null_fi = col.isnot(None) & (func.jsonb_typeof(jb) != 'null')
-            anomalous = or_(base_anomalous,
-                            (func.coalesce(dest, '') == '') & non_null_fi,
-                            non_null_fi & (func.length(cast(col, String)) > 4000),
-                            non_null_fi & (func.jsonb_typeof(jb) != 'object'),
-                            non_null_fi & path.isnot(None) & (path != '') & (path != func.coalesce(dest, '')))
-            return session.query(TransferHistory).filter(predicate | anomalous).all()
+            else:
+                batch_size = 5000
+                column_type = QbOptimizerPlus._postgres_fileitem_type(bind, TransferHistory)
+                if column_type == 'jsonb':
+                    from sqlalchemy.dialects.postgresql import JSONB
+                    raw_json = False
+                    jb = cast(col, JSONB)
+                    path = jb.op('->>', return_type=String())('path')
+                    non_null_fi = col.isnot(None) & (func.jsonb_typeof(jb) != 'null')
+                    anomalous = or_(
+                        base_anomalous,
+                        (func.coalesce(dest, '') == '') & non_null_fi,
+                        non_null_fi & (func.jsonb_typeof(jb) != 'object'),
+                        non_null_fi & jb.op('?')('path')
+                        & func.jsonb_typeof(jb.op('->')('path')).notin_(['string', 'null']),
+                        non_null_fi & path.isnot(None) & (path != '') & (path != func.coalesce(dest, '')))
+                elif column_type == 'json':
+                    # 纯 JSON 转为 JSONB 会吞掉重复键，保留原文交给 Python 二次校验。
+                    invalid = text("""
+                        CASE WHEN length(dest_fileitem::text) <= 4000 AND json_typeof(dest_fileitem) = 'object'
+                        THEN ((SELECT count(*) FROM json_each(dest_fileitem) WHERE key = 'path') > 1
+                              OR EXISTS (SELECT 1 FROM json_each(dest_fileitem)
+                                         WHERE key = 'path' AND json_typeof(value) NOT IN ('string', 'null'))
+                              OR EXISTS (SELECT 1 FROM json_each_text(dest_fileitem)
+                                         WHERE key = 'path' AND value IS NOT NULL
+                                           AND value != '' AND value != coalesce(dest, '')))
+                        ELSE (json_typeof(dest_fileitem) != 'null') END
+                    """)
+                    anomalous = or_(base_anomalous,
+                                    (func.coalesce(dest, '') == '') & col.isnot(None)
+                                    & (func.json_typeof(col) != 'null'),
+                                    col.isnot(None) & invalid)
+                else:
+                    return None
+
+            columns = (TransferHistory, cast(col, String)) if raw_json else (TransferHistory,)
+
+            def records(rows):
+                if raw_json:
+                    return [dict(vars(row), dest_fileitem=raw) for row, raw in rows]
+                return list(rows)
+
+            if len(ids) <= batch_size:
+                rows = session.query(*columns).filter(predicate(session, ids) | anomalous).all()
+                return records(rows)
+
+            def read_batches(reader):
+                unique = {}
+                # 同一快照内仅扫描一次异常路径，避免每个 TMDB 批次都要全表扫描。
+                for offset in range(0, len(ids) + batch_size, batch_size):
+                    if time.monotonic() >= deadline:
+                        return None
+                    condition = anomalous if offset >= len(ids) else predicate(reader, ids[offset:offset + batch_size])
+                    for result in reader.query(*columns).filter(condition).all():
+                        row = result[0] if raw_json else result
+                        unique[row.id if row.id is not None else id(row)] = result
+                return records(unique.values())
+
+            if dialect == 'sqlite':
+                # sqlite3 默认不会为 SELECT 开启实际读事务。
+                connection = session.connection()
+                if not connection.connection.in_transaction:
+                    connection.exec_driver_sql('BEGIN')
+                return read_batches(session)
+
+            from sqlalchemy.orm import Session
+            engine = bind if hasattr(bind, 'url') else bind.engine
+            with engine.connect().execution_options(isolation_level='REPEATABLE READ',
+                                                    postgresql_readonly=True) as connection:
+                with Session(bind=connection) as reader:
+                    return read_batches(reader)
 
     @staticmethod
     def _unique_transfer_fields(pairs):
@@ -12757,16 +12854,26 @@ class QbOptimizerPlus(_PluginBase):
         return result
 
     def _content_transfer_targets(self, ids, deadline):
-        rows = []
+        if not ids:
+            return {}, set()
         ids = sorted(ids)
         try:
-            for offset in range(0, len(ids), 100):
+            from app.db.models.transferhistory import TransferHistory
+            if hasattr(TransferHistory, '__table__'):
                 if time.monotonic() >= deadline:
                     return None
-                batch = self._bounded_rpc(self._query_content_transfers, deadline, ids[offset:offset + 100])
-                if batch is None:
+                rows = self._bounded_rpc(self._query_content_transfers, deadline, ids, deadline)
+                if rows is None:
                     return None
-                rows.extend(batch)
+            else:
+                rows = []
+                for offset in range(0, len(ids), 100):
+                    if time.monotonic() >= deadline:
+                        return None
+                    batch = self._bounded_rpc(self._query_content_transfers, deadline, ids[offset:offset + 100])
+                    if batch is None:
+                        return None
+                    rows.extend(batch)
             latest, conflicts, seen_dests = {}, set(), set()
             for row in sorted(rows, key=self._history_order, reverse=True):
                 if time.monotonic() >= deadline:
@@ -12848,6 +12955,10 @@ class QbOptimizerPlus(_PluginBase):
         self._content_targets_by_dest = by_dest
         return affected_ids
 
+    @staticmethod
+    def _root_dir_ready(root):
+        return os.path.isdir(root) and stat.S_ISDIR(os.stat(root).st_mode)
+
     def _content_dest_exists(self, dest, deadline, *, fresh=False):
         if not fresh and dest in self._dest_exists_cache:
             return self._dest_exists_cache[dest]
@@ -12862,15 +12973,16 @@ class QbOptimizerPlus(_PluginBase):
         if time.monotonic() >= end:
             return None
         try:
-            if not self._bounded_rpc(os.path.isdir, end, root):
+            if not self._bounded_rpc(self._root_dir_ready, end, root):
                 return None
-            root_stat = self._bounded_rpc(os.stat, end, root)
-            if not root_stat or not stat.S_ISDIR(root_stat.st_mode):
+            if time.monotonic() >= end:
                 return None
             exists = self._bounded_rpc(os.path.isfile, end, dest)
-            if exists is None or time.monotonic() >= end:
+            if exists is None:
                 return None
             if exists is False:
+                if time.monotonic() >= end:
+                    return None
                 try:
                     info = self._bounded_rpc(os.stat, end, dest)
                 except (FileNotFoundError, NotADirectoryError):
@@ -13086,6 +13198,8 @@ class QbOptimizerPlus(_PluginBase):
         owned = owned if owned is not None else (self.get_data('library_dup_paused') or {}).get(name, {})
         pending = pending if pending is not None else self._pending_hashes()
         retained, keep_paused, released = {}, {}, set()
+        delete_candidates = []
+        self._library_dup_deletes_this_run = getattr(self, '_library_dup_deletes_this_run', 0)
         dirty = False
         now = time.time()
         stopped = removed = 0
@@ -13132,14 +13246,33 @@ class QbOptimizerPlus(_PluginBase):
                         keep_paused[key] = task.added_on
                         stopped += 1
                 elif (self._enable_library_dup_auto_delete and not self._quick_mode
-                      and now - first >= self.LIBRARY_DUP_DELETE_GRACE_SECONDS and self._dup_stopped_empty(task)
-                      and self._delete_torrent(downloader, copy(task), torrents, '【订阅在库防重】',
-                                               record_only=True, library_dup=True, deadline=deadline)):
-                    retained.pop(key)
-                    keep_paused.pop(key, None)
-                    removed += 1
+                      and now - first >= self.LIBRARY_DUP_DELETE_GRACE_SECONDS and self._dup_stopped_empty(task)):
+                    delete_candidates.append((key, task))
             except Exception as error:
                 logger.warning(f'订阅在库防重暂缓处理 {key[:10]} ({type(error).__name__})')
+        if delete_candidates:
+            delete_candidates.sort(key=lambda pair: pair[0])
+            cursors = self.get_data('library_dup_delete_cursor') or {}
+            count = len(delete_candidates)
+            start = cursors.get(name, 0) % count
+            attempted = 0
+            while (attempted < count and self._library_dup_deletes_this_run < self.MAX_LIBRARY_DUP_DELETE_PER_RUN
+                   and time.monotonic() < deadline):
+                key, task = delete_candidates[(start + attempted) % count]
+                attempted += 1
+                self._library_dup_deletes_this_run += 1
+                try:
+                    if self._delete_torrent(downloader, copy(task), torrents, '【订阅在库防重】',
+                                            record_only=True, library_dup=True, deadline=deadline):
+                        retained.pop(key)
+                        keep_paused.pop(key, None)
+                        removed += 1
+                except Exception as error:
+                    logger.warning(f'订阅在库防重暂缓处理 {key[:10]} ({type(error).__name__})')
+            if attempted:
+                cursors[name] = (start + attempted) % count
+                if self.save_data('library_dup_delete_cursor', cursors) is False:
+                    logger.warning('保存订阅在库防重仅删轮询位置失败')
         if dirty:
             self._save_schedule_entries('slow_trial_state')
         spool = self.get_data('spool_paused') or {}
@@ -13205,7 +13338,8 @@ class QbOptimizerPlus(_PluginBase):
                 unknown.add(key)
             elif status == 'GONE':
                 unknown.add(key)
-            elif not single and season not in interesting and key not in persisted and status != 'READY':
+            elif (index >= len(priority) and status != 'READY'
+                  and (self._quick_mode or season not in interesting)):
                 unexpanded[key] = {season}
                 continue
             else:
@@ -13275,7 +13409,10 @@ class QbOptimizerPlus(_PluginBase):
                 eligible[key] = task
             elif key in persisted or owned.get(key) == task.added_on:
                 unknown.add(key)
-        self._cache_mp_sources(list(eligible.values()), deadline=deadline)
+        self._cache_mp_sources(list(eligible.values()), deadline=deadline,
+                               force_hashes=set(eligible) if single else ())
+        prev_keys = self._content_keys
+        prev_unexpanded = self._content_unexpanded_seasons
         checked, keys, selected, packs = {}, {}, {}, {}
         refresh_ids = set()
         for key, task in eligible.items():
@@ -13344,7 +13481,9 @@ class QbOptimizerPlus(_PluginBase):
                 unknown.add(key)
                 continue
             if (incremental and not single and self._content_dup_checked.get(key) == sig
-                    and not any(v[1] in affected_ids for v in versions) and key not in packs):
+                    and key in prev_keys and prev_keys[key] == versions
+                    and (key in prev_unexpanded) == (key in unexpanded)
+                    and not any(v[1] in affected_ids for v in versions)):
                 hit = key in self._library_dup_confirmed
             else:
                 hit = self._content_library_hit(task, targets, deadline, keys=versions)
@@ -13404,10 +13543,13 @@ class QbOptimizerPlus(_PluginBase):
 
     def _content_start_allowed(self, downloader, torrent, deadline):
         key = torrent.hash
+        status, files = self._files_cache.get(key, (None, ()))
+        checked = self._content_pack_checked.get(key)
         if (self._content_dup_checked.get(key) != self._content_session_sig(torrent)
                 or key in self._content_dup_unknown
-                or key in self._content_unexpanded_seasons and self._files_cache.get(key, (None,))[0] == 'READY'
-                and self._content_pack_checked.get(key) != self._file_identity(self._files_cache[key][1])):
+                or key in self._content_unexpanded_seasons and (
+                    status == 'READY' and self._file_identity(files) != checked
+                    or checked is None and self._first_int_attr(torrent, ['size']) > 0)):
             self._refresh_single_content_dup(downloader, torrent, deadline)
         if key in self._content_dup_unknown:
             self._last_start_reason = 'library_dup_unknown'
@@ -13423,11 +13565,12 @@ class QbOptimizerPlus(_PluginBase):
             return time.monotonic() < deadline and not self._is_content_completed(torrent)
         return False
 
-    def _cache_mp_sources(self, torrents, *, deadline=math.inf):
+    def _cache_mp_sources(self, torrents, *, deadline=math.inf, force_hashes=()):
         sessions = {}
         if self._enable_library_dup_guard:
             sessions = {t.hash: self._content_session_sig(t) for t in torrents if t.hash}
-            hashes = [key for key, sig in sessions.items() if self._content_history_sessions.get(key) != sig]
+            hashes = [key for key, sig in sessions.items()
+                      if key in force_hashes or self._content_history_sessions.get(key) != sig]
             for key in hashes:
                 self._content_histories.pop(key, None)
                 self._content_history_sessions.pop(key, None)

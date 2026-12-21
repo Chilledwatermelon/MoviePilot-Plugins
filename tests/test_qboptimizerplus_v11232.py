@@ -460,8 +460,7 @@ class VersionAndCompatibilityTests(ContentCase):
     def test_plugin_and_package_version(self):
         from pathlib import Path
         package = json.loads((Path(__file__).resolve().parents[1] / 'package.v2.json').read_text())
-        self.assertEqual(self.p.plugin_version, '1.12.32')
-        self.assertEqual(package['QbOptimizerPlus']['version'], '1.12.32')
+        self.assertEqual(self.p.plugin_version, package['QbOptimizerPlus']['version'])
         self.assertIn('v1.12.32', package['QbOptimizerPlus']['history'])
 
     def test_content_dup_unknown_isolation_is_used_by_alive_and_defer(self):
