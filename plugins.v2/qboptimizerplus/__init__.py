@@ -120,8 +120,12 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.37"
+    plugin_version = "1.12.38"
     QUICK_CONTENT_TAIL_MAX = 24
+    QUICK_CONTENT_WARM_TTL = 120.0
+    CONTENT_RETRY_SLOTS_PER_ROUND = 4
+    CONTENT_RETRY_QUEUE_CAP = 12
+    UPLOAD_GUARD_STALE_SKIP_SECONDS = 24 * 3600
     LOW_YIELD_MIN_COMMIT_SECONDS = 5.0
     SPOOL_COMPLETING_STALL_SECONDS = 1800
     SPOOL_COMPLETING_STALL_MIN_SAMPLES = 3
@@ -610,6 +614,11 @@ class QbOptimizerPlus(_PluginBase):
         self._cross_downloader_unknown = False
         self._dest_exists_cache = {}
         self._content_targets = {}
+        self._content_target_ts = {}
+        self._last_transfer_target_ts = {}
+        self._guard_temp_targets = None
+        self._quick_warm_reused = set()
+        self._last_global_unknown_causes = []
         self._content_stops = set()
         self._local_content_keys = set()
         self._spool_admit_bytes = math.inf
@@ -4250,15 +4259,15 @@ class QbOptimizerPlus(_PluginBase):
         if (not isinstance(evidence, Mapping) or not evidence.get('media') or evidence.get('moved')
                 or any(evidence.get(k) is not False for k in ('blocked', 'backlog'))
                 or (evidence.get('side_blocked') is not False and not evidence.get('boundary_side_only'))
-                or any(evidence.get(k) for k in ('all_moved', 'receipt_errors', 'skipped', 'unresolved',
-                                                 'guard_paused', 'guard_pause_pending'))):
+                or any(evidence.get(k) for k in ('all_moved', 'receipt_errors', 'skipped', 'stale_skipped',
+                                                 'unresolved', 'guard_paused', 'guard_pause_pending'))):
             return False
         if guard_entry is None:
             guard_entry = (self.get_data('file_upload_guard') or {}).get(self._current_downloader, {}).get(torrent.hash, {})
         return (isinstance(guard_entry, Mapping)
                 and (not guard_entry or guard_entry.get('added_on') == torrent.added_on)
                 and not any(guard_entry.get(k) for k in (
-                    'skipped', 'unresolved', 'receipt_errors', 'guard_paused', 'guard_pause_pending')))
+                    'skipped', 'stale_skipped', 'unresolved', 'receipt_errors', 'guard_paused', 'guard_pause_pending')))
 
     def _zombie_refresh_guard(self, downloader_obj, torrent, files):
         self._receipts_cache = None
@@ -4708,8 +4717,11 @@ class QbOptimizerPlus(_PluginBase):
                 return False
         else:
             history = self._content_histories.get(torrent.hash)
-        version = self._season_pack_version(history, torrent.name)
-        if not version or not record['files']:
+        spec = self._pack_spec(history, torrent.name)
+        if not spec or not record['files']:
+            return False
+        version, expected = spec
+        if expected is not None and not self._expand_season_pack(version, files, expected=expected):
             return False
         current = {str(f.index): f for f in files}
         skipped_keys = set()
@@ -4735,10 +4747,12 @@ class QbOptimizerPlus(_PluginBase):
         result = self._content_transfer_targets({ek[1] for ek in skipped_keys}, deadline)
         if result is None or time.monotonic() >= deadline:
             return False
+        local_ts = dict(getattr(self, '_last_transfer_target_ts', {}))
         targets, destinations = result
         for dest in destinations:
             self._dest_exists_cache.pop(dest, None)
-        return (self._content_library_hit(torrent, targets, deadline, fresh=True, keys=skipped_keys) is True
+        return (self._content_library_hit(torrent, targets, deadline, fresh=True, keys=skipped_keys,
+                                          target_ts=local_ts) is True
                 and time.monotonic() < deadline)
 
     def _zombie_ready(self, task, baseline, files, *, scan_snapshot=None, deadline=math.inf, evidence=None):
@@ -9020,7 +9034,10 @@ class QbOptimizerPlus(_PluginBase):
         selected = set(entry.setdefault('initial_selected', sorted(wanted | skipped))) | skipped | wanted
         previous = entry.get('states', {})
         unresolved = set(entry.get('unresolved', []))
+        prior_unresolved = set(unresolved)
         reasons = dict(entry.get('unresolved_reasons', {}))
+        unresolved_since = dict(entry.get('unresolved_since', {}))
+        stale_skipped = set(entry.get('stale_skipped', []))
         prior_moved = dict(entry.get('prior_moved', {}))
         confirmed = dict(entry.get('confirmed_files', {}))
         receipt_errors = []
@@ -9028,6 +9045,8 @@ class QbOptimizerPlus(_PluginBase):
         states, missing, moved, partial, present = {}, set(), set(), set(), set()
         diskless, exact, live_cache = {}, set(), set()
         library = set()
+        has_transfer_evidence = set()
+        all_media_count = sum(1 for file in files if file.name.lower().endswith(self.MEDIA_EXTS))
         media = {file.index for file in files if file.index in selected and file.name.lower().endswith(self.MEDIA_EXTS)}
         blocked = backlog = side_blocked = history_unavailable = False
         boundary_side = False
@@ -9128,12 +9147,40 @@ class QbOptimizerPlus(_PluginBase):
                             library.add(index)
                 elif not history_unavailable:
                     prior_moved.pop(str(index), None)
+                if (index in media and not exists and not read_only and not matching
+                        and not completed_full and not history_unavailable and evidence == 'UNKNOWN'
+                        and getattr(self, '_enable_library_dup_guard', False)):
+                    hist = getattr(self, '_content_histories', {}).get(torrent_hash)
+                    if (hist is not None
+                            and getattr(self, '_content_history_sessions', {}).get(torrent_hash) == self._content_session_sig(torrent)
+                            and self._auto_content_source(torrent, hist)):
+                        spec = self._pack_spec(hist, torrent.name)
+                        if spec:
+                            file_keys = self._parse_season_pack_media_file(file.name, spec[0])
+                        elif all_media_count == 1:
+                            t_keys = self._content_version_keys(hist, torrent.name, allow_metainfo=False)
+                            f_keys = self._content_version_keys(hist, Path(file.name).name, allow_metainfo=False)
+                            file_keys = t_keys if (t_keys and f_keys and t_keys == f_keys) else None
+                        else:
+                            file_keys = None
+                        if file_keys:
+                            temp_bundle = getattr(self, '_guard_temp_targets', None)
+                            if temp_bundle is not None:
+                                g_targets, g_ts = temp_bundle
+                            else:
+                                g_targets = getattr(self, '_content_targets', None)
+                                g_ts = getattr(self, '_content_target_ts', None)
+                            dl = min(getattr(self, '_round_deadline', math.inf), time.monotonic() + 2.0)
+                            if self._guard_library_file_confirmed(torrent, file, file_keys, g_targets, g_ts, dl):
+                                evidence = 'CONFIRMED'
+                                library.add(index)
                 if completed_full and index in media and not exists:
-                    if not matching and evidence == 'UNKNOWN':
-                        missing_history = True
-                        self._completed_diagnostic(torrent, 'missing_transfer_history')
-                    if evidence == 'UPLOAD_PENDING':
-                        self._completed_diagnostic(torrent, 'receipt_pending')
+                    if not (index in stale_skipped and file.priority == 0 and not matching and str(index) not in prior_moved):
+                        if not matching and evidence == 'UNKNOWN':
+                            missing_history = True
+                            self._completed_diagnostic(torrent, 'missing_transfer_history')
+                        if evidence == 'UPLOAD_PENDING':
+                            self._completed_diagnostic(torrent, 'receipt_pending')
                 states[str(index)] = 'LOCAL_PRESENT' if exists and evidence == 'CONFIRMED' else evidence
                 if details.get('receipt_error'):
                     receipt_errors.append(index)
@@ -9155,6 +9202,8 @@ class QbOptimizerPlus(_PluginBase):
                     if exists:
                         unresolved.discard(index)
                         reasons.pop(str(index), None)
+                        unresolved_since.pop(str(index), None)
+                        stale_skipped.discard(index)
                         continue
                     if evidence == 'CONFIRMED':
                         if matching:
@@ -9176,8 +9225,22 @@ class QbOptimizerPlus(_PluginBase):
                         moved.add(index)
                         unresolved.discard(index)
                         reasons.pop(str(index), None)
+                        unresolved_since.pop(str(index), None)
+                        stale_skipped.discard(index)
                         continue
                     key = str(index)
+                    if matching or key in prior_moved:
+                        has_transfer_evidence.add(index)
+                    if index in stale_skipped:
+                        if (file.priority == 0 and not history_unavailable
+                                and index not in partial and not matching and key not in prior_moved
+                                and evidence == 'UNKNOWN'
+                                and str(getattr(torrent, 'state', '')).lower() != 'missingfiles'):
+                            unresolved.discard(index)
+                            reasons.pop(key, None)
+                            unresolved_since.pop(key, None)
+                            continue
+                        stale_skipped.discard(index)
                     reason = reasons.get(key)
                     boundary_overlap = (
                         file.priority == 0 and not completed_full and not history_unavailable
@@ -9197,6 +9260,7 @@ class QbOptimizerPlus(_PluginBase):
                         reason = None
                         unresolved.discard(index)
                         reasons.pop(key, None)
+                        unresolved_since.pop(key, None)
                     elif file.progress > 0 or completed_full:
                         reason = 'progress'
                     elif index in skipped:
@@ -9206,10 +9270,18 @@ class QbOptimizerPlus(_PluginBase):
                     elif (matching or key in prior_moved or evidence != 'UNKNOWN'
                           or previous.get(key) in ('CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')):
                         reason = 'transfer_evidence'
-                    elif index in unresolved and not reason:
-                        # 旧版把部分完成的整包时间戳误当成每一集都下载过。
-                        if completion_hint and not completed_full and file.progress == 0 and not history_unavailable:
+                    elif index in unresolved and reason in (None, 'legacy'):
+                        # 零进度、无任何本地/整理证据的旧 legacy 标记安全自愈，避免永久锁死。
+                        if (not completed_full and not history_unavailable
+                                and self._valid_file_evidence(file) and file.progress == 0
+                                and index not in partial and index not in skipped
+                                and not matching and key not in prior_moved and evidence == 'UNKNOWN'
+                                and str(getattr(torrent, 'state', '')).lower() != 'missingfiles'
+                                and previous.get(key) not in ('LOCAL_PRESENT', 'CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')):
+                            reason = None
                             unresolved.discard(index)
+                            reasons.pop(key, None)
+                            unresolved_since.pop(key, None)
                         elif not history_unavailable:
                             reason = 'legacy'
                         else:
@@ -9217,6 +9289,9 @@ class QbOptimizerPlus(_PluginBase):
                     if reason:
                         reasons[key] = reason
                         unresolved.add(index)
+                        if key not in unresolved_since or not self._valid_epoch(unresolved_since.get(key)):
+                            seed_ts = entry.get('guard_paused_at') if index in prior_unresolved else None
+                            unresolved_since[key] = float(seed_ts) if self._valid_epoch(seed_ts) else time.time()
                         blocked = True
                 elif (file.name.lower().endswith(self.SUB_EXTS) and not exists and not completed_full
                       and not completion_hint and not history_unavailable and not matching and evidence == 'UNKNOWN'
@@ -9248,6 +9323,7 @@ class QbOptimizerPlus(_PluginBase):
                 if entry.get('clean_transfer_identity') == identity and torrent_hash not in self._clean_evidence_seen:
                     unresolved.clear()
                     reasons.clear()
+                    unresolved_since.clear()
                     blocked = False
                     entry.pop('clean_transfer_identity', None)
                 else:
@@ -9266,7 +9342,8 @@ class QbOptimizerPlus(_PluginBase):
         side_blocked |= boundary_side
         ev_record = dict(added_on=getattr(torrent, 'added_on', None), blocked=blocked, moved=moved, media=media,
                          missing=missing, library=library, exact=exact, live_cache=live_cache,
-                         partial=partial, backlog=backlog, side_blocked=side_blocked)
+                         partial=partial, backlog=backlog, side_blocked=side_blocked,
+                         stale_skipped=set(stale_skipped), transfer_evidence=has_transfer_evidence)
         if boundary_side_only:
             ev_record['boundary_side_only'] = True
         if read_only:
@@ -9283,9 +9360,18 @@ class QbOptimizerPlus(_PluginBase):
         else:
             for field in ('recheck_stamp', 'recheck_count', 'recheck_backoff_until'):
                 entry.pop(field, None)
+        unresolved_since = {k: v for k, v in unresolved_since.items() if k.isdigit() and int(k) in unresolved}
         entry.update(confirmed_files=confirmed, side_blocked=side_blocked, receipt_errors=receipt_errors,
                      added_on=getattr(torrent, 'added_on', 0), states=states, skipped=sorted(skipped),
                      unresolved=sorted(unresolved), unresolved_reasons=reasons, prior_moved=prior_moved)
+        if unresolved_since:
+            entry['unresolved_since'] = unresolved_since
+        else:
+            entry.pop('unresolved_since', None)
+        if stale_skipped:
+            entry['stale_skipped'] = sorted(stale_skipped)
+        else:
+            entry.pop('stale_skipped', None)
         if not self._pending_only(entry):
             entry.pop('pending_since', None)
         if side_blocked:
@@ -9333,7 +9419,7 @@ class QbOptimizerPlus(_PluginBase):
             entry.pop('alerted', None)
         if table.get(torrent_hash) != entry:
             critical = any(table.get(torrent_hash, {}).get(field, []) != entry.get(field, [])
-                           for field in ('guard_paused', 'guard_pause_pending', 'skipped', 'guard_pause_added_on'))
+                           for field in ('guard_paused', 'guard_pause_pending', 'skipped', 'stale_skipped', 'guard_pause_added_on'))
             table[torrent_hash] = entry
             self._guard_dirty = True
             if critical:
@@ -9427,6 +9513,79 @@ class QbOptimizerPlus(_PluginBase):
         for key in ('guard_paused', 'guard_pause_pending', 'guard_paused_at', 'guard_pause_added_on', 'guard_pause_previous_state'):
             entry.pop(key, None)
 
+    def _guard_library_file_confirmed(self, torrent, file, file_keys, targets, target_ts, deadline):
+        if not file_keys or not targets:
+            return False
+        if not self._enable_spool_guard:
+            return self._content_library_hit(torrent, targets, deadline, keys=file_keys,
+                                             include_self=True, target_ts=target_ts) is True
+        for key in file_keys:
+            for dest, owner in targets.get(key, ()):
+                if self._content_dest_exists(dest, deadline) is not True:
+                    continue
+                row_ts = (target_ts or {}).get((dest, owner))
+                if not self._valid_epoch(row_ts):
+                    continue
+                try:
+                    dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
+                except Exception:
+                    dest_size = None
+                if not dest_size or dest_size <= 0:
+                    continue
+                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                if self._receipt_state(rec, dest_size) == 'CONFIRMED':
+                    break
+            else:
+                return False
+        return True
+
+    def _skip_stale_guard_files_verified(self, downloader_obj, torrent, stale_indexes, *, deadline=math.inf):
+        key = torrent.hash
+        stale_indexes = sorted(set(stale_indexes))
+        if not stale_indexes or time.monotonic() >= deadline:
+            return False
+        try:
+            original = self._file_identity(self._get_torrent_files(downloader_obj, key))
+            if time.monotonic() >= deadline:
+                return False
+            files = self._get_torrent_files(downloader_obj, key, force_refresh=True)
+            if self._paused_files_evidence_invalid(key) or time.monotonic() >= deadline:
+                return False
+            if not set(stale_indexes) <= original.keys() or self._file_identity(files) != original:
+                raise ValueError('超期失踪文件身份或选择已变化')
+            to_skip = sorted(f.index for f in files if f.index in stale_indexes and f.priority)
+            if to_skip:
+                live = self._session(downloader_obj.qbc, key)
+                if (time.monotonic() >= deadline or not live or not live.added_on
+                        or live.added_on != getattr(torrent, 'added_on', None)
+                        or self._session_paths(live) != self._session_paths(torrent)
+                        or live.name != torrent.name or not self._unfinished_pause(live)
+                        or self._file_identity(self._get_torrent_files(downloader_obj, key, force_refresh=True)) != original):
+                    raise ValueError('跳过超期失踪文件前会话已变化')
+                self._invalidate_transfer_records(key)
+                if downloader_obj.qbc.torrents_file_priority(torrent_hash=key, file_ids=to_skip, priority=0) is False:
+                    raise RuntimeError('qB 未接受超期失踪文件优先级调整')
+                for index in to_skip:
+                    fname, fsize, _ = original[index]
+                    original[index] = (fname, fsize, False)
+                files = self._get_torrent_files(downloader_obj, key, force_refresh=True)
+                if self._file_identity(files) != original or time.monotonic() >= deadline:
+                    raise ValueError('超期失踪文件跳过回读不一致')
+            entry = self._schedule_entries('file_upload_guard').get(key)
+            if not isinstance(entry, dict) or entry.get('added_on') != getattr(torrent, 'added_on', None):
+                raise ValueError('上传保护条目已失效')
+            merged = sorted(set(entry.get('stale_skipped', [])) | set(stale_indexes))
+            if merged != entry.get('stale_skipped', []):
+                entry['stale_skipped'] = merged
+                self._save_guard_ownership(key)
+            return True
+        except Exception as error:
+            self._protected_hashes.add(key)
+            logger.warning(f'跳过超期失踪文件失败 {torrent.name}: {error}')
+            return False
+        finally:
+            self._occupied_cache.pop(key, None)
+
     def _recheck_upload_guard_paused(self, downloader_obj, torrents):
         entries = self._schedule_entries('file_upload_guard')
         pending = self._pending_hashes()
@@ -9449,7 +9608,72 @@ class QbOptimizerPlus(_PluginBase):
                     self._confirm_escaped_pause(torrent)
                     if pending_pause:
                         self._record_confirmed_pauses({key: torrent.added_on}, now)
-                    if self._upload_blocked(downloader_obj, torrent, refresh=True):
+                    was_protected = key in self._protected_hashes
+                    blocked_now = self._upload_blocked(downloader_obj, torrent, refresh=True)
+                    if blocked_now and not was_protected and getattr(self, '_enable_library_dup_guard', False) and time.monotonic() < self._round_deadline:
+                        loaded = False
+                        sig = self._content_session_sig(torrent)
+                        if getattr(self, '_content_history_sessions', {}).get(key) != sig:
+                            self._cache_mp_sources([torrent], deadline=min(self._round_deadline, time.monotonic() + 2.0))
+                            loaded = getattr(self, '_content_history_sessions', {}).get(key) == sig
+                        hist = getattr(self, '_content_histories', {}).get(key)
+                        tmdb = (self._strict_nonneg_int(self._field(hist, 'tmdbid'))
+                                if hist is not None and self._auto_content_source(torrent, hist) else None)
+                        temp_bundle = None
+                        if tmdb and tmdb not in self._content_targets_ids and time.monotonic() < self._round_deadline:
+                            res = self._content_transfer_targets({tmdb}, min(self._round_deadline, time.monotonic() + 3.0))
+                            if res is not None:
+                                temp_bundle = (res[0], dict(getattr(self, '_last_transfer_target_ts', {})))
+                                loaded = True
+                        if loaded:
+                            self._protected_hashes.discard(key)
+                            self._guard_temp_targets = temp_bundle
+                            try:
+                                blocked_now = self._upload_blocked(downloader_obj, torrent, refresh=True)
+                            finally:
+                                self._guard_temp_targets = None
+                    if blocked_now and not was_protected:
+                        latest = entries.get(key, {})
+                        guard_cur = self._evidence_cache.get(key, {})
+                        unresolved_set = set(latest.get('unresolved') or ())
+                        states_cur = latest.get('states') or {}
+                        reasons_cur = latest.get('unresolved_reasons') or {}
+                        u_since = latest.get('unresolved_since') or {}
+                        prior_stale = set(latest.get('stale_skipped') or ())
+                        prior_skipped = set(latest.get('skipped') or ())
+                        media_cur = set(guard_cur.get('media') or ())
+                        moved_cur = set(guard_cur.get('moved') or ())
+                        missing_cur = set(guard_cur.get('missing') or ())
+                        partial_cur = set(guard_cur.get('partial') or ())
+                        ev_transfer = set(guard_cur.get('transfer_evidence') or ())
+                        status_f, files_f = self._files_cache.get(key, (None, ()))
+                        active_selected_media = (
+                            {f.index for f in files_f
+                             if f.name.lower().endswith(self.MEDIA_EXTS)
+                             and getattr(f, 'priority', 0) > 0
+                             and self._valid_file_evidence(f) and f.progress < 1.0}
+                            if status_f == 'READY' and files_f else set()
+                        )
+                        healthy_rem = active_selected_media - moved_cur - prior_stale - prior_skipped - unresolved_set
+                        if (not self._is_progress_complete(torrent)
+                                and not guard_cur.get('backlog') and not guard_cur.get('side_blocked')
+                                and not latest.get('receipt_errors')
+                                and unresolved_set and unresolved_set <= media_cur and len(healthy_rem) >= 1
+                                and all(states_cur.get(str(idx)) == 'UNKNOWN'
+                                        and reasons_cur.get(str(idx)) == 'progress'
+                                        and idx not in ev_transfer
+                                        and idx in missing_cur and idx not in partial_cur
+                                        and self._valid_epoch(u_since.get(str(idx)))
+                                        and now - float(u_since[str(idx)]) >= self.UPLOAD_GUARD_STALE_SKIP_SECONDS
+                                        for idx in unresolved_set)):
+                            if self._skip_stale_guard_files_verified(
+                                    downloader_obj, torrent, unresolved_set, deadline=self._round_deadline):
+                                logger.info(
+                                    f'【上传保护自愈】跳过超 24h 失踪未知文件 {sorted(unresolved_set)}，'
+                                    f'放行其余 {len(healthy_rem)} 个文件: {torrent.name}')
+                                self._protected_hashes.discard(key)
+                                blocked_now = self._upload_blocked(downloader_obj, torrent, refresh=True)
+                    if blocked_now:
                         if pending_pause:
                             latest = entries.get(key, {})
                             if latest.get('guard_pause_added_on') == torrent.added_on:
@@ -13394,6 +13618,28 @@ class QbOptimizerPlus(_PluginBase):
         versions = self._content_version_keys(fields, title, allow_metainfo=False)
         return next(iter(versions))[:-1] if len(versions) == 1 else None
 
+    def _segmented_pack_spec(self, row, name):
+        if self._audit_media_type(self._field(row, 'type')) != MediaType.TV.value:
+            return None
+        if self._season_pack_version(row, name):
+            return None
+        versions = self._content_version_keys(row, name, allow_metainfo=False)
+        if len(versions) < 2:
+            return None
+        tv_versions = [v for v in versions if self._valid_version_key(v) and v[0] == 'tv']
+        if len(tv_versions) != len(versions):
+            return None
+        prefixes = {v[:-1] for v in tv_versions}
+        if len(prefixes) != 1:
+            return None
+        return next(iter(prefixes)), frozenset(tv_versions)
+
+    def _pack_spec(self, row, name):
+        version = self._season_pack_version(row, name)
+        if version:
+            return version, None
+        return self._segmented_pack_spec(row, name)
+
     _PACK_EPISODE = re.compile(
         r'(?i)(?<![a-z0-9])S0*(\d{1,3})[ ._-]*(E\d{1,4}(?:(?:\s*[-~]\s*E?|\s*E)\d{1,4})*)'
         r'(?:v\d{1,2})?(?![a-z0-9])')
@@ -13476,7 +13722,7 @@ class QbOptimizerPlus(_PluginBase):
             previous = end
         return {('tv', tmdb, resolution, effect, effective_part, season, ep) for ep in episodes}
 
-    def _expand_season_pack(self, version, files):
+    def _expand_season_pack(self, version, files, *, expected=None):
         all_keys, selected = set(), set()
         for file in files:
             if not getattr(file, 'identity_known', False):
@@ -13489,7 +13735,9 @@ class QbOptimizerPlus(_PluginBase):
             all_keys.update(keys)
             if file.priority > 0:
                 selected.update(keys)
-        return (all_keys, selected) if all_keys else None
+        if not all_keys or (expected is not None and all_keys != expected):
+            return None
+        return all_keys, selected
 
     @staticmethod
     def _tv_seasons(keys):
@@ -13586,13 +13834,17 @@ class QbOptimizerPlus(_PluginBase):
                 or status != 'READY' or not files or not all(getattr(f, 'identity_known', False) for f in files)
                 or self._file_identity(files) != self._content_pack_checked[key]):
             return remaining, seasons
-        version = self._season_pack_version(self._content_histories.get(key), torrent.name)
-        if not version:
+        spec = self._pack_spec(self._content_histories.get(key), torrent.name)
+        if not spec:
+            return remaining, seasons
+        version, expected = spec
+        if expected is not None and not self._expand_season_pack(version, files, expected=expected):
             return remaining, seasons
 
         def covered(episode):
             for dest, owner in self._content_targets.get(episode, ()):
-                if (owner != key.lower() or owner in self._other_verified_released.get(episode, ())) and (
+                if (owner != key.lower() or owner in self._other_verified_released.get(episode, ())
+                        or self._same_hash_target_prior(torrent, dest, owner)) and (
                         self._dest_exists_cache.get(dest) is True):
                     return True
             return self._key_blocked_by_sibling(torrent, episode)
@@ -14029,6 +14281,7 @@ class QbOptimizerPlus(_PluginBase):
         return verified
 
     def _content_transfer_targets(self, ids, deadline):
+        self._last_transfer_target_ts = {}
         if not ids:
             return {}, set()
         ids = sorted(ids)
@@ -14090,13 +14343,20 @@ class QbOptimizerPlus(_PluginBase):
                 if self._field(row, 'status') in (True, 1):
                     latest_success.setdefault(raw_dest, (row, keys))
             targets = defaultdict(list)
+            ts_updates = {}
             for dest, (row, keys) in latest_success.items():
                 if dest in conflicts:
                     continue
                 owner = str(self._field(row, 'download_hash') or '').lower()
+                row_ts = self._record_ts(row)
+                if self._valid_epoch(row_ts):
+                    ts_updates[(dest, owner)] = row_ts
                 for key in keys:
                     targets[key].append((dest, owner))
-            return (targets, seen_dests) if time.monotonic() < deadline else None
+            if time.monotonic() < deadline:
+                self._last_transfer_target_ts = ts_updates
+                return targets, seen_dests
+            return None
         except Exception as error:
             logger.warning(f'订阅在库证据不可用 ({type(error).__name__})')
             return None
@@ -14133,6 +14393,21 @@ class QbOptimizerPlus(_PluginBase):
         self._content_targets = targets
         self._content_targets_by_tmdb = by_tmdb
         self._content_targets_by_dest = by_dest
+        ts_map = self.__dict__.setdefault('_content_target_ts', {})
+        if not incremental:
+            ts_map.clear()
+        else:
+            for pair in list(ts_map):
+                if pair[0] in affected:
+                    ts_map.pop(pair, None)
+        last_ts = getattr(self, '_last_transfer_target_ts', None) or {}
+        valid_pairs = {(dest, owner) for rows in targets.values() for dest, owner in rows}
+        for pair in list(ts_map):
+            if pair not in valid_pairs:
+                ts_map.pop(pair, None)
+        for pair, row_ts in last_ts.items():
+            if pair in valid_pairs and self._valid_epoch(row_ts):
+                ts_map[pair] = row_ts
         return affected_ids
 
     @staticmethod
@@ -14177,7 +14452,21 @@ class QbOptimizerPlus(_PluginBase):
         self._dest_exists_cache[dest] = bool(exists)
         return bool(exists)
 
-    def _content_library_hit(self, torrent, targets, deadline, *, fresh=False, keys=None, include_self=False):
+    def _same_hash_target_prior(self, torrent, dest, owner, target_ts=None):
+        if not owner or owner != str(getattr(torrent, 'hash', '') or '').lower():
+            return False
+        if not self._valid_epoch(getattr(torrent, 'added_on', None)):
+            return False
+        ts_map = getattr(self, '_content_target_ts', None) if target_ts is None else target_ts
+        if not ts_map:
+            return False
+        row_ts = ts_map.get((dest, owner))
+        if not self._valid_epoch(row_ts):
+            return False
+        return row_ts < self._transfer_cutoff(torrent)
+
+    def _content_library_hit(self, torrent, targets, deadline, *, fresh=False, keys=None,
+                             include_self=False, target_ts=None):
         if keys is None:
             keys = self._content_keys.get(torrent.hash)
         if not keys:
@@ -14187,7 +14476,8 @@ class QbOptimizerPlus(_PluginBase):
             missing = True
             for dest, owner in targets.get(key, ()):
                 if (not include_self and owner == torrent.hash.lower()
-                        and owner not in self._other_verified_released.get(key, ())):
+                        and owner not in self._other_verified_released.get(key, ())
+                        and not self._same_hash_target_prior(torrent, dest, owner, target_ts=target_ts)):
                     continue
                 exists = self._content_dest_exists(dest, deadline, fresh=fresh)
                 if exists is True:
@@ -14313,8 +14603,8 @@ class QbOptimizerPlus(_PluginBase):
                     return None
                 if source != 'confirmed_auto':
                     continue
-                version = self._season_pack_version(history, task.name)
-                if not version:
+                spec = self._pack_spec(history, task.name)
+                if not spec:
                     versions = self._content_version_keys(history, task.name)
                     if not versions:
                         tmdb = self._strict_nonneg_int(self._field(history, 'tmdbid'))
@@ -14323,17 +14613,25 @@ class QbOptimizerPlus(_PluginBase):
                         unknown.add(tmdb)
                     keys.update(versions)
                     continue
+                version, expected = spec
                 files = self._bounded_rpc(self._read_remote_torrent_files, deadline, downloader.qbc, key)
                 if files is None or any(not getattr(f, 'identity_known', False)
                                         or not self._valid_file_evidence(f) for f in files):
+                    if expected is not None:
+                        keys.update(expected)
+                        continue
                     return None
-                expanded = self._expand_season_pack(version, files)
+                expanded = self._expand_season_pack(version, files, expected=expected)
                 if not expanded:
-                    seasons.add((version[1], version[2], version[3], version[5]))
+                    if expected is not None:
+                        keys.update(expected)
+                    else:
+                        seasons.add((version[1], version[2], version[3], version[5]))
                 elif task.state.lower() in self.CONTENT_ACTIVE_STATES:
                     keys.update(expanded[1])
                 else:
-                    keys.update(self._paused_pack_held_keys(task, version, expanded[1], files, fresh_files_ok=True))
+                    keys.update(self._paused_pack_held_keys(task, version, expanded[1], files,
+                                                            fresh_files_ok=True, expected=expected))
             self._last_probe_unknown_tmdbs[name] = unknown
             return (keys, seasons) if time.monotonic() < deadline else None
         except Exception:
@@ -14464,7 +14762,10 @@ class QbOptimizerPlus(_PluginBase):
                 or state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys)):
             return False
         result = self._content_transfer_targets({k[1] for k in keys}, deadline)
-        if result is None or self._content_library_hit(torrent, result[0], deadline, fresh=True, keys=keys) is not True:
+        local_ts = dict(getattr(self, '_last_transfer_target_ts', {}))
+        if (result is None
+                or self._content_library_hit(torrent, result[0], deadline, fresh=True, keys=keys,
+                                             target_ts=local_ts) is not True):
             return False
         if not zero_files() or time.monotonic() >= deadline:
             return False
@@ -14582,13 +14883,13 @@ class QbOptimizerPlus(_PluginBase):
         if self._library_dup_hashes:
             logger.info(f'【订阅在库防重】{name} 命中 {len(self._library_dup_confirmed)}，暂停 {stopped}，仅删记录 {removed}')
 
-    def _paused_pack_held_keys(self, task, version, selected_keys, files, *, fresh_files_ok):
+    def _paused_pack_held_keys(self, task, version, selected_keys, files, *, fresh_files_ok, expected=None):
         selected = set(selected_keys)
         if (not fresh_files_ok or not files or not isinstance(version, (list, tuple))
                 or len(version) != 6 or not self._valid_version_key((*version, 1))
                 or any(not getattr(f, 'identity_known', False) or not self._valid_file_evidence(f) for f in files)):
             return selected
-        expanded = self._expand_season_pack(version, files)
+        expanded = self._expand_season_pack(version, files, expected=expected)
         if not expanded or expanded[1] != selected:
             return selected
         held = set()
@@ -14620,9 +14921,10 @@ class QbOptimizerPlus(_PluginBase):
             return
         self._remove_content_holder(key)
         if self._content_holder_eligible(torrent) and self._potential_content_holder(self._current_downloader, torrent):
-            version = self._season_pack_version(self._content_histories.get(key), torrent.name)
+            spec = self._pack_spec(self._content_histories.get(key), torrent.name)
+            version, expected = spec if spec else (None, None)
             held = self._paused_pack_held_keys(torrent, version, self._content_selected_keys.get(key, ()), files,
-                                              fresh_files_ok=self._pack_files_are_fresh(key, files))
+                                              fresh_files_ok=self._pack_files_are_fresh(key, files), expected=expected)
             if held:
                 self._set_content_holder(key, held, (), self._content_holder_rank(torrent, active_or_started=False), False)
         self._sync_content_compat_views()
@@ -14728,6 +15030,123 @@ class QbOptimizerPlus(_PluginBase):
             if self.save_data('season_pack_fetch_cursor', cursors) is False:
                 logger.warning('保存整季文件轮询位置失败')
         return expanded, unexpanded, unknown
+
+    def _expand_segmented_packs(self, downloader, tasks, seg_packs, keys_map, selected_map, targets,
+                                other_keys, other_seasons, reservations, active_res, persisted, deadline, *,
+                                queue_deadline=None, single=False, unknown=None):
+        if not seg_packs:
+            return
+        name = self._current_downloader
+        skipped_bucket = (self._content_owner_table('content_pack_skipped_files') or {}).get(name, {})
+        ep_counts = Counter()
+        for versions in selected_map.values():
+            ep_counts.update(versions)
+        ordered = []
+        for key, (version, expected) in seg_packs.items():
+            task = tasks.get(key)
+            if task is None or (unknown is not None and key in unknown):
+                continue
+            active = task.state.lower() in self.CONTENT_ACTIVE_STATES
+            paused_partial = self._unfinished_pause(task) and self._in_flight_partial(task)
+            has_skip_rec = key in skipped_bucket
+            has_file_res = key in active_res and reservations.get(key, {}).get('sig', [None] * 5)[4] is not None
+            is_priority = active or paused_partial or has_skip_rec or has_file_res or key in persisted or single
+            season = (version[1], version[2], version[3], version[5])
+            has_overlap = (season in other_seasons
+                           or any(ep in targets or ep in other_keys or ep_counts[ep] >= 2 for ep in expected))
+            if not is_priority and not has_overlap:
+                continue
+            ordered.append((0 if active else (1 if is_priority else 2), key, version, expected, is_priority, has_skip_rec, active, paused_partial))
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        for _, key, version, expected, is_priority, has_skip_rec, active, paused_partial in ordered:
+            task = tasks[key]
+            item_dl = deadline if (active or single or queue_deadline is None) else queue_deadline
+            status, files = self._files_cache.get(key, (None, ()))
+            if (status == 'READY' and not single and not self._quick_mode
+                    and key not in active_res and key not in self._started_content_keys
+                    and key not in self._started_unexpanded_seasons and paused_partial
+                    and not self._pack_files_are_fresh(key, files)):
+                if time.monotonic() < item_dl:
+                    fresh_status, fresh_files = self._pack_files(downloader, task, item_dl, force_refresh=True)
+                    if fresh_status == 'READY':
+                        status, files = fresh_status, fresh_files
+                    else:
+                        if unknown is not None:
+                            unknown.add(key)
+                        continue
+            if status != 'READY':
+                if self._quick_mode and not is_priority:
+                    continue
+                if time.monotonic() >= item_dl:
+                    if has_skip_rec and unknown is not None:
+                        unknown.add(key)
+                    continue
+                status, files = self._pack_files(downloader, task, item_dl)
+            if status == 'READY':
+                cur_sig = self._content_session_sig(task)
+                prev_hs = self._content_history_sessions.get(key)
+                if prev_hs is not None and prev_hs[:4] == cur_sig[:4]:
+                    self._content_history_sessions[key] = cur_sig
+                if any(not getattr(f, 'identity_known', False) for f in files):
+                    if has_skip_rec and unknown is not None:
+                        unknown.add(key)
+                    continue
+                res = self._expand_season_pack(version, files, expected=expected)
+                if res:
+                    self._content_pack_checked[key] = self._file_identity(files)
+                    keys_map[key], selected_map[key] = res
+            elif has_skip_rec and unknown is not None:
+                unknown.add(key)
+
+    def _save_quick_content_warm_cache(self, name):
+        cache = self.__dict__.setdefault('_quick_content_warm_cache', {})
+        if self._local_content_unknown or self._pending_full_library_refresh or not self._content_targets_ids:
+            cache.pop(name, None)
+            return
+        dirty_tmdbs = set(self._local_unknown_tmdbs) | set(self._pending_release_refresh_tmdbs)
+        clean_ids = set(self._content_targets_ids) - dirty_tmdbs
+        if not clean_ids:
+            cache.pop(name, None)
+            return
+        dirty_keys = set()
+        if dirty_tmdbs:
+            for k in self._content_dup_checked.keys() | self._library_dup_confirmed:
+                k_tmdbs = ({v[1] for v in self._content_keys.get(k, ())}
+                           | {s[0] for s in self._content_unexpanded_seasons.get(k, ())})
+                if k_tmdbs & dirty_tmdbs:
+                    dirty_keys.add(k)
+        cache[name] = {
+            'ts': time.monotonic(),
+            'targets': {k: list(v) for k, v in self._content_targets.items() if k[1] not in dirty_tmdbs},
+            'targets_ids': clean_ids,
+            'target_ts': dict(getattr(self, '_content_target_ts', {})),
+            'by_tmdb': {k: set(v) for k, v in self._content_targets_by_tmdb.items() if k not in dirty_tmdbs},
+            'by_dest': {k: set(v) for k, v in self._content_targets_by_dest.items()},
+            'dest_exists': dict(self._dest_exists_cache),
+            'dup_checked': {k: v for k, v in self._content_dup_checked.items() if k not in dirty_keys},
+            'keys': {k: set(v) for k, v in self._content_keys.items() if k not in dirty_keys},
+            'selected': {k: set(v) for k, v in self._content_selected_keys.items() if k not in dirty_keys},
+            'unexpanded': {k: set(v) for k, v in self._content_unexpanded_seasons.items() if k not in dirty_keys},
+            'confirmed': set(self._library_dup_confirmed) - dirty_keys,
+        }
+
+    def _hydrate_quick_content_warm_cache(self, name):
+        if self._content_targets_ids or self._pending_full_library_refresh:
+            return
+        warm = getattr(self, '_quick_content_warm_cache', {}).get(name)
+        if not warm or not (0 <= time.monotonic() - warm['ts'] <= self.QUICK_CONTENT_WARM_TTL):
+            return
+        self._content_targets = {k: list(v) for k, v in warm['targets'].items()}
+        self._content_targets_ids = set(warm['targets_ids'])
+        self._content_target_ts = dict(warm['target_ts'])
+        self._content_targets_by_tmdb = defaultdict(set, {k: set(v) for k, v in warm['by_tmdb'].items()})
+        self._content_targets_by_dest = defaultdict(set, {k: set(v) for k, v in warm['by_dest'].items()})
+        self._dest_exists_cache = dict(warm['dest_exists'])
+        self._content_dup_checked = dict(warm['dup_checked'])
+        self._content_keys = {k: set(v) for k, v in warm['keys'].items()}
+        self._content_selected_keys = {k: set(v) for k, v in warm['selected'].items()}
+        self._content_unexpanded_seasons = {k: set(v) for k, v in warm['unexpanded'].items()}
+        self._library_dup_confirmed = set(warm['confirmed'])
 
     def _prepare_content_dup_guard(self, downloader_obj, torrents, *, incremental=False, deadline=math.inf):
         self._guard_invalid_progress(torrents)
@@ -14970,8 +15389,8 @@ class QbOptimizerPlus(_PluginBase):
         self._files_cache[key] = 'READY', files
         if not self._pack_files_are_fresh(key, files):
             self._pack_files_fresh_epoch.pop(key, None)
-        version = self._season_pack_version(self._content_histories.get(key), torrent.name)
-        expanded = self._expand_season_pack(version, files) if version else None
+        spec = self._pack_spec(self._content_histories.get(key), torrent.name)
+        expanded = self._expand_season_pack(spec[0], files, expected=spec[1]) if spec else None
         if not expanded:
             return self._protect_content_pack(key)
         self._content_keys[key], selected = expanded
@@ -15174,19 +15593,52 @@ class QbOptimizerPlus(_PluginBase):
             self._last_start_reason = 'priority'
         return False
 
+    def _sync_segmented_pack_selection(self, key, task, history, selected_map):
+        spec = self._segmented_pack_spec(history, task.name)
+        if not spec:
+            return
+        status, files = self._files_cache.get(key, (None, ()))
+        if status != 'READY' or not files or not all(getattr(f, 'identity_known', False) for f in files):
+            return
+        expanded = self._expand_season_pack(spec[0], files, expected=spec[1])
+        if expanded:
+            selected_map[key] = expanded[1]
+            self._content_pack_checked[key] = self._file_identity(files)
+
     def _trim_season_pack_dup_files(self, downloader, torrent, deadline):
         key = torrent.hash
+        if (key not in self._content_auto or key in self._content_unexpanded_seasons
+                or not self._unfinished_pause(torrent)):
+            return True
+        spec = self._pack_spec(self._content_histories.get(key), torrent.name)
+        if not spec:
+            return True
+        version, expected = spec
         status, files = self._files_cache.get(key, (None, ()))
-        if (key not in self._content_auto or key not in self._content_pack_checked
-                or key in self._content_unexpanded_seasons
-                or status != 'READY' or not files or not self._unfinished_pause(torrent)
-                or not all(getattr(file, 'identity_known', False) for file in files)):
-            return True
-        version = self._season_pack_version(self._content_histories.get(key), torrent.name)
-        if not version:
-            return True
-        if self._content_pack_checked[key] != self._file_identity(files):
-            return self._protect_content_pack(key)
+        if expected is None:
+            if (key not in self._content_pack_checked or status != 'READY' or not files
+                    or not all(getattr(file, 'identity_known', False) for file in files)):
+                return True
+            if self._content_pack_checked[key] != self._file_identity(files):
+                return self._protect_content_pack(key)
+        else:
+            needs_trim = any(ep in self._content_targets or self._key_blocked_by_sibling(torrent, ep)
+                             for ep in expected)
+            if not needs_trim:
+                return True
+            if status != 'READY':
+                status, files = self._pack_files(downloader, torrent, deadline)
+            if (status != 'READY' or not files
+                    or not all(getattr(file, 'identity_known', False) for file in files)):
+                return True
+            expanded = self._expand_season_pack(version, files, expected=expected)
+            if not expanded:
+                return True
+            ident = self._file_identity(files)
+            if key in self._content_pack_checked and self._content_pack_checked[key] != ident:
+                return self._protect_content_pack(key)
+            self._content_pack_checked[key] = ident
+            self._content_selected_keys[key] = expanded[1]
         records = {}
         remaining = False
         for file in files:
@@ -15379,25 +15831,28 @@ class QbOptimizerPlus(_PluginBase):
             tmdb = self._strict_nonneg_int(self._field(history, 'tmdbid'))
             if tmdb:
                 entry['tmdbs'] = sorted(set(entry['tmdbs']) | {tmdb})
-            pack = self._season_pack_version(history, task.name)
+            spec = self._pack_spec(history, task.name)
             keys, seasons = set(), set()
-            if not pack:
+            if not spec:
                 keys = self._content_version_keys(history, task.name)
             else:
+                pack, expected = spec
                 if local:
                     status, files = self._pack_files(downloader, task, deadline)
                     if status == 'READY':
                         self._content_history_sessions[key] = self._content_session_sig(task)
-                    elif status != 'NO_METADATA':
+                    elif status != 'NO_METADATA' and expected is None:
                         uncertain.add(key)
                 else:
                     files = self._bounded_rpc(self._read_remote_torrent_files, deadline, downloader.qbc, key)
-                    if files is None:
+                    if files is None and expected is None:
                         uncertain.add(key)
                     status = 'READY' if files else 'NO_METADATA'
-                expanded = self._expand_season_pack(pack, files) if status == 'READY' else None
+                expanded = self._expand_season_pack(pack, files, expected=expected) if status == 'READY' else None
                 if expanded:
                     keys = expanded[1]
+                elif expected is not None:
+                    keys = set(expected)
                 else:
                     seasons.add((pack[1], pack[2], pack[3], pack[5]))
             if not (keys or seasons):
@@ -15703,8 +16158,9 @@ class QbOptimizerPlus(_PluginBase):
         skipped = {k for k in ordinary if k not in chosen_set}
         return quick_mandatory + chosen, skipped
 
-    def _content_eval_order(self, eligible, persisted, active_res, *, read_only=False):
+    def _content_eval_order(self, eligible, persisted, active_res, *, read_only=False, mem_only=False):
         name = self._current_downloader
+        promote_holders = len(eligible) > self.CONTENT_RETRY_SLOTS_PER_ROUND
         head, tail = [], []
         for key, task in eligible.items():
             if task.state.lower() in self.CONTENT_ACTIVE_STATES:
@@ -15713,6 +16169,8 @@ class QbOptimizerPlus(_PluginBase):
                 head.append((1, key))
             elif key in active_res:
                 head.append((2, key))
+            elif promote_holders and self._potential_content_holder(name, task, mem_only=mem_only):
+                head.append((3, key))
             else:
                 tail.append(key)
         tail.sort()
@@ -15726,6 +16184,7 @@ class QbOptimizerPlus(_PluginBase):
         else:
             if not read_only:
                 self._content_tail_retry_queue.pop(name, None)
+        if not retry_q or len(tail) > self.CONTENT_RETRY_SLOTS_PER_ROUND:
             cursor = self._content_eval_cursor.get(name, '')
             idx = next((i for i, k in enumerate(tail) if k > cursor), 0)
             tail = tail[idx:] + tail[:idx]
@@ -15757,9 +16216,11 @@ class QbOptimizerPlus(_PluginBase):
                 current_keys = selected.get(key, set())
                 if key in self._content_pack_checked and key not in active_res and self._unfinished_pause(task):
                     files = self._files_cache.get(key, (None, None))[1]
-                    version = self._season_pack_version(self._content_histories.get(key), task.name)
+                    spec = self._pack_spec(self._content_histories.get(key), task.name)
+                    version, expected = spec if spec else (None, None)
                     current_keys = self._paused_pack_held_keys(task, version, current_keys, files,
-                                                              fresh_files_ok=self._pack_files_are_fresh(key, files))
+                                                              fresh_files_ok=self._pack_files_are_fresh(key, files),
+                                                              expected=expected)
                 if not versions <= current_keys or not seasons <= unexpanded.get(key, set()):
                     pending.update(ids)
             return
@@ -15817,9 +16278,11 @@ class QbOptimizerPlus(_PluginBase):
             current_keys = selected.get(key, set())
             if key in self._content_pack_checked and key not in active_res and self._unfinished_pause(task):
                 files = self._files_cache.get(key, (None, None))[1]
-                version = self._season_pack_version(self._content_histories.get(key), task.name)
+                spec = self._pack_spec(self._content_histories.get(key), task.name)
+                version, expected = spec if spec else (None, None)
                 current_keys = self._paused_pack_held_keys(task, version, current_keys, files,
-                                                          fresh_files_ok=self._pack_files_are_fresh(key, files))
+                                                          fresh_files_ok=self._pack_files_are_fresh(key, files),
+                                                          expected=expected)
             if not versions <= current_keys or not seasons <= unexpanded.get(key, set()):
                 pending.update(ids)
 
@@ -15863,12 +16326,17 @@ class QbOptimizerPlus(_PluginBase):
         }
 
     def _classify_content_unknown(self, tasks, unknown, reservations, completed, global_unknown):
+        causes = []
+        if global_unknown:
+            causes.append('flag')
         for key in unknown:
             task = tasks.get(key)
             if task is None:
                 continue
             if not self._valid_torrent_progress(task):
                 global_unknown = True
+                if len(causes) < 3:
+                    causes.append(f'bad_prog:{key[:8]}')
                 continue
             if (key not in self._content_holder_ranks and key not in self._content_in_flight_reservations
                     and key not in completed and not self._potential_content_holder(self._current_downloader, task)):
@@ -15883,6 +16351,9 @@ class QbOptimizerPlus(_PluginBase):
                 self._local_unknown_tmdbs.add(tmdb)
             else:
                 global_unknown = True
+                if len(causes) < 3:
+                    causes.append(f'{source}:{key[:8]}')
+        self._last_global_unknown_causes = causes
         self._local_content_unknown = global_unknown
         self._cross_downloader_unknown |= global_unknown
         self._unknown_content_tmdbs = self._local_unknown_tmdbs | self._other_unknown_tmdbs
@@ -15981,10 +16452,16 @@ class QbOptimizerPlus(_PluginBase):
             unknown.update(uncertain)
             proposed = self._completed_release_candidates(tasks, holds, self._content_histories, deadline)
         orig_holds = {ck: (set(ks), set(ss)) for ck, (ks, ss) in holds.items()}
+        if self._quick_mode and not single and not incremental:
+            self._hydrate_quick_content_warm_cache(name)
         prev_keys = self._content_keys
         prev_selected = self._content_selected_keys
         prev_unexpanded = self._content_unexpanded_seasons
-        checked, keys, selected, packs = {}, {}, {}, {}
+        quick_warm = bool(self._quick_mode and not single and not incremental
+                          and self._content_targets_ids and not self._pending_full_library_refresh)
+        if not single:
+            self._quick_warm_reused = set()
+        checked, keys, selected, packs, seg_packs = {}, {}, {}, {}, {}
         refresh_ids = set()
 
         def parse_task(key):
@@ -16003,15 +16480,23 @@ class QbOptimizerPlus(_PluginBase):
                 checked[key] = sig
                 return
             auto.add(key)
-            pack, parsed_versions = self._parse_pure_content(key, task, history, incremental=incremental)
+            pack, parsed_versions = self._parse_pure_content(key, task, history, incremental=incremental or quick_warm)
             if pack:
                 packs[key] = pack
                 keys[key] = selected[key] = set()
                 ids = {pack[1]}
             else:
                 keys[key] = selected[key] = parsed_versions
+                seg_spec = self._segmented_pack_spec(history, task.name)
+                if seg_spec:
+                    seg_packs[key] = seg_spec
+                    self._sync_segmented_pack_selection(key, task, history, selected)
                 ids = {v[1] for v in keys[key]}
-            if single or not incremental or self._content_dup_checked.get(key) != sig:
+            if (quick_warm and self._content_dup_checked.get(key) == sig
+                    and task.state.lower() not in self.CONTENT_ACTIVE_STATES):
+                refresh_ids.update(ids - self._content_targets_ids)
+                refresh_ids.update(ids & self._pending_release_refresh_tmdbs)
+            elif single or not incremental or self._content_dup_checked.get(key) != sig:
                 refresh_ids.update(ids)
             else:
                 refresh_ids.update(ids - self._content_targets_ids)
@@ -16022,9 +16507,11 @@ class QbOptimizerPlus(_PluginBase):
             else:
                 parse_task(key)
 
-        # 独立重试只借用一轮尾部预算，不能因自身超时再次插队。
-        solo = bool(retry_q) and manage_queue
+        # 小队列保留原单条独立重试契约；大队列每轮限额穿插重试，避免整轮尾部清空锁死。
+        solo = bool(retry_q) and manage_queue and len(tail) <= self.CONTENT_RETRY_SLOTS_PER_ROUND
         step2_parsed_tail = []
+        retry_take = []
+        remaining_retry = []
         tail_work_start = time.monotonic()
         batch_limit = self._content_tail_batch_limit.get(name) if manage_queue else None
         if solo:
@@ -16036,7 +16523,18 @@ class QbOptimizerPlus(_PluginBase):
                 step2_parsed_tail.append(key)
             unknown.update(set(tail).difference(step2_parsed_tail))
         else:
-            tail_slice = tail[:batch_limit] if (manage_queue and batch_limit) else tail
+            if retry_q and manage_queue:
+                retry_take = retry_q[:self.CONTENT_RETRY_SLOTS_PER_ROUND]
+                remaining_retry = retry_q[self.CONTENT_RETRY_SLOTS_PER_ROUND:]
+                if remaining_retry:
+                    self._content_tail_retry_queue[name] = remaining_retry
+                else:
+                    self._content_tail_retry_queue.pop(name, None)
+            retry_take_set = set(retry_take)
+            ordered_tail = retry_take + [k for k in tail if k not in retry_take_set]
+            eff_limit = max(batch_limit, len(retry_take) + self.CONTENT_RETRY_SLOTS_PER_ROUND) if (
+                manage_queue and batch_limit) else None
+            tail_slice = ordered_tail[:eff_limit] if eff_limit else ordered_tail
             for key in tail_slice:
                 if time.monotonic() >= parse_tail_deadline:
                     break
@@ -16044,7 +16542,7 @@ class QbOptimizerPlus(_PluginBase):
                 step2_parsed_tail.append(key)
                 if time.monotonic() >= tail_deadline:
                     break
-            unknown.update(tail[len(step2_parsed_tail):])
+            unknown.update(ordered_tail[len(step2_parsed_tail):])
         if manage_queue:
             self._content_solo_ran = bool(solo and step2_parsed_tail)
         tail_incomplete = len(step2_parsed_tail) < len(tail) or not unknown.isdisjoint(step2_parsed_tail)
@@ -16079,6 +16577,11 @@ class QbOptimizerPlus(_PluginBase):
         unknown.update(failed)
         for key, (all_keys, wanted) in expanded.items():
             keys[key], selected[key] = all_keys, wanted
+        if seg_packs:
+            self._expand_segmented_packs(
+                downloader, tasks, seg_packs, keys, selected, targets, other_keys, other_seasons,
+                reservations, active_res, persisted, deadline, queue_deadline=tail_deadline,
+                single=single, unknown=unknown)
         # 受 _protected_hashes 保护的在途半成品（如上传确认中）不参与在库删停，但必须继续保留在途占位。
         remaining_reservations = None
         for key in sorted(protected_holders, key=lambda k: (tasks[k].state.lower() not in self.CONTENT_ACTIVE_STATES, k)):
@@ -16095,10 +16598,11 @@ class QbOptimizerPlus(_PluginBase):
             history = self._content_histories.get(key)
             if not self._auto_content_source(task, history):
                 continue
-            pack = self._season_pack_version(history, task.name)
-            if not pack:
+            spec = self._pack_spec(history, task.name)
+            if not spec:
                 selected[key] = self._content_version_keys(history, task.name)
                 continue
+            pack, expected = spec
             season = (pack[1], pack[2], pack[3], pack[5])
             status_p, files_p = self._files_cache.get(key, (None, ()))
             if status_p != 'READY':
@@ -16108,26 +16612,37 @@ class QbOptimizerPlus(_PluginBase):
                                                   if self._files_cache.get(k, (None,))[0] != 'READY'}
                     if (time.monotonic() >= tail_deadline
                             or self._season_pack_fetches + len(remaining_reservations) >= self.MAX_SEASON_PACK_FILE_FETCHES):
-                        unknown.add(key)
-                        unexpanded[key] = {season}
+                        if expected is not None:
+                            selected[key] = set(expected)
+                        else:
+                            unknown.add(key)
+                            unexpanded[key] = {season}
                         continue
                 status_p, files_p = self._pack_files(downloader, task, item_deadline)
             if status_p == 'READY':
+                self._content_history_sessions[key] = self._content_session_sig(task)
                 if any(not getattr(f, 'identity_known', False) for f in files_p):
-                    unknown.add(key)
-                    unexpanded[key] = {season}
-                else:
-                    self._content_history_sessions[key] = self._content_session_sig(task)
-                    self._content_pack_checked[key] = self._file_identity(files_p)
-                    res = self._expand_season_pack(pack, files_p)
-                    if res:
-                        selected[key] = res[1]
+                    if expected is not None:
+                        selected[key] = set(expected)
                     else:
+                        unknown.add(key)
+                        unexpanded[key] = {season}
+                else:
+                    res = self._expand_season_pack(pack, files_p, expected=expected)
+                    if res:
+                        self._content_pack_checked[key] = self._file_identity(files_p)
+                        selected[key] = res[1]
+                    elif expected is not None:
+                        selected[key] = set(expected)
+                    else:
+                        self._content_pack_checked[key] = self._file_identity(files_p)
                         unexpanded[key] = {season}
             elif key in prev_selected and prev_selected[key]:
                 selected[key] = set(prev_selected[key])
             elif key in prev_unexpanded and prev_unexpanded[key]:
                 unexpanded[key] = set(prev_unexpanded[key])
+            elif expected is not None:
+                selected[key] = set(expected)
             else:
                 unexpanded[key] = {season}
                 if status_p != 'NO_METADATA':
@@ -16157,7 +16672,7 @@ class QbOptimizerPlus(_PluginBase):
             refresh_ids.update(self._pending_release_refresh_tmdbs)
         affected_ids = set()
         query_failed = False
-        if refresh_ids or not incremental or not single and self._pending_full_library_refresh:
+        if refresh_ids or (not incremental and not quick_warm) or (not single and self._pending_full_library_refresh):
             result = self._content_transfer_targets(refresh_ids, deadline)
             if result is None:
                 query_failed = True
@@ -16166,6 +16681,15 @@ class QbOptimizerPlus(_PluginBase):
                 self._content_targets = {k: rows for k, rows in self._content_targets.items()
                                          if k[1] not in refresh_ids}
                 self._content_targets.update({k: rows for k, rows in targets.items() if k[1] in refresh_ids})
+                ts_map = self.__dict__.setdefault('_content_target_ts', {})
+                seen_dests_single = set(result[1])
+                valid_pairs = {(d, o) for rows in self._content_targets.values() for d, o in rows}
+                for pair in list(ts_map):
+                    if pair[0] in seen_dests_single or pair not in valid_pairs:
+                        ts_map.pop(pair, None)
+                for pair, row_ts in (getattr(self, '_last_transfer_target_ts', None) or {}).items():
+                    if pair in valid_pairs and self._valid_epoch(row_ts):
+                        ts_map[pair] = row_ts
                 stale_ids = set(refresh_ids)
                 for dest in result[1]:
                     self._dest_exists_cache.pop(dest, None)
@@ -16174,7 +16698,7 @@ class QbOptimizerPlus(_PluginBase):
                     if other_key not in tasks and any(v[1] in stale_ids for v in other_versions):
                         self._content_dup_checked.pop(other_key, None)
             else:
-                affected_ids = self._merge_content_targets(refresh_ids, result, incremental=incremental)
+                affected_ids = self._merge_content_targets(refresh_ids, result, incremental=incremental or quick_warm)
                 targets = self._content_targets
 
                 refreshed_release = self._pending_release_refresh_tmdbs & refresh_ids
@@ -16227,6 +16751,14 @@ class QbOptimizerPlus(_PluginBase):
                     for key, (all_keys, wanted) in extra.items():
                         keys[key], selected[key] = all_keys, wanted
                         unexpanded.pop(key, None)
+                if seg_packs and not self._quick_mode:
+                    pending_seg = {k: v for k, v in seg_packs.items()
+                                   if k not in self._content_pack_checked and k not in unknown}
+                    if pending_seg:
+                        self._expand_segmented_packs(
+                            downloader, tasks, pending_seg, keys, selected, targets, other_keys, other_seasons,
+                            reservations, active_res, persisted, deadline, queue_deadline=tail_deadline,
+                            single=False, unknown=unknown)
         if query_failed and not single:
             self._local_unknown_tmdbs.update(self._pending_release_refresh_tmdbs)
             self._revoke_stale_verified_released(
@@ -16234,6 +16766,8 @@ class QbOptimizerPlus(_PluginBase):
                 set(refresh_ids) | set(self._pending_release_refresh_tmdbs), affected_ids, {})
 
         last_step6_tail = None
+        last_normal_step6_tail = None
+        retry_take_set = set(retry_take)
         step6_timeout_keys = []
         parsed_tail = set(step2_parsed_tail)
         # keys 依次按优先层和本轮尾部解析顺序插入，季包展开只更新值。
@@ -16248,13 +16782,20 @@ class QbOptimizerPlus(_PluginBase):
                 continue
             if in_tail:
                 last_step6_tail = key
-            if (incremental and not single and self._content_dup_checked.get(key) == sig
+                if key not in retry_take_set:
+                    last_normal_step6_tail = key
+            if (((incremental or (quick_warm and task.state.lower() not in self.CONTENT_ACTIVE_STATES))
+                    and not single and self._content_dup_checked.get(key) == sig
                     and key in prev_keys and prev_keys[key] == versions
                     and (key in prev_unexpanded) == (key in unexpanded)
-                    and not any(v[1] in affected_ids for v in versions)):
+                    and not any(v[1] in affected_ids for v in versions))):
                 hit = key in self._library_dup_confirmed
+                if quick_warm and not incremental:
+                    self._quick_warm_reused.add(key)
             else:
                 hit = self._content_library_hit(task, targets, item_deadline, keys=versions)
+                if single or not quick_warm:
+                    self._quick_warm_reused.discard(key)
             if hit is None or time.monotonic() >= item_deadline:
                 unknown.add(key)
                 if in_tail:
@@ -16272,20 +16813,35 @@ class QbOptimizerPlus(_PluginBase):
         if tail and manage_queue:
             timed_out_set = set(self._content_tail_last_timed_out.get(name, ())) & set(tail)
             timed_out_set.difference_update(checked)
+            large_tail = len(tail) > self.CONTENT_RETRY_SLOTS_PER_ROUND
             if solo:
                 if step6_timeout_keys:
                     timed_out_set.update(step6_timeout_keys)
                 elif step2_parsed_tail and step2_parsed_tail[0] not in checked and time.monotonic() >= tail_deadline:
                     timed_out_set.update(step2_parsed_tail)
             else:
-                if not tail_incomplete:
+                if remaining_retry:
+                    remaining_retry = [k for k in remaining_retry if k not in checked]
+                    if remaining_retry:
+                        self._content_tail_retry_queue[name] = remaining_retry
+                    else:
+                        self._content_tail_retry_queue.pop(name, None)
+                if not tail_incomplete and not remaining_retry:
                     self._content_eval_cursor[name] = ''
                     self._content_tail_batch_limit.pop(name, None)
                     self._content_tail_batch_streak.pop(name, None)
                     timed_out_set.clear()
                 elif last_step6_tail is not None:
                     if step6_timeout_keys:
-                        self._content_tail_retry_queue[name] = list(dict.fromkeys(step6_timeout_keys))
+                        if large_tail:
+                            new_retries = [k for k in step6_timeout_keys if k not in retry_take_set]
+                            merged_retry = list(dict.fromkeys(remaining_retry + new_retries))[:self.CONTENT_RETRY_QUEUE_CAP]
+                            if merged_retry:
+                                self._content_tail_retry_queue[name] = merged_retry
+                            else:
+                                self._content_tail_retry_queue.pop(name, None)
+                        else:
+                            self._content_tail_retry_queue[name] = list(dict.fromkeys(step6_timeout_keys))
                         timed_out_set.update(step6_timeout_keys)
                         if len(step2_parsed_tail) > 4:
                             self._content_tail_batch_limit[name] = max(4, len(step2_parsed_tail) // 2)
@@ -16297,15 +16853,32 @@ class QbOptimizerPlus(_PluginBase):
                         if streak >= 2 and tail_work_elapsed <= 0.45 * tail_budget:
                             self._content_tail_batch_limit[name] = min(len(tail), batch_limit * 2)
                             self._content_tail_batch_streak[name] = 0
-                    self._content_eval_cursor[name] = last_step6_tail
+                    if large_tail:
+                        if last_normal_step6_tail is not None:
+                            self._content_eval_cursor[name] = last_normal_step6_tail
+                    else:
+                        self._content_eval_cursor[name] = last_step6_tail
                 elif step2_parsed_tail:
                     if time.monotonic() >= tail_deadline:
-                        self._content_tail_retry_queue[name] = list(dict.fromkeys(step2_parsed_tail))
+                        if large_tail:
+                            new_retries = [k for k in step2_parsed_tail if k not in retry_take_set]
+                            merged_retry = list(dict.fromkeys(remaining_retry + new_retries))[:self.CONTENT_RETRY_QUEUE_CAP]
+                            if merged_retry:
+                                self._content_tail_retry_queue[name] = merged_retry
+                            else:
+                                self._content_tail_retry_queue.pop(name, None)
+                        else:
+                            self._content_tail_retry_queue[name] = list(dict.fromkeys(step2_parsed_tail))
                         timed_out_set.update(step2_parsed_tail)
                         if len(step2_parsed_tail) > 4:
                             self._content_tail_batch_limit[name] = max(4, len(step2_parsed_tail) // 2)
                         self._content_tail_batch_streak[name] = 0
-                    self._content_eval_cursor[name] = step2_parsed_tail[-1]
+                    normal_parsed = [k for k in step2_parsed_tail if k not in retry_take_set]
+                    if large_tail:
+                        if normal_parsed:
+                            self._content_eval_cursor[name] = normal_parsed[-1]
+                    else:
+                        self._content_eval_cursor[name] = step2_parsed_tail[-1]
             if timed_out_set:
                 self._content_tail_last_timed_out[name] = timed_out_set
             else:
@@ -16352,8 +16925,17 @@ class QbOptimizerPlus(_PluginBase):
         if not self._quick_mode:
             self._restore_content_packs(downloader, tasks, targets, tail_deadline)
         self._remember_local_holders(tasks)
+        if not self._quick_mode:
+            self._save_quick_content_warm_cache(name)
         if time.monotonic() < deadline:
             self._publish_local_content()
+        phase = '快轮' if self._quick_mode else '主轮首遍'
+        cause_txt = f' causes={self._last_global_unknown_causes}' if self._last_global_unknown_causes else ''
+        logger.info(
+            f'【订阅防重诊断】{name}({phase}) eligible={len(eligible)} checked={len(checked)} '
+            f'unknown={len(unknown)} retry_q={len(self._content_tail_retry_queue.get(name, ()))} '
+            f'global_unknown={self._local_content_unknown} unknown_tmdbs={len(self._local_unknown_tmdbs)} '
+            f'full_refresh={self._pending_full_library_refresh}{cause_txt}')
 
     def _evaluate_content_incremental(self, downloader, torrents, deadline):
         """主轮二遍增量管线（Spec v7）：Step 0 纯内存 → 零 I/O Stage A → B1a(快/慢分块) → 限时 B0 → B1b → B2a → B2b → B3 → 统一完成占位核销。"""
@@ -16440,7 +17022,8 @@ class QbOptimizerPlus(_PluginBase):
                 if ctmdb:
                     completed_fallback_tmdbs.add(ctmdb)
 
-        head, tail, retry_q = self._content_eval_order(eligible, persisted, active_res_mem, read_only=True)
+        head, tail, retry_q = self._content_eval_order(
+            eligible, persisted, active_res_mem, read_only=True, mem_only=True)
         head_set = set(head)
         active_retry_set = set(retry_q)
         last_timed_out = set(self._content_tail_last_timed_out.get(name, ()))
@@ -16482,6 +17065,7 @@ class QbOptimizerPlus(_PluginBase):
             pure_hit = False
             pack_est = None
             vers_est = set()
+            seg_est = None
             if hist_matched:
                 src = self._content_source_state(task, hist, True)
                 if src == 'confirmed_auto':
@@ -16493,9 +17077,12 @@ class QbOptimizerPlus(_PluginBase):
                         vers_est = set(pcached[2])
                     else:
                         pack_est = self._season_pack_version(hist, task.name) if key in prev_keys else None
+                    if pack_est is None:
+                        seg_est = self._segmented_pack_spec(hist, task.name)
                 elif src == 'confirmed_manual':
                     pure_hit = True
-            forced_pack = self._needs_forced_pack_refresh(key, task, pack_est, active_res_mem)
+            forced_pack = self._needs_forced_pack_refresh(
+                key, task, pack_est if pack_est is not None else (seg_est[0] if seg_est else None), active_res_mem)
             cold_pack = bool(pack_est is not None and self._files_cache.get(key, (None,))[0] != 'READY')
             cached_meta[key] = (sig, src, pure_hit, pack_est, vers_est, known_tmdbs)
 
@@ -16513,6 +17100,11 @@ class QbOptimizerPlus(_PluginBase):
                                    and prev_selected.get(key) == exp_est[1])
                     else:
                         keys_ok = key in prev_keys and prev_keys[key] == vers_est
+                        if keys_ok and key in self._content_pack_checked:
+                            status_c, files_c = self._files_cache.get(key, (None, ()))
+                            keys_ok = (status_c == 'READY' and bool(files_c)
+                                       and all(getattr(f, 'identity_known', False) for f in files_c)
+                                       and self._file_identity(files_c) == self._content_pack_checked[key])
                     pack_ready_ok = (pack_est is None) or (key not in prev_unexpanded)
                     if not keys_ok:
                         (b2b if in_unknown_tmdb else b1a).append(key)
@@ -16532,7 +17124,7 @@ class QbOptimizerPlus(_PluginBase):
                 b2b.append(key)
             elif was_checked and key not in last_timed_out and key not in active_retry_set:
                 b1a.append(key)
-            elif key in head_set and key not in last_timed_out and key not in active_retry_set:
+            elif key in head_set:
                 b0_head.append(key)
             elif key in last_timed_out or key in active_retry_set:
                 b3.append(key)
@@ -16548,6 +17140,8 @@ class QbOptimizerPlus(_PluginBase):
         all_affected_ids = set()
         all_failed_tmdbs = set()
         refreshed_release_tmdbs = set()
+        b1a_refreshed_tmdbs = set()
+        full_refresh_active = bool(self._pending_full_library_refresh)
         any_full_query_failed = False
 
         def record_confirmed_identity(ck):
@@ -16599,7 +17193,7 @@ class QbOptimizerPlus(_PluginBase):
         def expand_and_verify_batch(batch_keys, batch_packs, batch_refresh_ids, batch_dl, *,
                                     use_full_deadline_for_head=True, active_res_cur=None,
                                     other_keys_cur=None, other_seasons_cur=None,
-                                    skip_db_if_empty=True, allow_reuse=False):
+                                    skip_db_if_empty=True, allow_reuse=False, full_refresh_critical=False):
             nonlocal any_full_query_failed
             active_res_cur = active_res_mem if active_res_cur is None else active_res_cur
             other_keys_cur = self._other_active_keys if other_keys_cur is None else other_keys_cur
@@ -16623,6 +17217,17 @@ class QbOptimizerPlus(_PluginBase):
                     unexpanded.pop(pk, None)
                 for pk, seasons_set in batch_unexp.items():
                     unexpanded[pk] = seasons_set
+            batch_seg = {}
+            for bk in batch_keys:
+                if bk not in batch_packs and bk in auto and bk not in unknown:
+                    spec_b = self._segmented_pack_spec(self._content_histories.get(bk), tasks[bk].name)
+                    if spec_b:
+                        batch_seg[bk] = spec_b
+            if batch_seg:
+                self._expand_segmented_packs(
+                    downloader, tasks, batch_seg, keys, selected, self._content_targets,
+                    other_keys_cur, other_seasons_cur, reservations, active_res_cur, persisted,
+                    deadline, queue_deadline=batch_dl, single=False, unknown=unknown)
             sub_affected = set()
             sub_query_failed = False
             if batch_refresh_ids or (not skip_db_if_empty):
@@ -16633,18 +17238,20 @@ class QbOptimizerPlus(_PluginBase):
                     all_failed_tmdbs.update(batch_refresh_ids)
                     self._local_unknown_tmdbs.update(batch_refresh_ids)
                     self._pending_release_refresh_tmdbs.update(batch_refresh_ids)
-                    if self._pending_full_library_refresh:
+                    if full_refresh_critical and full_refresh_active:
                         any_full_query_failed = True
                 elif res is not None:
                     sub_affected = self._merge_content_targets(batch_refresh_ids, res, incremental=True)
                     refreshed_rel = self._pending_release_refresh_tmdbs & batch_refresh_ids
-                    forced_ids = batch_refresh_ids if self._pending_full_library_refresh else refreshed_rel
+                    forced_ids = batch_refresh_ids if full_refresh_active else refreshed_rel
                     sub_affected.update(forced_ids)
                     for tmdb in forced_ids:
                         for dest in self._content_targets_by_tmdb.get(tmdb, ()):
                             self._dest_exists_cache.pop(dest, None)
                     self._pending_release_refresh_tmdbs.difference_update(refreshed_rel)
                     refreshed_release_tmdbs.update(refreshed_rel)
+                    if full_refresh_critical and full_refresh_active:
+                        b1a_refreshed_tmdbs.update(batch_refresh_ids)
                     all_affected_ids.update(sub_affected)
                     # 冷季包按需展开（查库后新出现同季入库记录）
                     if batch_packs:
@@ -16660,6 +17267,14 @@ class QbOptimizerPlus(_PluginBase):
                             for pk, (all_k, wanted_k) in extra.items():
                                 keys[pk], selected[pk] = all_k, wanted_k
                                 unexpanded.pop(pk, None)
+                    if batch_seg:
+                        pending_bseg = {k: v for k, v in batch_seg.items()
+                                        if k not in self._content_pack_checked and k not in unknown}
+                        if pending_bseg:
+                            self._expand_segmented_packs(
+                                downloader, tasks, pending_bseg, keys, selected, self._content_targets,
+                                other_keys_cur, other_seasons_cur, reservations, active_res_cur, persisted,
+                                deadline, queue_deadline=batch_dl, single=False, unknown=unknown)
                     cross_recheck(sub_affected, batch_dl)
             for bk in batch_keys:
                 if bk not in keys:
@@ -16722,8 +17337,9 @@ class QbOptimizerPlus(_PluginBase):
                 ids = {pack[1]}
             else:
                 keys[key] = selected[key] = parsed_versions
+                self._sync_segmented_pack_selection(key, task, history, selected)
                 ids = {v[1] for v in keys[key]}
-            if prev_checked.get(key) != sig or self._pending_full_library_refresh:
+            if prev_checked.get(key) != sig or full_refresh_active:
                 target_refresh_ids.update(ids)
             else:
                 target_refresh_ids.update(ids - self._content_targets_ids)
@@ -16742,7 +17358,9 @@ class QbOptimizerPlus(_PluginBase):
                     selected[key] = set(prev_selected.get(key, ()))
                 else:
                     keys[key] = set(vers_est)
-                    selected[key] = set(vers_est)
+                    selected[key] = (set(prev_selected[key])
+                                     if key in prev_selected and key in self._content_pack_checked
+                                     else set(vers_est))
                 if key in prev_confirmed:
                     confirmed.add(key)
                     record_confirmed_identity(key)
@@ -16785,7 +17403,7 @@ class QbOptimizerPlus(_PluginBase):
             if fast_parsed or fast_ids:
                 expand_and_verify_batch(
                     fast_parsed, fast_packs, fast_ids, tail_deadline,
-                    use_full_deadline_for_head=True, allow_reuse=True)
+                    use_full_deadline_for_head=True, allow_reuse=True, full_refresh_critical=True)
 
             if b1a_slow:
                 carry_releases = set(initial_non_unknown_releases) - refreshed_release_tmdbs
@@ -16802,7 +17420,7 @@ class QbOptimizerPlus(_PluginBase):
                     if (chunk_keys or chunk_ids) and (is_last or time.monotonic() - chunk_start >= 2.0):
                         expand_and_verify_batch(
                             chunk_keys, chunk_packs, chunk_ids, slow_b1a_deadline,
-                            use_full_deadline_for_head=True, allow_reuse=True)
+                            use_full_deadline_for_head=True, allow_reuse=True, full_refresh_critical=True)
                         chunk_keys, chunk_packs, chunk_ids = [], {}, set()
                         chunk_start = time.monotonic()
 
@@ -16855,7 +17473,9 @@ class QbOptimizerPlus(_PluginBase):
                     selected[key] = set(prev_selected.get(key, ()))
             else:
                 keys[key] = set(vers_est)
-                selected[key] = set(vers_est)
+                selected[key] = (set(prev_selected[key])
+                                 if key in prev_selected and key in self._content_pack_checked
+                                 else set(vers_est))
             b0_same_parsed.append(key)
 
         b0_head_parsed = []
@@ -16887,10 +17507,11 @@ class QbOptimizerPlus(_PluginBase):
             history = self._content_histories.get(key)
             if not self._auto_content_source(task, history):
                 continue
-            pack = self._season_pack_version(history, task.name)
-            if not pack:
+            spec = self._pack_spec(history, task.name)
+            if not spec:
                 selected[key] = self._content_version_keys(history, task.name)
                 continue
+            pack, expected = spec
             season = (pack[1], pack[2], pack[3], pack[5])
             status_p, files_p = self._files_cache.get(key, (None, ()))
             if status_p != 'READY':
@@ -16900,26 +17521,37 @@ class QbOptimizerPlus(_PluginBase):
                                                   if self._files_cache.get(k, (None,))[0] != 'READY'}
                     if (time.monotonic() >= tail_deadline
                             or self._season_pack_fetches + len(remaining_reservations) >= self.MAX_SEASON_PACK_FILE_FETCHES):
-                        unknown.add(key)
-                        unexpanded[key] = {season}
+                        if expected is not None:
+                            selected[key] = set(expected)
+                        else:
+                            unknown.add(key)
+                            unexpanded[key] = {season}
                         continue
                 status_p, files_p = self._pack_files(downloader, task, item_dl)
             if status_p == 'READY':
+                self._content_history_sessions[key] = self._content_session_sig(task)
                 if any(not getattr(f, 'identity_known', False) for f in files_p):
-                    unknown.add(key)
-                    unexpanded[key] = {season}
-                else:
-                    self._content_history_sessions[key] = self._content_session_sig(task)
-                    self._content_pack_checked[key] = self._file_identity(files_p)
-                    res = self._expand_season_pack(pack, files_p)
-                    if res:
-                        selected[key] = res[1]
+                    if expected is not None:
+                        selected[key] = set(expected)
                     else:
+                        unknown.add(key)
+                        unexpanded[key] = {season}
+                else:
+                    res = self._expand_season_pack(pack, files_p, expected=expected)
+                    if res:
+                        self._content_pack_checked[key] = self._file_identity(files_p)
+                        selected[key] = res[1]
+                    elif expected is not None:
+                        selected[key] = set(expected)
+                    else:
+                        self._content_pack_checked[key] = self._file_identity(files_p)
                         unexpanded[key] = {season}
             elif key in prev_selected and prev_selected[key]:
                 selected[key] = set(prev_selected[key])
             elif key in prev_unexpanded and prev_unexpanded[key]:
                 unexpanded[key] = set(prev_unexpanded[key])
+            elif expected is not None:
+                selected[key] = set(expected)
             else:
                 unexpanded[key] = {season}
                 if status_p != 'NO_METADATA':
@@ -16928,6 +17560,8 @@ class QbOptimizerPlus(_PluginBase):
         # 完整 _queue_content_refresh（排除本轮 B1a 已刷新的本地释放，避免重复查库）
         pending_before_b0 = set(self._pending_release_refresh_tmdbs)
         prev_other_unk_b0 = set(self._prev_other_unknown_tmdbs)
+        prev_other_global_b0 = self._prev_other_global_unknown
+        full_before_b0 = full_refresh_active
         prev_other_vr_b0 = frozenset(self._prev_other_verified_released)
         self._queue_content_refresh(
             tasks, selected, unexpanded, completed, prev_completed, proposed,
@@ -16948,18 +17582,24 @@ class QbOptimizerPlus(_PluginBase):
         b0_non_unknown = set(self._pending_release_refresh_tmdbs) - unknown_pending_tmdbs
         b0_ids.update(b0_non_unknown)
         if self._pending_full_library_refresh:
+            full_refresh_active = True
+            reuse_b1a = (b1a_refreshed_tmdbs
+                         if (full_before_b0 and not (prev_other_global_b0 and not self._cross_downloader_unknown))
+                         else set())
             for key in auto | set(b0_head_parsed) | set(b0_same_parsed):
-                b0_ids.update(item_tmdbs_of(key))
+                b0_ids.update(item_tmdbs_of(key) - reuse_b1a)
             for centry in completed.values():
-                b0_ids.update(centry['tmdbs'])
+                b0_ids.update(set(centry['tmdbs']) - reuse_b1a)
         if b0_head_parsed or b0_same_parsed or b0_ids:
+            b0_batch_dl = ((deadline if not has_later else tail_deadline)
+                           if full_refresh_active else pc_deadline)
             ok_b0 = expand_and_verify_batch(
-                b0_head_parsed + b0_same_parsed, b0_packs, b0_ids, pc_deadline,
+                b0_head_parsed + b0_same_parsed, b0_packs, b0_ids, b0_batch_dl,
                 use_full_deadline_for_head=True, active_res_cur=active_res,
                 other_keys_cur=other_keys, other_seasons_cur=other_seasons,
-                skip_db_if_empty=True, allow_reuse=True)
+                skip_db_if_empty=True, allow_reuse=True, full_refresh_critical=True)
             if not ok_b0:
-                fail_ids = b0_ids if self._pending_full_library_refresh else (b0_ids & (b0_non_unknown | b0_peer_or_completed))
+                fail_ids = b0_ids if full_refresh_active else (b0_ids & (b0_non_unknown | b0_peer_or_completed))
                 fail_committed_for_tmdbs(fail_ids)
 
         # Sub-batch B1b：有界新尾项（与 B1a 完全隔离）
@@ -17017,6 +17657,17 @@ class QbOptimizerPlus(_PluginBase):
                         unexpanded.pop(pk, None)
                     for pk, seasons_set in b2a_unexp.items():
                         unexpanded[pk] = seasons_set
+                b2a_seg = {}
+                for bk in b2a_parsed:
+                    if bk not in b2a_packs and bk in auto and bk not in unknown:
+                        spec_s = self._segmented_pack_spec(self._content_histories.get(bk), tasks[bk].name)
+                        if spec_s:
+                            b2a_seg[bk] = spec_s
+                if b2a_seg:
+                    self._expand_segmented_packs(
+                        downloader, tasks, b2a_seg, keys, selected, self._content_targets,
+                        other_keys, other_seasons, reservations, active_res, persisted,
+                        deadline, queue_deadline=tail_deadline, single=False, unknown=unknown)
                 before_b2a_pending = set(self._pending_release_refresh_tmdbs)
                 self._queue_content_refresh(
                     tasks, selected, unexpanded, completed, prev_completed, proposed,
@@ -17096,7 +17747,7 @@ class QbOptimizerPlus(_PluginBase):
                     self._local_unknown_tmdbs.update(new_deferred_ids)
                     fail_committed_for_tmdbs(new_deferred_ids)
 
-        if not any_full_query_failed and not all_failed_tmdbs and not self._pending_release_refresh_tmdbs:
+        if not any_full_query_failed:
             self._pending_full_library_refresh = False
 
         for key in auto | protected_holders.keys():
@@ -17175,20 +17826,30 @@ class QbOptimizerPlus(_PluginBase):
                                       deadline, previous, owned, pending)
         self._restore_content_packs(downloader, tasks, self._content_targets, tail_deadline)
         self._remember_local_holders(tasks)
+        self._save_quick_content_warm_cache(name)
         if time.monotonic() < deadline:
             self._publish_local_content()
+        cause_txt = f' causes={self._last_global_unknown_causes}' if self._last_global_unknown_causes else ''
+        logger.info(
+            f'【订阅防重诊断】{name}(主轮二遍) eligible={len(eligible)} checked={len(checked)} '
+            f'unknown={len(unknown)} retry_q={len(self._content_tail_retry_queue.get(name, ()))} '
+            f'global_unknown={self._local_content_unknown} unknown_tmdbs={len(self._local_unknown_tmdbs)} '
+            f'full_refresh={self._pending_full_library_refresh}{cause_txt}')
 
     def _content_start_allowed(self, downloader, torrent, deadline):
         key = torrent.hash
         status, files = self._files_cache.get(key, (None, ()))
         checked = self._content_pack_checked.get(key)
-        if (self._content_dup_checked.get(key) != self._content_session_sig(torrent)
+        if (key in getattr(self, '_quick_warm_reused', ())
+                or self._content_dup_checked.get(key) != self._content_session_sig(torrent)
                 or key in self._content_auto and not self._content_selected_keys.get(key)
                 and not self._content_unexpanded_seasons.get(key)
                 or key in self._content_dup_unknown
                 or key in self._content_unexpanded_seasons and (
                     status == 'READY' and self._file_identity(files) != checked
                     or checked is None and self._first_int_attr(torrent, ['size']) > 0)):
+            if hasattr(self, '_quick_warm_reused'):
+                self._quick_warm_reused.discard(key)
             self._refresh_single_content_dup(downloader, torrent, deadline)
         reason = self._content_unknown_reason(torrent)
         if (key in self._content_auto and not self._content_selected_keys.get(key)
@@ -17756,7 +18417,8 @@ class QbOptimizerPlus(_PluginBase):
     def _has_guard_history(entry):
         return (entry.get('had_local_payload') or entry.get('unresolved') or entry.get('unresolved_reasons')
                 or entry.get('prior_moved') or entry.get('confirmed_files')
-                or entry.get('skipped') or any(state != 'UNKNOWN' for state in entry.get('states', {}).values()))
+                or entry.get('skipped') or entry.get('stale_skipped')
+                or any(state != 'UNKNOWN' for state in entry.get('states', {}).values()))
 
     def _backoff_entries(self):
         if self._backoff_table is None:

@@ -27,10 +27,9 @@ class ManifestAndPureParseTests(GuardCase):
     def test_manifest_and_history_v11237(self):
         manifest = json.loads((ROOT / 'package.v2.json').read_text())
         plugin = manifest['QbOptimizerPlus']
-        self.assertEqual(self.p.plugin_version, '1.12.37')
-        self.assertEqual(plugin['version'], '1.12.37')
+        self.assertTrue(tuple(map(int, self.p.plugin_version.split('.'))) >= (1, 12, 37))
+        self.assertEqual(plugin['version'], self.p.plugin_version)
         self.assertIn('v1.12.37', plugin['history'])
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.37')
 
     def test_pure_parse_cache_handles_file_sig_change_for_9s_task_across_rounds(self):
         task = self.auto('a')
