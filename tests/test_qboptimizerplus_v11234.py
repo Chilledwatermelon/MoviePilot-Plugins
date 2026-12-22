@@ -488,6 +488,7 @@ class CrossDownloaderAndTagTests(ContentCase):
         self.prepare()
         self.qbc.torrents_add_tags.assert_called_once_with(tags=self.p.LIBRARY_DUP_TAG, torrent_hashes='a')
         Path(row.dest).unlink()
+        self.advance(self.p.DEST_EXISTS_POSITIVE_TTL + 1)
         self.prepare()
         self.downloader.remove_torrents_tag.assert_called_once_with(ids=['a'], tag=self.p.LIBRARY_DUP_TAG)
         self.assertEqual(task.tags, 'private,user')

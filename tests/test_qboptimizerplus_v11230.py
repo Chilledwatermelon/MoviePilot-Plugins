@@ -648,6 +648,7 @@ class VersionTests(ContentCase):
         row.download_hash = 'foreign'
         self.assertEqual(self.prepare(), {'a'})
         Path(row.dest).unlink()
+        self.advance(self.p.DEST_EXISTS_POSITIVE_TTL + 1)
         self.assertFalse(self.prepare())
         self.assertFalse(self.p.data['library_dup_state']['qb'])
 
@@ -667,6 +668,7 @@ class VersionTests(ContentCase):
         path = Path(row.dest)
         path.unlink()
         path.mkdir()
+        self.advance(self.p.DEST_EXISTS_POSITIVE_TTL + 1)
         self.assertFalse(self.prepare())
         path.rmdir()
         path.symlink_to(self.library / 'missing')
@@ -702,7 +704,7 @@ class LibraryTests(ContentCase):
         self.prepare()
         self.assertNotIn('threshold_paused', self.p.data)
         active.state = 'stoppedDL'
-        self.advance(300)
+        self.advance(self.p.DEST_EXISTS_POSITIVE_TTL + 1)
         Path(row.dest).unlink()
         self.assertFalse(self.prepare())
         self.assertEqual(self.p.data['threshold_paused'], ['active'])
