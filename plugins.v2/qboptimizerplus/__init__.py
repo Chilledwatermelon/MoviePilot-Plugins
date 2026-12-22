@@ -120,7 +120,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.38"
+    plugin_version = "1.12.39"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 120.0
     CONTENT_RETRY_SLOTS_PER_ROUND = 4
@@ -369,6 +369,7 @@ class QbOptimizerPlus(_PluginBase):
     MAX_LIBRARY_DUP_DELETE_PER_RUN = 5
     AUTO_DEDUP_USERNAMES = frozenset({'RSS订阅', '热门订阅', '猫眼订阅'})
     MAX_SEASON_PACK_FILE_FETCHES = 60
+    MAX_RECONCILE_FILE_FETCHES = 200
     TRUSTED_DIGIT_RELEASE_GROUPS = frozenset({'sa89', 'b2b', '2hd', 'd3g', 'c4k', 'f4st', 'p2p', 'r00t', 't3nzin'})
     CONTENT_COMPLETED_STATES = frozenset({
         'stoppedup', 'pausedup', 'uploading', 'stalledup', 'queuedup', 'forcedup', 'checkingup',
@@ -566,6 +567,7 @@ class QbOptimizerPlus(_PluginBase):
         self._content_targets_by_tmdb = defaultdict(set)
         self._content_targets_by_dest = defaultdict(set)
         self._season_pack_fetches = 0
+        self._pack_files_ignore_quota = False
         self._metadata_file_checks = 0
         self._corrupted_recheck_candidates = {}
         self._content_file_identities = {}
@@ -14937,7 +14939,8 @@ class QbOptimizerPlus(_PluginBase):
         empty = task.size == 0 and task.progress == 0
         if empty and status == 'NO_METADATA':
             return status, files
-        if self._season_pack_fetches >= self.MAX_SEASON_PACK_FILE_FETCHES or time.monotonic() >= deadline:
+        ignore_quota = bool(getattr(self, '_pack_files_ignore_quota', False))
+        if (not ignore_quota and self._season_pack_fetches >= self.MAX_SEASON_PACK_FILE_FETCHES) or time.monotonic() >= deadline:
             return 'UNKNOWN', []
         self._season_pack_fetches += 1
         try:
@@ -15239,6 +15242,7 @@ class QbOptimizerPlus(_PluginBase):
         self._content_in_flight_reservations.clear()
         unknown = set()
         now = time.time()
+        reconcile_fetches = 0
         entries = table.get(name) or {}
         active = {k for k in entries if k in tasks and tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES}
         for key in sorted(entries, key=lambda k: (k not in active, k)):
@@ -15261,15 +15265,24 @@ class QbOptimizerPlus(_PluginBase):
             status, files = self._files_cache.get(key, (None, ()))
             fetched = False
             item_deadline = deadline if key in active or queue_deadline is None else queue_deadline
-            if old_files is not None and status != 'READY' and key not in unexpanded:
-                if time.monotonic() >= item_deadline:
+            if old_files is not None and status not in ('READY', 'GONE') and key not in unexpanded:
+                if time.monotonic() >= item_deadline or reconcile_fetches >= self.MAX_RECONCILE_FILE_FETCHES:
                     unknown.add(key)
                     self._content_in_flight_reservations[key] = raw
                     continue
                 if status == 'NO_METADATA':
                     self._files_cache.pop(key, None)
-                status, files = self._pack_files(downloader, task, item_deadline)
+                pre_session_sig = self._content_session_sig(task)
+                reconcile_fetches += 1
+                prev_ignore = getattr(self, '_pack_files_ignore_quota', False)
+                self._pack_files_ignore_quota = True
+                try:
+                    status, files = self._pack_files(downloader, task, item_deadline)
+                finally:
+                    self._pack_files_ignore_quota = prev_ignore
                 fetched = True
+                if status == 'READY' and self._content_history_sessions.get(key) == pre_session_sig:
+                    self._content_history_sessions[key] = self._content_session_sig(task)
             sig = self._content_reservation_sig(task, files, status)
             if old_files is not None and (sig[4] is None or (fetched and time.monotonic() >= item_deadline)):
                 unknown.add(key)
@@ -16325,9 +16338,9 @@ class QbOptimizerPlus(_PluginBase):
             for key in held.keys() | locks.keys() if key in tasks
         }
 
-    def _classify_content_unknown(self, tasks, unknown, reservations, completed, global_unknown):
-        causes = []
-        if global_unknown:
+    def _classify_content_unknown(self, tasks, unknown, reservations, completed, global_unknown, *, flag_causes=()):
+        causes = list(flag_causes)[:3]
+        if global_unknown and not causes:
             causes.append('flag')
         for key in unknown:
             task = tasks.get(key)
@@ -16904,8 +16917,9 @@ class QbOptimizerPlus(_PluginBase):
         self._content_dup_checked, self._content_dup_unknown = checked, unknown
         self._library_dup_confirmed, self._library_dup_hashes = confirmed, hits
         self._other_active_keys, self._other_unexpanded_seasons = other_keys, other_seasons
+        reconcile_dl = min(deadline, max(tail_deadline, deadline - 0.5)) if math.isfinite(deadline) else math.inf
         reservation_unknown = self._reconcile_in_flight_reservations(
-            downloader, tasks, selected, unexpanded, deadline, queue_deadline=tail_deadline, retain=handoff_failed)
+            downloader, tasks, selected, unexpanded, deadline, queue_deadline=reconcile_dl, retain=handoff_failed)
         reservation_unknown.update(handoff_failed)
         unknown.update(reservation_unknown)
         for table in (self._started_content_keys, self._started_unexpanded_seasons):
@@ -16917,9 +16931,16 @@ class QbOptimizerPlus(_PluginBase):
                         or key not in self._content_in_flight_reservations and key in reservations):
                     del table[key]
         self._build_content_owners(tasks, holds)
+        flag_causes = []
+        if reservation_unknown:
+            sample = ','.join(sorted(k[:8] for k in reservation_unknown)[:3])
+            flag_causes.append(f'res_unk({len(reservation_unknown)}):{sample}')
+        if completed_save_failed:
+            flag_causes.append('comp_save_fail')
+        if query_failed and self._pending_full_library_refresh:
+            flag_causes.append('full_q_fail')
         self._classify_content_unknown(tasks, unknown, reservations, completed,
-                                       bool(reservation_unknown) or completed_save_failed
-                                       or query_failed and self._pending_full_library_refresh)
+                                       bool(flag_causes), flag_causes=flag_causes)
         self._stop_library_duplicates(downloader, [t for t in torrents if not self._is_content_completed(t)],
                                       deadline, previous, owned, pending)
         if not self._quick_mode:
@@ -17805,8 +17826,9 @@ class QbOptimizerPlus(_PluginBase):
         self._content_dup_checked, self._content_dup_unknown = checked, unknown
         self._library_dup_confirmed, self._library_dup_hashes = confirmed, hits
         self._other_active_keys, self._other_unexpanded_seasons = other_keys, other_seasons
+        reconcile_dl = min(deadline, max(tail_deadline, deadline - 0.5)) if math.isfinite(deadline) else math.inf
         reservation_unknown = self._reconcile_in_flight_reservations(
-            downloader, tasks, selected, unexpanded, deadline, queue_deadline=tail_deadline, retain=handoff_failed)
+            downloader, tasks, selected, unexpanded, deadline, queue_deadline=reconcile_dl, retain=handoff_failed)
         reservation_unknown.update(handoff_failed)
         unknown.update(reservation_unknown)
         for table in (self._started_content_keys, self._started_unexpanded_seasons):
@@ -17818,10 +17840,17 @@ class QbOptimizerPlus(_PluginBase):
                         or key not in self._content_in_flight_reservations and key in reservations):
                     del table[key]
         self._build_content_owners(tasks, holds)
+        flag_causes = []
+        if reservation_unknown:
+            sample = ','.join(sorted(k[:8] for k in reservation_unknown)[:3])
+            flag_causes.append(f'res_unk({len(reservation_unknown)}):{sample}')
+        if completed_save_failed:
+            flag_causes.append('comp_save_fail')
+        if any_full_query_failed and self._pending_full_library_refresh:
+            flag_causes.append('full_q_fail')
         self._classify_content_unknown(
             tasks, unknown, reservations, completed,
-            bool(reservation_unknown) or completed_save_failed
-            or (any_full_query_failed and self._pending_full_library_refresh))
+            bool(flag_causes), flag_causes=flag_causes)
         self._stop_library_duplicates(downloader, [t for t in torrents if not self._is_content_completed(t)],
                                       deadline, previous, owned, pending)
         self._restore_content_packs(downloader, tasks, self._content_targets, tail_deadline)
