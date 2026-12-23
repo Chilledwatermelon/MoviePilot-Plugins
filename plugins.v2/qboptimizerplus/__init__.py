@@ -120,7 +120,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.42"
+    plugin_version = "1.12.43"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -521,6 +521,7 @@ class QbOptimizerPlus(_PluginBase):
         self._clean_evidence_seen = set()
         self._wal_run_seq = getattr(self, '_wal_run_seq', 0) + 1
         self._wal_clear_counted = set()
+        self._wal_neg_revoked_in_run = defaultdict(set)
         self._emergency_low_disk = False
         self._started_paths = _PathIndex()
         self._conservative_paths = _PathIndex()
@@ -7401,17 +7402,15 @@ class QbOptimizerPlus(_PluginBase):
     _SEASON_TECH_STRIP_RE = re.compile(
         r'(?i)(?<![a-z0-9])(?:'
         + _PIXEL_DIM_GENERAL_PAT + r'|'
-        r'dts(?:[ ._-]*hd(?:[ ._-]*ma)?|[ ._-]*x)?(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'dts(?:[ ._-]*hd(?:[ ._-]*(?:ma|hr))?|[ ._-]*x)?(?:[ ._-]*\d(?:\.\d)?)?|'
         r'atmos(?:[ ._-]*\d(?:\.\d)?)?|'
-        r'truehd(?:[ ._-]*\d(?:\.\d)?)?|'
-        r'(?:e?ac[ ._-]?3|dd(?:\+|p)?|aac|flac|lpcm|opus|mp[23])(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'true[ ._-]?hd(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'(?:e[ ._-]?ac[ ._-]?3|(?<!e[ ._-])ac[ ._-]?3|dd(?:\+|p|[ ._-]?plus)?|aac|flac|lpcm|opus|mp[23])(?:[ ._-]*\d(?:\.\d)?)?|'
         r'(?:h[ ._-]?|x\.?)26[45]|avs[23]|'
         r'(?:(?:uhd|fhd|qhd|hd|sd|8k|4k|2k))?(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi](?:' + _TECH_GLUED_TAIL_PAT + r')*|'
         r'(?:uhd|fhd|qhd|hd|sd)?[48]k(?:' + _TECH_GLUED_TAIL_PAT + r')*|'
-        r'(?<![0-9.])(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]*(?:fps|hz)|'
-        r'(?<![0-9.])\d+(?:\.\d+)?[ ._-]*(?:kbps|mbps|gb|mb)|'
-        r'(?<![0-9.])(?:(?:10|12|8)[ ._-]*bits?|[2-9][ ._-]*audios?)|'
-        r'hdr(?:10(?:\+|plus)?)?|hevc|avc|sdr\d*'
+        r'(?<![0-9.])(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz)|'
+        r'hdr(?:10(?:\+|[ ._-]?plus)?)?|hevc|avc|sdr\d*'
         r')(?![a-z0-9])'
     )
     _SEASON_PLURAL_EXCLUSIONS = frozenset({
@@ -7423,49 +7422,119 @@ class QbOptimizerPlus(_PluginBase):
         'bytes', 'kbs', 'mbs', 'gbs', 'tbs',
         'dts', 'avs', 'ps', 'ios', 'macos', 'tvos', 'ipados', 'watchos', 'os', 'vs', 'es', 'eos',
     })
-    _PLATFORM_RELEASE_PAT = (
-        r'(?:(?:nf|netflix|amzn|amazon|dsnp|disney|atvp|apple|hmax|max|hbo|hulu|pcok|peacock|'
+    _KNOWN_PLATFORM_PAT = (
+        r'(?:nf|netflix|amzn|amazon|dsnp|disney|atvp|apple|hmax|max|hbo|hulu|pcok|peacock|'
         r'pmtp|paramount|stan|crav|bili|bilibili|iq|iqiyi|viki|viu|kktv|tving|wavve|abema|'
-        r'funi|hidive|mubi|sho|starz|amc|bbc|itvx|mytv|friday|hami|linetv|youku|wetv|tx|mgtv|'
-        r'nhk|wowow|dmm|unext|fod|tver|cr|yt)(?=$|[^a-zA-Z0-9])|'
-        r'(?-i:[A-Z]{2,8})(?=[ ._-]+(?i:web|blu|bd|dvd|hdtv|remux|2160|1080|720|4k|8k|hdr|dv|hevc|h\.?26|x26)))'
+        r'funi|hidive|mubi|sho|starz|amc|bbc|tvb|itvx|mytv|friday|hami|linetv|youku|wetv|tx|mgtv|'
+        r'nhk|wowow|dmm|unext|fod|tver|cr|yt)'
     )
+    _GLUED_AFTER_CH_NUM_PAT = (
+        r'(?!(?i:\.\d+[ ._-]?[km]bps|[ ._-]?[km]bps|0\d*(?:\.\d+)?[ ._-]?[km]bps|(?:fps|hz|bit|gib|mib|tb|gb|mb)(?=$|[^a-zA-Z0-9])))'
+        r'(?=$|[^0-9]|(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+        r'[248]k|3d|(?:8|10|12|16|24)[ ._-]?bit|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|'
+        r'[1-9]\d*(?:\.\d+)?[ ._-]?[km]bps|'
+        r'[2-9][ ._-]?audios?|' + _PIXEL_DIM_GENERAL_PAT + r')'
+    )
+    _CH_NEXT_COMMON_PAT = (
+        r'aac|(?:e[ ._-]?)?ac[ ._-]?3|atmos|true[ ._-]?hd|dts|dd(?:\+|p|[ ._-]?plus)?|flac|lpcm|pcm|opus|mp[23]|'
+        r'hdr|dovi|dolby|dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
+        r'web|blu|bd|dvd|tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
+        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hd|imax|hybrid|repack|proper|complete|full|end|fin|final|real|rerip|limited|uncut|extended|unrated|'
+        r'directors?|theatrical|internal|remastered|restored|'
+        r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
+        r'dual|multi|audio|subs?|dub|raw|chs|cht|chi|big[ ._-]?5|jpn|eng|v\d|'
+        + _KNOWN_PLATFORM_PAT
+    )
+    _SD_CONTROLLED_PAT = r'sd(?=$|[^a-zA-Z]|(?i:' + _CH_NEXT_COMMON_PAT + r'))'
+    _SHORT_SUB_TAIL_PAT = (
+        r'(?:sc|tc|gb)+(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|'
+        r'(?i:(?:v|ver|rev)\d|ep?\d|' + _CH_NEXT_COMMON_PAT + r'|' + _SD_CONTROLLED_PAT + r'))'
+    )
+    _3D_NEXT_PAT = (
+        r'(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|'
+        r'(?i:(?:v|ver|rev)\d|ep?\d|' + _SHORT_SUB_TAIL_PAT + r'|'
+        + _CH_NEXT_COMMON_PAT + r'|' + _SD_CONTROLLED_PAT + r'))'
+    )
+    _CH_UNIT_PAT = (
+        r'ch(?:'
+        r'(?=(?i:' + _CH_NEXT_COMMON_PAT + r'|' + _SD_CONTROLLED_PAT + r'|' + _SHORT_SUB_TAIL_PAT + r'))|'
+        r'(?!(?:s|t|i)(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z][a-z])))(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z]))'
+        r')'
+    )
+    _AUDIO_CH_PAT = (
+        r'(?:(?:[12567]\.[01]|20|21|51|61|71|[1-8])[ ._-]?' + _CH_UNIT_PAT
+        + r'|(?:[12567]\.[01]|20|21(?!60[pi])|51|61|71)' + _GLUED_AFTER_CH_NUM_PAT + r')'
+    )
+    _AUDIO_CODEC_WITH_CH_PAT = (
+        r'(?:(?:dolby[ ._-]?)?(?:atmos|true[ ._-]?hd|digital(?:[ ._-]?plus)?)|dts(?:[ ._-]?(?:hd(?!r)(?:[ ._-]?(?:ma|hr))?|x))?|'
+        r'dd(?:\+|p|[ ._-]?plus)|(?:e[ ._-]?)?ac[ ._-]?3|aac|flac|lpcm|pcm|opus|mp[23])(?:[ ._-]*' + _AUDIO_CH_PAT + r')?|'
+        r'dd(?:[ ._-]*' + _AUDIO_CH_PAT + r'|(?=$|[^a-zA-Z0-9]|(?i:[1-9]\d*(?:\.\d+)?[ ._-]?[km]bps)))|'
+        r'(?:(?:[12567]\.[01]|20|21|51|61|71|[1-8])[ ._-]?' + _CH_UNIT_PAT
+        + r'|[12567]\.[01]' + _GLUED_AFTER_CH_NUM_PAT + r')'
+    )
+    _CORE_TECH_NEXT_PAT = (
+        r'web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:[ ._-]?(?:rip|remux))?|dvd(?:[ ._-]?(?:rip|remux))?|'
+        r'tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|'
+        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hd|sd|'
+        r'hdr(?:10(?:\+|[ ._-]?plus)?)?|dovi|dolby(?:[ ._-]?(?:vision|atmos|digital(?:[ ._-]?plus)?|true[ ._-]?hd))?|'
+        r'dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
+        r'hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
+        + _AUDIO_CODEC_WITH_CH_PAT + r'|'
+        r'complete|full|end|fin|final|repack\d*|proper\d*|real|rerip|internal|limited|'
+        r'uncut|extended|unrated|directors?|theatrical|imax|hybrid|remastered|restored|'
+        r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
+        r'(?:multi|dual|[2-9])[ ._-]?audios?|multi|dual|audios?|subs?|dub|raw|'
+        r'chs|cht|big[ ._-]?5|jpn|eng|chi'
+    )
+    _TECH_AFTER_PLATFORM_PAT = (
+        r'(?i:\x01tech|(?:v|ver|rev)\d{1,2}(?![0-9])|e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*\d|'
+        + _SHORT_SUB_TAIL_PAT + r'|'
+        r'web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:[ ._-]?(?:rip|remux))?|dvd(?:[ ._-]?(?:rip|remux))?|tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|'
+        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|3d' + _3D_NEXT_PAT + r'|' + _PIXEL_DIM_GENERAL_PAT + r'|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|\d+(?:\.\d+)?[ ._-]?[km]bps|'
+        r'(?:19|20)\d{2}(?![0-9])|'
+        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hdr(?:10(?:\+|[ ._-]?plus)?)?|dovi|dolby(?:[ ._-]?(?:vision|atmos|digital(?:[ ._-]?plus)?|true[ ._-]?hd))?|'
+        r'dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
+        r'hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|(?:8|10|12|16|24)[ ._-]?bit|'
+        r'(?:' + _AUDIO_CODEC_WITH_CH_PAT + r')|'
+        r'(?:hd|sd|complete|full|end|fin|final|repack\d*|proper\d*|real|rerip|internal|limited|'
+        r'uncut|extended|unrated|directors?|theatrical|imax|hybrid|remastered|restored|'
+        r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
+        r'(?:multi|dual|[2-9])[ ._-]?audios?|multi|dual|audios?|subs?|dub|raw|chs|cht|big[ ._-]?5|jpn|eng|chi)'
+        r'(?=$|[^a-zA-Z0-9]|(?-i:[A-Z])|[0-9]|(?i:' + _CORE_TECH_NEXT_PAT + r')))'
+    )
+    _PLATFORM_RELEASE_PAT = (
+        r'(?:' + _KNOWN_PLATFORM_PAT + r'(?=$|[^a-zA-Z0-9]|' + _TECH_AFTER_PLATFORM_PAT + r')|'
+        r'(?-i:[A-Z]{2,8})(?=(?:[ ._-]+)?' + _TECH_AFTER_PLATFORM_PAT + r'))'
+    )
+    _CN_ROMAN_SINGLE_EXCLUSIONS = frozenset({
+        'tv', 'mv', 'pv', 'av', 'ov', 'dl', 'bl', 'gl', 'ai', 'ex', 'fx', 'mx', 'tx',
+    })
     _MEDIA_TAIL_NEXT_PAT = (
-        r'(?=$|[^a-zA-Z0-9]|(?i:(?:v|ver|rev)\d|ep?\d|'
-        r'complete|full|end|fin|final|repack|proper|real|rerip|internal|limited|uncut|extended|unrated|'
-        r'imax|hybrid|remastered|restored|remux|pack|batch|specials?|part|pt|cd|disc|vol|'
-        r'chs|cht|big5|jpn|eng|chi|(?:sc|tc|gb)(?=$|[^a-zA-Z0-9])|'
-        r'uhd|fhd|qhd|hd|sd|hdr|dv|dovi|dolby|sdr|hlg|edr|hevc|avc|av1|x26[45]|h\.?26[45]|'
-        r'web|blu|bd|dvd|hdtv|atmos|truehd|dts|ddp?|aac|flac|opus|e?ac3|'
+        r'(?=$|[^a-zA-Z0-9]|(?i:\x01tech|(?:v|ver|rev)\d|ep?\d|'
+        + _SHORT_SUB_TAIL_PAT + r'|'
+        + _CORE_TECH_NEXT_PAT + r'|'
         + _PLATFORM_RELEASE_PAT + r'|'
-        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[48]k|(?:10|12|8)bit|[1257]\.[01]|'
+        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|3d' + _3D_NEXT_PAT + r'|(?:8|10|12|16|24)[ ._-]?bit|'
         + _PIXEL_DIM_GENERAL_PAT + r'|'
-        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])?|(?:19|20)\d{2}))'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])?|\d+(?:\.\d+)?[ ._-]?[km]bps|(?:19|20)\d{2}))'
     )
     _MEDIA_TAG_WORD_PAT = (
         r'(?i:(?:e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*(?:\d|' + _ROMAN_RANGE_PAT + r'(?![a-zA-Z0-9]))|'
         r'(?:v|ver|rev)\d{1,2}(?![0-9])|'
-        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]' + _MEDIA_TAIL_NEXT_PAT + r'|[48]k' + _MEDIA_TAIL_NEXT_PAT + r'|'
-        + _PIXEL_DIM_GENERAL_PAT + _MEDIA_TAIL_NEXT_PAT + r'|'
-        r'(?:10|12|8)[ ._-]?bit' + _MEDIA_TAIL_NEXT_PAT + r'|'
-        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz)' + _MEDIA_TAIL_NEXT_PAT + r'|'
         r'(?:19|20)\d{2}(?![0-9])|'
         + _PLATFORM_RELEASE_PAT + r'|'
-        r'(?:web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:rip|remux)?|dvd(?:rip)?|hdtv|'
-        r'[hx]\.?26[45]|hevc|avc|av1|avs[23]|hdr(?:10(?:\+|plus)?)?|dovi|dolby(?:[ ._-]?vision)?|sdr\d*|hlg|edr|'
-        r'uhd|fhd|qhd|hd|sd|dv|'
-        r'(?:atmos|truehd|dts(?:[ ._-]?(?:hd(?:[ ._-]?(?:ma|hr))?|x))?|dd(?:\+|p)?|e?ac[ ._-]?3|aac|flac|opus)(?:[ ._-]*[1257]\.[01])?|'
-        r'complete|full|end|fin|final|repack\d*|proper\d*|real|rerip|internal|limited|uncut|extended|unrated|'
-        r'directors?|theatrical|imax|hybrid|remastered|restored|remux|pack|batch|boxset|collection|'
-        r'specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|multi|dual|subs?|dub|raw|'
-        r'chs|cht|sc|tc|gb|big5|jpn|eng|chi)'
+        r'(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k|3d|'
+        + _PIXEL_DIM_GENERAL_PAT + r'|'
+        r'(?:8|10|12|16|24)[ ._-]?bit|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|\d+(?:\.\d+)?[ ._-]?[km]bps|'
+        + _CORE_TECH_NEXT_PAT + r'|sc|tc|gb)'
         + _MEDIA_TAIL_NEXT_PAT + r'))'
     )
     _GLUED_TECH_START_PAT = (
-        r'(?=(?i:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]' + _MEDIA_TAIL_NEXT_PAT
-        + r'|' + _PIXEL_DIM_GENERAL_PAT + _MEDIA_TAIL_NEXT_PAT
-        + r'|[48]k' + _MEDIA_TAIL_NEXT_PAT
-        + r'|(?:10|12|8)[ ._-]?bit' + _MEDIA_TAIL_NEXT_PAT
+        r'(?=(?i:(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+        + _PIXEL_DIM_GENERAL_PAT + r'|[248]k|3d|(?:8|10|12|16|24)[ ._-]?bit)' + _MEDIA_TAIL_NEXT_PAT
         + r'|(?:19|20)\d{2}(?![0-9])))'
     )
     _SEASON_NUM_END_PAT = r'(?:(?![0-9])|' + _GLUED_TECH_START_PAT + r')'
@@ -7570,11 +7639,23 @@ class QbOptimizerPlus(_PluginBase):
                         and re.match(r'(?i)[pi]' + cls._MEDIA_TAIL_NEXT_PAT, after))
                     or (num_str in ('2', '4', '8')
                         and re.match(r'(?i)k' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                    or (num_str == '3'
+                        and re.match(r'(?i)d' + cls._MEDIA_TAIL_NEXT_PAT, after))
                     or (num_str in ('8', '10', '12')
-                        and re.match(r'(?i)bits?' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                        and re.match(r'(?i)-?bits?' + cls._MEDIA_TAIL_NEXT_PAT, after))
                     or (num_str in ('24', '25', '30', '48', '50', '60', '120')
                         and re.match(r'(?i)(?:fps|hz)' + cls._MEDIA_TAIL_NEXT_PAT, after))
-                    or re.match(r'(?i)(?:kbps|mbps|mb|gb)' + cls._MEDIA_TAIL_NEXT_PAT, after)
+                    or (not num_str.startswith('0')
+                        and re.match(r'(?i)(?:kbps|mbps|mb|gb|tb|gib|mib)' + cls._MEDIA_TAIL_NEXT_PAT, after)
+                        and not re.match(
+                            r'(?i)gb(?:[^a-zA-Z0-9\u4e00-\u9fff]|和|与|及)*'
+                            r'(?:big[ ._-]*5|b5(?![a-z0-9])|cht|chs|tc|sc|sub|jpn|eng|chi|kor|fre|ger|spa|'
+                            r'(?:cn|tw|hk|jp|kr|en|ass|srt|sup|ssa|vtt)(?![a-z0-9])|'
+                            r'简|簡|繁|中字|中文|中英|中日|中韩|中韓|英字|英文|日字|日文|韩字|韓字|韩文|韓文|'
+                            r'外挂|外掛|内封|內封|内嵌|內嵌|硬字|软字|軟字|特效|字幕|双语|雙語|双字|雙字|'
+                            r'多语|多語|多字|国语|國語|粤语|粵語|台配|港配)',
+                            after,
+                        ))
                 ):
                     break
                 if val < 1 or val > 99:
@@ -7604,19 +7685,53 @@ class QbOptimizerPlus(_PluginBase):
         norm = cls._normalize_pack_name(raw_text)
         if not norm:
             return True
-        s_tail = cls._GLUED_SEASON_TAIL_PAT
-        s_num_explicit = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}(?![0-9]))'
-        s_num_glued = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}' + s_tail + r')'
-        s_patterns = (
-            re.compile(r'(?i)(?<![a-z0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_explicit),
-            re.compile(r'(?i)(?<=[0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
-            re.compile(r'(?i)(?<![a-z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
-            re.compile(r'(?<=[a-zA-Z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
-            re.compile(r'(?<=[a-z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
-            re.compile(r'(?i)(?<=[a-z])s(?:\s+|[\s._\-:]{0,3}\s*)(0\d' + cls._GLUED_TECH_START_PAT + r'|0\d{1,3}' + s_tail + r')'),
-            re.compile(r'(?i)(?<=[a-z])s[\s._\-:]*[#\(\[\{【「『<]\s*(\d{1,4})(?![0-9])'),
-            re.compile(r'(?<=[A-Z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
-        )
+        compiled = getattr(cls, '_SEASON_CONSISTENT_COMPILED', None)
+        if compiled is None:
+            s_tail = cls._GLUED_SEASON_TAIL_PAT
+            s_num_explicit = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}(?![0-9]))'
+            s_num_glued = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}' + s_tail + r')'
+            roman_tail = cls._ROMAN_SEASON_TAIL_PAT
+            compiled = (
+                (
+                    re.compile(r'(?i)(?<![a-z0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_explicit),
+                    re.compile(r'(?i)(?<=[0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
+                    re.compile(r'(?i)(?<![a-z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
+                    re.compile(r'(?<=[a-zA-Z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
+                    re.compile(r'(?<=[a-z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
+                    re.compile(r'(?i)(?<=[a-z])s(?:\s+|[\s._\-:]{0,3}\s*)(0\d' + cls._GLUED_TECH_START_PAT + r'|0\d{1,3}' + s_tail + r')'),
+                    re.compile(r'(?i)(?<=[a-z])s[\s._\-:]*[#\(\[\{【「『<]\s*(\d{1,4})(?![0-9])'),
+                    re.compile(r'(?<=[A-Z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
+                ),
+                re.compile(
+                    r'(?i)(?:(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT
+                    + r'(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT
+                    + r')' + roman_tail + r'|'
+                    + r'(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'[零〇一二两兩三四五六七八九十百千]|'
+                    + r'(?<![a-z0-9])s(?:' + cls._ROMAN_SEASON_NOSEP_PAT + r'|'
+                    + r'(?:[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+))'
+                    + r'(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|'
+                    + r'(?:i|v|l)(?!\.[a-z](?:\.|$))))' + roman_tail + r'|'
+                    + r'(?<=[0-9])s(?:' + cls._ROMAN_SEASON_NOSEP_PAT + r'|'
+                    + r'(?:[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+))'
+                    + r'(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|'
+                    + r'(?:i|v|l)(?!\.[a-z](?:\.|$))))' + roman_tail + r'|'
+                    + r'(?<=(?:19|20)\d{2})s[ivxl]' + roman_tail + r'|'
+                    + r'(?:(?<![a-z0-9])|(?<=[a-zA-Z0-9]))s[\s._\-:]*[#\(\[\{【「『<]\s*(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')' + roman_tail + r'|'
+                    + cls._EN_ORDINAL_PAT + r'[ ._-]*(?:seasons?|series)(?![a-z0-9]))'
+                ),
+                re.compile(
+                    r'(?<=[a-z0-9])S(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r')' + roman_tail + r'|'
+                    r'(?<=[a-z0-9])S[IVXL]' + roman_tail + r'|'
+                    r'(?<=[A-Z])S' + cls._ROMAN_RANGE_MULTI_PAT.upper() + roman_tail + r'|'
+                    r'(?<=[a-zA-Z0-9])S(?:[\s._\-:#\(\[\{【「『<]+|(?=(?i:no)(?:\.|[\s._\-:#\(\[\{【「『<])))(?:'
+                    r'(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
+                    r'(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|X|V|I|L(?!\.[a-z](?:\.|$)))' + roman_tail
+                ),
+                re.compile(r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + s_num_explicit),
+                re.compile(r'(?i)(?<![0-9])(\d{1,2})\s*[x×]\s*(\d{1,3})(?:v\d{1,2})?' + s_tail),
+            )
+            cls._SEASON_CONSISTENT_COMPILED = compiled
+        s_patterns, roman_re1, roman_re2, season_kw_re, nxm_re = compiled
         for comp in norm.split('/'):
             if not comp:
                 continue
@@ -7637,47 +7752,33 @@ class QbOptimizerPlus(_PluginBase):
                 r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*季',
                 comp,
             ) or re.search(
-                r'(?<=[a-z])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*季',
+                r'(?<=[a-zA-Z0-9])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*季|'
+                r'(?<=[a-z])[IVXL]\s*季',
                 comp,
             ):
                 return False
+            for rm in re.finditer(r'(?<=[A-Z0-9])([IVXL])\s*季', comp):
+                word_m = re.search(r'([A-Za-z]+)$', comp[:rm.end(1)])
+                if not (word_m and word_m.group(1).lower() in cls._CN_ROMAN_SINGLE_EXCLUSIONS):
+                    return False
             for cm in re.finditer(r'(?<![0-9])(\d{1,2})\s*季', comp):
                 if int(cm.group(1)) not in target_seasons:
                     return False
-            stripped = cls._SEASON_TECH_STRIP_RE.sub(' ', comp)
+            stripped = cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', comp)
             # 2. 罗马数字、中文数字及英文词/序数词季号（含全大写/驼峰粘连、冒号/点/括号/编号符与完整发行/技术后缀，如 SII / KnotSIIREPACK / KnotSIIFull / KNOTS.II / S.IV / S[II]）。
-            roman_tail = cls._ROMAN_SEASON_TAIL_PAT
-            if re.search(
-                r'(?i)(?:(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT
-                + r'(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT
-                + r')' + roman_tail + r'|'
-                + r'(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'[零〇一二两兩三四五六七八九十百千]|'
-                + r'(?<![a-z0-9])s(?:' + cls._ROMAN_SEASON_NOSEP_PAT + r'|'
-                + r'[\s._\-:#\(\[\{【「『<]+(?:(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x|'
-                + r'(?:i|v|l)(?!\.[a-z](?:\.|$)))))' + roman_tail + r'|'
-                + r'(?:(?<![a-z0-9])|(?<=[a-zA-Z]))s[\s._\-:]*[#\(\[\{【「『<]\s*' + cls._ROMAN_RANGE_PAT + roman_tail + r'|'
-                + cls._EN_ORDINAL_PAT + r'[ ._-]*(?:seasons?|series)(?![a-z0-9]))',
-                stripped,
-            ) or re.search(
-                r'(?<=[a-z])S(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r')' + roman_tail + r'|'
-                r'(?<=[A-Z])S' + cls._ROMAN_RANGE_MULTI_PAT.upper() + roman_tail + r'|'
-                r'(?<=[a-zA-Z])S[\s._\-:#\(\[\{【「『<]+(?:'
-                r'(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?i:' + cls._ROMAN_RANGE_PAT + r')|'
-                r'(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r')|X|V|I|L(?!\.[a-z](?:\.|$)))' + roman_tail,
-                stripped,
-            ):
+            if roman_re1.search(stripped) or roman_re2.search(stripped):
                 return False
             for m in re.finditer(r'(?i)(?<![0-9])(\d{1,2})(?:st|nd|rd|th)[ ._-]*(?:seasons?|series)(?![a-z0-9])', stripped):
                 if int(m.group(1)) not in target_seasons:
                     return False
             # 3. 显式 Season / Seasons / Series（含括号/编号符/No./标题粘连及分辨率拆分，如 Season022160p23.976fps / Season [02]）+ 逐段范围消费。
-            for m in re.finditer(r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + s_num_explicit, stripped):
+            for m in season_kw_re.finditer(stripped):
                 first_val = int(m.group(1))
                 nums = cls._consume_season_tail(first_val, stripped[m.end():])
                 if not nums or not nums <= target_seasons:
                     return False
             # 4. NxM 季集写法（支持标题粘连 Show2x02、1 位集号、乘号、版本及合法发行/技术后缀如 2x02WEB-DL，像素分辨率已在上方剥离）。
-            for m in re.finditer(r'(?i)(?<![0-9])(\d{1,2})\s*[x×]\s*(\d{1,3})(?:v\d{1,2})?' + s_tail, stripped):
+            for m in nxm_re.finditer(stripped):
                 val = int(m.group(1))
                 if 1 <= val <= 50 and val not in target_seasons:
                     return False
@@ -9067,7 +9168,7 @@ class QbOptimizerPlus(_PluginBase):
             text = text[len('/mnt/media/'):]
         return text.lstrip('/')
 
-    def _receipt_state(self, record, expected_size, details=None, *, deadline=math.inf):
+    def _receipt_state(self, record, expected_size, details=None, *, deadline=math.inf, check_size=True):
         try:
             if time.monotonic() >= deadline:
                 return 'UNKNOWN'
@@ -9081,16 +9182,40 @@ class QbOptimizerPlus(_PluginBase):
                     return json.loads(path.read_text(encoding='utf-8'))
                 loaded = (self._bounded_rpc(_load_receipts, deadline) if math.isfinite(deadline) else _load_receipts())
                 if not isinstance(loaded, Mapping) or time.monotonic() >= deadline:
+                    self._receipts_cache = None
+                    return 'UNKNOWN'
+                if 'receipts' not in loaded:
+                    self._receipts_cache = None
                     return 'UNKNOWN'
                 raw_receipts = loaded['receipts']
                 if isinstance(raw_receipts, dict):
-                    raw_receipts = list(raw_receipts.values())
+                    raw_items = list(raw_receipts.values())
+                elif isinstance(raw_receipts, list):
+                    raw_items = raw_receipts
+                else:
+                    self._receipts_cache = None
+                    return 'UNKNOWN'
                 index: Dict[Tuple[str, str], list] = {}
-                for item in raw_receipts:
+                for item in raw_items:
                     if not isinstance(item, Mapping):
-                        continue
-                    acct = str(item['account_id'])
+                        self._receipts_cache = None
+                        return 'UNKNOWN'
+                    if 'account_id' not in item or 'target_path' not in item:
+                        self._receipts_cache = None
+                        return 'UNKNOWN'
+                    raw_acct = item['account_id']
+                    if not isinstance(raw_acct, (str, int)) or isinstance(raw_acct, bool) or not str(raw_acct).strip():
+                        self._receipts_cache = None
+                        return 'UNKNOWN'
                     tpath = item['target_path']
+                    if not isinstance(tpath, str) or not tpath.strip():
+                        self._receipts_cache = None
+                        return 'UNKNOWN'
+                    if any(item.get(f) is not None and not isinstance(item.get(f), str)
+                           for f in ('status', 'task_status', 'phase')):
+                        self._receipts_cache = None
+                        return 'UNKNOWN'
+                    acct = str(raw_acct).strip()
                     index.setdefault((acct, self._norm_receipt_path(tpath)), []).append(item)
                 self._receipts_cache = (key, loaded, index)
             if time.monotonic() >= deadline:
@@ -9103,7 +9228,7 @@ class QbOptimizerPlus(_PluginBase):
             account = (self._field(record, 'account_id') or self._field(dest, 'account_id')
                        or self._spool_account_id or data.get('account_id'))
             target = self._field(record, 'target_path') or self._field(dest, 'path') or self._field(record, 'dest')
-            if (not account or not target or expected_size <= 0 or
+            if (not account or not target or (check_size and expected_size <= 0) or
                     (self._spool_account_id and str(account) != str(self._spool_account_id))):
                 return 'UNKNOWN'
             norm_target = self._norm_receipt_path(target)
@@ -9115,30 +9240,37 @@ class QbOptimizerPlus(_PluginBase):
             def order(item):
                 return (self._timestamp(item.get('updated_at') or item.get('created_at') or item.get('uploaded_at')),
                         self._to_int(item.get('task_id') or item.get('id'), 0))
+            def _size_ok(item):
+                sz = item.get('size')
+                bu = item.get('bytes_uploaded')
+                if check_size:
+                    return sz == expected_size and bu == expected_size
+                return isinstance(sz, int) and not isinstance(sz, bool) and sz > 0 and bu == sz
             latest = max(matches, key=order)
             if (any(re.search('FAILED|ERROR|CANCELLED|CANCELED', str(latest.get(field)), re.I)
                     for field in ('status', 'task_status', 'phase'))
                     or ((latest.get('status') == 'DONE' or latest.get('task_status') == 'SUCCEEDED'
                          or latest.get('phase') == 'COMPLETED')
-                        and (latest.get('size') != expected_size or latest.get('bytes_uploaded') != expected_size))):
+                        and not _size_ok(latest))):
                 if details is not None:
                     details['receipt_error'] = True
                 return 'UNKNOWN'
             if any((not order(item)[0] or order(item) >= order(latest))
                    and (item.get('task_status') != 'SUCCEEDED' or item.get('status') != 'DONE'
-                        or item.get('phase') != 'COMPLETED' or item.get('size') != expected_size
-                        or item.get('bytes_uploaded') != expected_size or not self._timestamp(item.get('uploaded_at')))
+                        or item.get('phase') != 'COMPLETED' or not _size_ok(item)
+                        or not self._timestamp(item.get('uploaded_at')))
                    for item in matches):
                 return 'UPLOAD_PENDING'
             uploaded = self._timestamp(latest.get('uploaded_at'))
             if (latest.get('status') == 'DONE' and latest.get('task_status') == 'SUCCEEDED'
-                    and latest.get('phase') == 'COMPLETED' and latest.get('bytes_uploaded') == latest.get('size') == expected_size
+                    and latest.get('phase') == 'COMPLETED' and _size_ok(latest)
                     and uploaded and self._record_ts(record) - 60 <= uploaded <= sampled + 5):
                 if details is not None:
                     details['uploaded_at'] = uploaded
                 return 'CONFIRMED'
             return 'UPLOAD_PENDING'
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            self._receipts_cache = None
             return 'UNKNOWN'
 
     def _diskless_owner(self, downloader, owner, *, read_only=False):
@@ -10080,11 +10212,28 @@ class QbOptimizerPlus(_PluginBase):
                 saved = confirmed.get(str(index), {})
                 latest = max(matching, key=self._history_order) if matching else None
                 saved_target = saved.get('target_path') or saved.get('dest')
-                if (index in media and not exists and not history_unavailable and torrent.added_on
+                orig_wal_pending_meta = (orig_library_skipped_pending.get(str(index))
+                                         if isinstance(orig_library_skipped_pending.get(str(index)), Mapping) else None)
+                wal_neg_revoked = self.__dict__.setdefault('_wal_neg_revoked_in_run', defaultdict(set))
+                if orig_wal_pending_meta is not None and index in wal_neg_revoked.get(torrent_hash, ()):
+                    d1_incomplete_files.add(index)
+                    if evidence in ('CONFIRMED', 'LOCAL_PRESENT'):
+                        evidence = 'UNKNOWN'
+                if (index in media and (not exists or orig_wal_pending_meta is not None)
+                        and not history_unavailable and torrent.added_on
                         and (matching or str(index) not in prior_moved)
                         and saved.get('src') in sources and saved_target and saved.get('size') == file.size > 0
                         and self._timestamp(saved.get('uploaded_at')) > 0):
-                    if not matching:
+                    latest_target = (
+                        (self._transfer_target_path(latest) or self._field(latest, 'dest') or '')
+                        if latest is not None else ''
+                    )
+                    same_cached_target = bool(
+                        matching and latest_target
+                        and self._norm_receipt_path(latest_target) == self._norm_receipt_path(saved_target)
+                    )
+                    if not matching or (orig_wal_pending_meta is not None and not same_cached_target):
+                        is_cache_only_neg = bool(matching)
                         if self._enable_spool_guard:
                             probe_details = {}
                             saved_row = dict(account_id=saved.get('account_id') or self._spool_account_id,
@@ -10100,22 +10249,54 @@ class QbOptimizerPlus(_PluginBase):
                                 and self._same_size_target(cached_dest, file.size, deadline=cache_dl)
                             )
                             timed_out_cache = timed_out_cache or time.monotonic() >= cache_dl or time.monotonic() >= round_dl
-                            if (not timed_out_cache and cache_same_size
+                            if (not is_cache_only_neg and not exists and not timed_out_cache and cache_same_size
                                     and not any(self._field(row, 'status') not in (True, 1)
                                                 and self._record_ts(row) >= self._timestamp(saved['uploaded_at'])
                                                 for path in sources for row in prior.get(path, []))):
                                 library.add(index)
                                 live_cache.add(index)
-                            if not timed_out_cache and (recheck_state == 'CONFIRMED' or probe_details.get('receipt_missing')):
-                                evidence = 'CONFIRMED'
-                            elif not timed_out_cache:
+                            if timed_out_cache:
+                                if orig_wal_pending_meta is not None:
+                                    d1_incomplete_files.add(index)
+                                    wal_neg_revoked[torrent_hash].add(index)
+                                    if exists or is_cache_only_neg:
+                                        confirmed.pop(str(index), None)
+                                        evidence = 'UNKNOWN'
+                            elif recheck_state == 'CONFIRMED' or probe_details.get('receipt_missing'):
+                                if orig_wal_pending_meta is not None and not cache_same_size:
+                                    confirmed.pop(str(index), None)
+                                    d1_incomplete_files.add(index)
+                                    wal_neg_revoked[torrent_hash].add(index)
+                                    evidence = 'UNKNOWN'
+                                elif not is_cache_only_neg and not exists:
+                                    evidence = 'CONFIRMED'
+                            else:
                                 if probe_details.get('receipt_error'):
                                     details['receipt_error'] = True
                                 confirmed.pop(str(index), None)
+                                if orig_wal_pending_meta is not None and (
+                                    recheck_state in ('UPLOAD_PENDING', 'UNKNOWN') or probe_details.get('receipt_error')
+                                ):
+                                    d1_incomplete_files.add(index)
+                                    wal_neg_revoked[torrent_hash].add(index)
+                                    evidence = 'UPLOAD_PENDING' if recheck_state == 'UPLOAD_PENDING' else 'UNKNOWN'
                         else:
-                            if time.monotonic() < round_dl:
+                            if orig_wal_pending_meta is not None:
+                                cache_dl = min(round_dl, time.monotonic() + 2.0)
+                                cached_dest = saved.get('dest') or saved_target
+                                if (time.monotonic() < cache_dl and time.monotonic() < round_dl
+                                        and self._same_size_target(cached_dest, file.size, deadline=cache_dl)
+                                        and time.monotonic() < cache_dl and time.monotonic() < round_dl):
+                                    if not is_cache_only_neg and not exists:
+                                        evidence = 'CONFIRMED'
+                                else:
+                                    confirmed.pop(str(index), None)
+                                    d1_incomplete_files.add(index)
+                                    wal_neg_revoked[torrent_hash].add(index)
+                                    evidence = 'UNKNOWN'
+                            elif not is_cache_only_neg and not exists and time.monotonic() < round_dl:
                                 evidence = 'CONFIRMED'
-                    elif (details.get('receipt_missing') and time.monotonic() < round_dl
+                    elif (not exists and details.get('receipt_missing') and time.monotonic() < round_dl
                           and self._record_ts(latest) <= self._timestamp(saved['uploaded_at'])
                           and self._norm_receipt_path(self._transfer_target_path(latest)) == self._norm_receipt_path(saved_target)):
                         evidence = 'CONFIRMED'
@@ -10139,8 +10320,6 @@ class QbOptimizerPlus(_PluginBase):
                                  if isinstance(library_skipped.get(str(index)), Mapping) else None)
                 lib_pending_meta = (library_skipped_pending.get(str(index))
                                     if isinstance(library_skipped_pending.get(str(index)), Mapping) else None)
-                orig_wal_pending_meta = (orig_library_skipped_pending.get(str(index))
-                                         if isinstance(orig_library_skipped_pending.get(str(index)), Mapping) else None)
                 is_lib_skipped = (
                     index not in identity_mismatch
                     and file.priority == 0
@@ -10163,7 +10342,8 @@ class QbOptimizerPlus(_PluginBase):
                     )
                 )
                 want_lib_guard = (
-                    index in media and not exists and not read_only and not history_unavailable
+                    index in media and (not exists or orig_wal_pending_meta is not None)
+                    and not read_only and not history_unavailable
                     and getattr(self, '_enable_library_dup_guard', False)
                     and (needs_d1 or evidence == 'CONFIRMED' or bool(matching)
                          or str(index) in confirmed or str(index) in prior_moved)
@@ -10211,6 +10391,7 @@ class QbOptimizerPlus(_PluginBase):
                                         temp_bundle[2] if len(temp_bundle) > 2 else None,
                                         temp_bundle[3] if len(temp_bundle) > 3 else None,
                                         temp_bundle[4] if len(temp_bundle) > 4 else None,
+                                        temp_bundle[5] if len(temp_bundle) > 5 else None,
                                     )
                                 else:
                                     tmdb = self._strict_nonneg_int(self._field(hist, 'tmdbid'))
@@ -10230,8 +10411,10 @@ class QbOptimizerPlus(_PluginBase):
                                                         dict(getattr(self, '_last_transfer_imported_seasons', {})),
                                                         dict(getattr(self, '_last_transfer_own_targets', {})),
                                                         dict(getattr(self, '_last_transfer_own_evidence', {})),
+                                                        dict(getattr(self, '_last_transfer_cross_evidence', {})),
                                                     )
-                                                    extra[tmdb] = bundle
+                                                    if not exists:
+                                                        extra[tmdb] = bundle
                                                     break
                                                 if time.monotonic() < db_dl or time.monotonic() + 1.5 >= round_dl:
                                                     break
@@ -10265,10 +10448,16 @@ class QbOptimizerPlus(_PluginBase):
                                                 for k_ev, v_ev in fresh_own_ev.items():
                                                     if k_ev[1] == tmdb:
                                                         own_ev_all[k_ev] = set(v_ev)
+                                                fresh_cross_ev = dict(getattr(self, '_last_transfer_cross_evidence', {}))
+                                                cross_ev_all = self.__dict__.setdefault('_content_cross_evidence', {})
+                                                cross_ev_all.pop(tmdb, None)
+                                                if tmdb in fresh_cross_ev:
+                                                    cross_ev_all[tmdb] = set(fresh_cross_ev[tmdb])
                                                 self._merge_content_targets({tmdb}, fresh_res, incremental=True)
                                                 lib_guard_bundle = (
                                                     getattr(self, '_content_targets', None),
                                                     getattr(self, '_content_target_ts', None),
+                                                    None,
                                                     None,
                                                     None,
                                                     None,
@@ -10277,6 +10466,7 @@ class QbOptimizerPlus(_PluginBase):
                                         lib_guard_bundle = (
                                             getattr(self, '_content_targets', None),
                                             getattr(self, '_content_target_ts', None),
+                                            None,
                                             None,
                                             None,
                                             None,
@@ -10307,7 +10497,9 @@ class QbOptimizerPlus(_PluginBase):
                             )
                             if own_neg.get('has_transfer_evidence'):
                                 has_transfer_evidence.add(index)
-                            if own_neg.get('probe_error') or time.monotonic() >= neg_dl or time.monotonic() >= round_dl:
+                            if (own_neg.get('probe_error') or own_neg.get('upload_pending')
+                                    or own_neg.get('transfer_failed') or own_neg.get('receipt_error')
+                                    or time.monotonic() >= neg_dl or time.monotonic() >= round_dl):
                                 d1_incomplete_files.add(index)
                             own_neg_blocked = bool(
                                 own_neg.get('transfer_failed') or own_neg.get('receipt_error')
@@ -10328,16 +10520,28 @@ class QbOptimizerPlus(_PluginBase):
                                     evidence = 'UPLOAD_PENDING'
                                 else:
                                     evidence = 'UNKNOWN'
-                            elif not matching and needs_d1 and evidence == 'UNKNOWN' and file_keys:
+                            elif (needs_d1 and file_keys
+                                  and ((not matching and not exists and evidence == 'UNKNOWN')
+                                       or orig_wal_pending_meta is not None)):
+                                allow_positive_d1 = bool(not matching and not exists and evidence == 'UNKNOWN')
                                 file_dl = min(round_dl, time.monotonic() + 2.0)
                                 gd = {}
-                                if (self._guard_library_file_confirmed(
-                                        torrent, file, file_keys, lib_guard_bundle[0], lib_guard_bundle[1], file_dl,
-                                        imported_seasons=lib_guard_bundle[2],
-                                        own_targets=(lib_guard_bundle[3] if len(lib_guard_bundle) > 3 else None),
-                                        self_only=lib_guard_self_only,
-                                        out_details=gd)
-                                        and time.monotonic() < file_dl and time.monotonic() < round_dl):
+                                cross_ev_map = (
+                                    self.__dict__.get('_content_cross_evidence')
+                                    if (len(lib_guard_bundle) <= 5 or lib_guard_bundle[5] is None)
+                                    else lib_guard_bundle[5]
+                                )
+                                d1_ok = self._guard_library_file_confirmed(
+                                    torrent, file, file_keys, lib_guard_bundle[0], lib_guard_bundle[1], file_dl,
+                                    imported_seasons=lib_guard_bundle[2],
+                                    own_targets=(lib_guard_bundle[3] if len(lib_guard_bundle) > 3 else None),
+                                    self_only=lib_guard_self_only,
+                                    negative_only=(not allow_positive_d1),
+                                    strict_cross_negative=(orig_wal_pending_meta is not None),
+                                    cross_evidence=cross_ev_map,
+                                    out_details=gd,
+                                )
+                                if allow_positive_d1 and d1_ok and time.monotonic() < file_dl and time.monotonic() < round_dl:
                                     evidence = 'CONFIRMED'
                                     guard_lib_matched.add(index)
                                     if not wal_round_invalid and file.priority == 0 and (index in skipped or index in lib_pending_idx):
@@ -10346,36 +10550,47 @@ class QbOptimizerPlus(_PluginBase):
                                         library_skipped_pending.pop(str(index), None)
                                         lib_pending_idx.discard(index)
                                         legacy_unmigrated.discard(index)
-                                else:
+                                elif not d1_ok or time.monotonic() >= file_dl or time.monotonic() >= round_dl:
                                     if gd.get('has_transfer_evidence') or gd.get('probe_error'):
                                         has_transfer_evidence.add(index)
-                                    if gd.get('probe_error') or time.monotonic() >= file_dl or time.monotonic() >= round_dl:
+                                    if (gd.get('probe_error') or gd.get('upload_pending') or gd.get('receipt_error')
+                                            or time.monotonic() >= file_dl or time.monotonic() >= round_dl):
                                         d1_incomplete_files.add(index)
                                     if gd.get('receipt_error'):
                                         details['receipt_error'] = True
                                     if gd.get('upload_pending'):
                                         evidence = 'UPLOAD_PENDING'
-                # 本会话负向取证未完成（如查库超时）时，严禁放行未完成全量负向核验的 CONFIRMED 结果。
-                if evidence == 'CONFIRMED' and not exists and index in d1_incomplete_files:
+                # 本会话负向取证未完成（如查库超时/异常跨哈希/缓存失效）时，严禁放行未完成全量负向核验的 CONFIRMED/LOCAL_PRESENT 结果。
+                if evidence in ('CONFIRMED', 'LOCAL_PRESENT') and (not exists or orig_wal_pending_meta is not None) and index in d1_incomplete_files:
                     evidence = 'UNKNOWN'
                     library.discard(index)
                     live_cache.discard(index)
                     exact.discard(index)
                     guard_lib_matched.discard(index)
                     prior_moved.pop(str(index), None)
+                    confirmed.pop(str(index), None)
                 matching_size_ok = False
-                if evidence == 'CONFIRMED' and not exists and matching:
+                if evidence == 'CONFIRMED' and matching and (not exists or orig_wal_pending_meta is not None):
                     dest_chk = self._field(latest, 'dest') or self._field(self._item_info(latest, 'dest_fileitem'), 'path') or ''
                     size_dl = min(round_dl, time.monotonic() + 2.0)
                     if time.monotonic() >= size_dl:
                         evidence = 'UNKNOWN'
+                        d1_incomplete_files.add(index)
                     else:
                         matching_size_ok = self._same_size_target(dest_chk, file.size, deadline=size_dl)
                         if time.monotonic() >= size_dl or time.monotonic() >= round_dl:
                             matching_size_ok = False
                             evidence = 'UNKNOWN'
-                if evidence == 'CONFIRMED' and not exists and time.monotonic() >= round_dl:
+                            d1_incomplete_files.add(index)
+                        elif orig_wal_pending_meta is not None and not matching_size_ok:
+                            evidence = 'UNKNOWN'
+                            d1_incomplete_files.add(index)
+                if evidence == 'CONFIRMED' and (not exists or orig_wal_pending_meta is not None) and time.monotonic() >= round_dl:
                     evidence = 'UNKNOWN'
+                    d1_incomplete_files.add(index)
+                # 原始 WAL 索引存在同源当会话整理记录但最终未能确诊放行（含 [null]/过期回执/大小不符/copy/实盘大小核验超时）时，严禁提前清除 WAL。
+                if orig_wal_pending_meta is not None and matching and evidence != 'CONFIRMED':
+                    d1_incomplete_files.add(index)
                 if completed_full and index in media and not exists:
                     if not (index in stale_skipped and file.priority == 0 and not matching and str(index) not in prior_moved):
                         if not matching and evidence == 'UNKNOWN':
@@ -10402,7 +10617,13 @@ class QbOptimizerPlus(_PluginBase):
                                        account_id=self._field(latest, 'account_id') or self._field(dest_info, 'account_id') or self._spool_account_id)
                         confirmed[str(index)] = details
                     if exists:
-                        if index in lib_pending_idx:
+                        wal_neg_keep = (
+                            orig_wal_pending_meta is not None
+                            and (index in d1_incomplete_files
+                                 or evidence in ('TRANSFER_FAILED', 'UPLOAD_PENDING')
+                                 or bool(details.get('receipt_error')))
+                        )
+                        if index in lib_pending_idx or wal_neg_keep:
                             # 存在待对账 WAL 时，普通文件存在也必须遵守宽限期与两轮独立确认，结合进度与实际大小识别未完成载荷。
                             key = str(index)
                             incomplete_local = (
@@ -10616,6 +10837,8 @@ class QbOptimizerPlus(_PluginBase):
             history_unavailable
             or lib_guard_incomplete
             or bool(d1_incomplete_files & orig_wal_idxs)
+            or any(states.get(str(i)) in ('TRANSFER_FAILED', 'UPLOAD_PENDING') for i in orig_wal_idxs)
+            or bool(set(receipt_errors) & orig_wal_idxs)
             or time.monotonic() >= round_dl_after
         )
         if not read_only and orig_library_skipped_pending and (wal_round_invalid or wal_evidence_incomplete):
@@ -10868,7 +11091,7 @@ class QbOptimizerPlus(_PluginBase):
         candidates = []
         for t_id in tmdbs:
             for item in own_evidence_map.get((self_hash, t_id), ()):
-                if isinstance(item, tuple) and len(item) == 12 and self._valid_epoch(item[1]) and item[1] >= cutoff:
+                if isinstance(item, tuple) and len(item) == 12 and (not self._valid_epoch(item[1]) or item[1] >= cutoff):
                     candidates.append(item)
         if not candidates:
             return out
@@ -10894,7 +11117,7 @@ class QbOptimizerPlus(_PluginBase):
                 (bool(src_norm) and src_norm in sources_norm)
                 or (src_s is not None and src_e is not None and (src_s, src_e) in file_se)
                 or (bool(file_se) and bool(tv_se) and bool(file_se & tv_se))
-                or (file_is_movie and is_movie and all_media_count == 1)
+                or (is_movie and all_media_count == 1 and (file_is_movie or not file_se))
                 or (all_media_count == 1 and bool(src_base) and src_base == file_base)
             )
             if matched_file:
@@ -10905,8 +11128,15 @@ class QbOptimizerPlus(_PluginBase):
         dest_groups = defaultdict(list)
         empty_dest_groups = defaultdict(list)
         latest_ok_by_src = {}
+        invalid_ts_items = []
         for item in matched_items:
             dest, row_ts, order, status_ok, row_size, src_norm, src_base, src_s, src_e, tv_se, is_movie, path_conflict = item
+            if not self._valid_epoch(row_ts):
+                out['probe_error'] = True
+                if not status_ok:
+                    out['transfer_failed'] = True
+                invalid_ts_items.append(item)
+                continue
             src_key = src_norm or src_base or (f'se:{src_s}:{src_e}' if src_s is not None and src_e is not None else '')
             if dest:
                 dest_groups[(src_key, self._norm_receipt_path(dest))].append(item)
@@ -10916,6 +11146,18 @@ class QbOptimizerPlus(_PluginBase):
                         latest_ok_by_src[src_key] = order
             else:
                 empty_dest_groups[src_key].append(item)
+        if invalid_ts_items and self._enable_spool_guard:
+            for item in invalid_ts_items:
+                dest = item[0]
+                if not dest or time.monotonic() >= deadline:
+                    continue
+                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=None)
+                r_det = {}
+                r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                if r_det.get('receipt_error'):
+                    out['receipt_error'] = True
+                if r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'):
+                    out['upload_pending'] = True
 
         eval_items = []
         for grp in dest_groups.values():
@@ -10996,11 +11238,14 @@ class QbOptimizerPlus(_PluginBase):
         return out
 
     def _guard_library_file_confirmed(self, torrent, file, file_keys, targets, target_ts, deadline, *,
-                                      imported_seasons=None, own_targets=None, self_only=False, out_details=None):
+                                      imported_seasons=None, own_targets=None, self_only=False,
+                                      negative_only=False, strict_cross_negative=False,
+                                      cross_evidence=None, out_details=None):
         if not file_keys or time.monotonic() >= deadline:
             return False
         own_map = self.__dict__.get('_content_own_targets') if own_targets is None else own_targets
-        if not targets and not own_map:
+        cross_map = self.__dict__.get('_content_cross_evidence') if cross_evidence is None else cross_evidence
+        if not targets and not own_map and not (strict_cross_negative and cross_map):
             return False
         self_hash = str(getattr(torrent, 'hash', '') or '').lower()
         valid_added = self._valid_epoch(getattr(torrent, 'added_on', None))
@@ -11049,6 +11294,7 @@ class QbOptimizerPlus(_PluginBase):
                         matched = True
                     return
                 if not self._valid_epoch(row_ts):
+                    key_probe_error = True
                     return
                 dest_size = None
                 if dest_exists is True:
@@ -11113,6 +11359,18 @@ class QbOptimizerPlus(_PluginBase):
                         cross_probe_error = True
                         continue
                     if dest_exists is not True:
+                        if self._enable_spool_guard:
+                            if not self._valid_epoch(row_ts):
+                                cross_probe_error = True
+                            else:
+                                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                                r_det = {}
+                                r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                                if (time.monotonic() >= deadline
+                                        or r_state == 'UNKNOWN'
+                                        or r_det.get('receipt_error')
+                                        or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                                    cross_probe_error = True
                         continue
                     if not self._enable_spool_guard:
                         if time.monotonic() < deadline:
@@ -11121,6 +11379,7 @@ class QbOptimizerPlus(_PluginBase):
                             cross_probe_error = True
                         continue
                     if not self._valid_epoch(row_ts):
+                        cross_probe_error = True
                         continue
                     try:
                         dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
@@ -11133,6 +11392,14 @@ class QbOptimizerPlus(_PluginBase):
                         cross_probe_error = True
                         continue
                     if dest_size <= 0:
+                        rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                        r_det = {}
+                        r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                        if (time.monotonic() >= deadline
+                                or r_state == 'UNKNOWN'
+                                or r_det.get('receipt_error')
+                                or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                            cross_probe_error = True
                         continue
                     rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
                     r_det = {}
@@ -11154,14 +11421,120 @@ class QbOptimizerPlus(_PluginBase):
                         seen_own_dests.add((dest, row_ts))
                         _check_own_target(dest, row_ts, allow_confirm=False)
 
+            # 3. 原始 WAL 严格负向扫描：补查因 status=False / dest 为空仅 dest_fileitem.path / 路径冲突而未进入正向 targets 的跨哈希异常记录。
+            if strict_cross_negative and not self_only and cross_map:
+                key_tmdb = key[1] if isinstance(key, tuple) and len(key) > 1 else None
+                key_se = {(key[5], key[6])} if isinstance(key, tuple) and len(key) >= 7 and key[0] == 'tv' else set()
+                key_is_movie = isinstance(key, tuple) and len(key) >= 2 and key[0] == 'movie'
+                raw_lk_set = set(raw_lookup_keys)
+                checked_targets = {
+                    (owner, self._norm_receipt_path(dest))
+                    for lkey in raw_lookup_keys
+                    for dest, owner in (targets or {}).get(lkey, ())
+                    if dest
+                }
+                cross_groups = defaultdict(list)
+                empty_cross_groups = defaultdict(list)
+                latest_ok_by_owner = {}
+                for item in (cross_map.get(key_tmdb, ()) if key_tmdb else ()):
+                    c_owner, c_dest, c_ts, c_order, c_ok, c_size, c_keys, c_se, c_movie, c_conflict = item
+                    if self_hash and c_owner == self_hash:
+                        continue
+                    key_hit = (
+                        bool(c_keys and (c_keys & raw_lk_set))
+                        or (not c_keys and ((bool(key_se) and bool(c_se) and bool(key_se & c_se))
+                                            or (key_is_movie and c_movie)))
+                    )
+                    if not key_hit:
+                        continue
+                    if not self._valid_epoch(c_ts):
+                        cross_probe_error = True
+                        continue
+                    if c_dest:
+                        c_norm = self._norm_receipt_path(c_dest)
+                        cross_groups[(c_owner, c_norm)].append(item)
+                        if c_ok and not c_conflict:
+                            prev_o = latest_ok_by_owner.get(c_owner)
+                            if prev_o is None or c_order > prev_o:
+                                latest_ok_by_owner[c_owner] = c_order
+                    else:
+                        empty_cross_groups[c_owner].append(item)
+                cross_eval = []
+                for grp in cross_groups.values():
+                    max_o = max(it[3] for it in grp)
+                    latest_g = [it for it in grp if it[3] == max_o]
+                    if len({(it[4], it[5], it[9]) for it in latest_g}) > 1:
+                        cross_probe_error = True
+                    cross_eval.extend(latest_g)
+                for c_owner, grp in empty_cross_groups.items():
+                    max_o = max(it[3] for it in grp)
+                    ok_o = latest_ok_by_owner.get(c_owner)
+                    if ok_o is not None and ok_o > max_o:
+                        continue
+                    latest_g = [it for it in grp if it[3] == max_o]
+                    cross_eval.extend(latest_g)
+                for c_owner, c_dest, c_ts, c_order, c_ok, c_size, c_keys, c_se, c_movie, c_conflict in cross_eval:
+                    if not c_ok or c_conflict:
+                        cross_probe_error = True
+                        continue
+                    if not c_dest:
+                        continue
+                    c_norm = self._norm_receipt_path(c_dest)
+                    if (c_owner, c_norm) in checked_targets:
+                        continue
+                    if time.monotonic() >= deadline:
+                        cross_probe_error = True
+                        break
+                    try:
+                        c_exists = self._content_dest_exists(c_dest, deadline, fresh=True)
+                    except Exception:
+                        c_exists = None
+                    if c_exists is None or time.monotonic() >= deadline:
+                        cross_probe_error = True
+                        continue
+                    if not self._enable_spool_guard:
+                        continue
+                    if not self._valid_epoch(c_ts):
+                        cross_probe_error = True
+                        continue
+                    if c_exists is not True:
+                        rec = dict(target_path=c_dest, dest=c_dest, account_id=self._spool_account_id, date=c_ts)
+                        r_det = {}
+                        r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                        if (time.monotonic() >= deadline or r_state == 'UNKNOWN' or r_det.get('receipt_error')
+                                or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                            cross_probe_error = True
+                        continue
+                    try:
+                        c_sz = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), c_dest)
+                    except FileNotFoundError:
+                        c_sz = 0
+                    except Exception:
+                        c_sz = None
+                    if c_sz is None or time.monotonic() >= deadline:
+                        cross_probe_error = True
+                        continue
+                    rec = dict(target_path=c_dest, dest=c_dest, account_id=self._spool_account_id, date=c_ts)
+                    r_det = {}
+                    if c_sz <= 0:
+                        r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                    else:
+                        r_state = self._receipt_state(rec, c_sz, r_det, deadline=deadline)
+                    if (time.monotonic() >= deadline or r_state == 'UNKNOWN' or r_det.get('receipt_error')
+                            or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                        cross_probe_error = True
+
             # 同会话明确失败回执/待传回执/探盘异常优先于跨哈希命中；跨哈希探盘超时且缺少独立有效确认时同样上报探盘异常。
             if key_receipt_err or key_upload_pending or key_probe_error:
                 matched = False
             any_evidence |= key_evidence
             any_receipt_err |= key_receipt_err
             any_upload_pending |= key_upload_pending
-            any_probe_error |= key_probe_error or (cross_probe_error and not matched)
-            if not matched:
+            strict_neg = bool(negative_only or strict_cross_negative)
+            any_probe_error |= key_probe_error or (cross_probe_error if strict_neg else (cross_probe_error and not matched))
+            if strict_neg and (key_receipt_err or key_upload_pending or key_probe_error or cross_probe_error):
+                all_matched = False
+            elif not matched:
                 all_matched = False
         if not all_matched or time.monotonic() >= deadline:
             if isinstance(out_details, dict):
@@ -11283,6 +11656,7 @@ class QbOptimizerPlus(_PluginBase):
             if getattr(self, '_wal_last_recheck_run_seq', None) == cur_seq:
                 self._wal_run_seq = cur_seq + 1
                 self._wal_clear_counted = set()
+                self._wal_neg_revoked_in_run = defaultdict(set)
             self._wal_last_recheck_run_seq = getattr(self, '_wal_run_seq', 0)
         entries = self._schedule_entries('file_upload_guard')
         pending = self._pending_hashes()
@@ -11348,6 +11722,7 @@ class QbOptimizerPlus(_PluginBase):
                                         dict(getattr(self, '_last_transfer_imported_seasons', {})),
                                         dict(getattr(self, '_last_transfer_own_targets', {})),
                                         dict(getattr(self, '_last_transfer_own_evidence', {})),
+                                        dict(getattr(self, '_last_transfer_cross_evidence', {})),
                                     )
                                     extra[tmdb] = temp_bundle
                                     loaded = True
@@ -15448,22 +15823,48 @@ class QbOptimizerPlus(_PluginBase):
         season = next(iter(season_ids))
         return {(season, episode) for episode in ids}
 
+    _NUM_TECH_ATOM_START_PAT = (
+        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+        r'[248]k|3d|'
+        r'(?:8|10|12|16|24)bit|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|'
+        r'[1-9]\d{2,3}x\d{2,4}|'
+        r'(?:[12567]\.[01]|20|21|51|61|71|[1-8])' + _CH_UNIT_PAT + r'|'
+        r'[1-9]\d*(?:\.\d+)?(?:kbps|mbps)|'
+        r'[12567]\.[01](?![0-9])|'
+        r'[2-9]audios?|'
+        r'(?:19|20)\d{2}(?![0-9])'
+    )
     _TECH_LEXER_ATOM_RE = re.compile(
         r'(?i)(?:'
-        r'(?P<px>(?:[1-9]\d{3}|[3-9]\d{2})x(?:[1-9]\d{3}|[2-9]\d{2})(?:[pi])?)|'
+        r'(?P<px>(?:[1-9]\d{3}|[3-9]\d{2})x(?:[1-9]\d{3}|[2-9]\d{2})(?:[pi])?'
+        r'(?=$|[^0-9]|(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])|' + _NUM_TECH_ATOM_START_PAT + r'))|'
         r'(?P<res_pi>(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi])|'
         r'(?P<res_k>[48]k)|'
-        r'(?P<dv>dolbyvision|dovi|dv(?!drip))|'
-        r'(?P<hdr>hdr10\+|hdr10plus|hdr10(?!bit)|hdr|hlg|edr)|'
+        r'(?P<dv>dolbyvision|dovi|dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx))))|'
+        r'(?P<hdr>hdr10\+|hdr10plus|hdr10(?!bit)|hdr(?!ip)|hlg|edr)|'
         r'(?P<sdr>sdr\d*)|'
         r'(?P<other>'
-        r'uhd|fhd|qhd|hd|sd|2k|dvdrip|bdrip|bluray|webdl|webrip|web|hdtv|remux|bd|'
+        r'uhdrip|uhdtv|fhdrip|fhdtv|qhdrip|qhdtv|tvrip|uhd|fhd|qhd|hdtv|hdrip|hdcam|hdts|hd|sd|2k|3d|dvdrip|dvdremux|bdrip|bdremux|bluray|webdl|webrip|web|remux|bd|'
         r'hevc|avc|av1|xvid|divx|vc1|mpeg[24]|h26[45]|x26[45]|avs[23]|'
-        r'(?:8|10|12|16|24)bit|atmos|truehd|dtshdma|dtshdhr|dtshd|dtsx|dts|'
+        r'(?:8|10|12|16|24)bit|atmos|truehd|dtshdma|dtshdhr|dtshd(?!r)|dtsx|dts|'
         r'eac3|ac3|ddplus|dd\+|ddp|dd|aac|flac|lpcm|pcm|opus|mp[23]|'
-        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|[1257]\.[01]|\d+(?:\.\d+)?(?:kbps|mbps)'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|'
+        r'(?:[12567]\.[01]|20|21|51|61|71|[1-8])' + _CH_UNIT_PAT + r'|[1-9]\d*(?:\.\d+)?(?:kbps|mbps)|[12567]\.[01](?![0-9])'
         r')'
         r')'
+    )
+    _TECH_CHUNK_RE = re.compile(
+        r'(?i)(?:'
+        r'(?:(?<![a-z0-9])|(?<=webdl)|(?<=webrip)|(?<=bluray)|(?<=remux)|(?<=hevc)|(?<=aac)|(?<=flac)|(?<=lpcm)|'
+        r'(?<=opus)|(?<=atmos)|(?<=truehd)|(?<=ddplus)|(?<=dtshd)|(?<=dtsx)|(?<=[0-9]ch)|(?<=[02468]bit)|'
+        r'(?<=[04568]fps)|(?<=[04568]hz)|(?<=2160p)|(?<=1080p)|(?<=720p)|(?<=4k)|(?<=8k)|(?<=2k)|(?<=3d)|'
+        r'(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|'
+        r'(?<=4320)|(?<=2160)|(?<=1440)|(?<=1080)|(?<=720)|(?<=576)|(?<=540)|(?<=480)|(?<=360)|(?<=240))'
+        r'[1-9]\d*\.\d+[km]bps|'
+        r'(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|'
+        r'(?<=4320)|(?<=2160)|(?<=1440)|(?<=1080)|(?<=720)|(?<=576)|(?<=540)|(?<=480)|(?<=360)|(?<=240))'
+        r'[12567]\.[01](?![0-9])|[A-Za-z0-9])+'
     )
 
     @classmethod
@@ -15504,77 +15905,203 @@ class QbOptimizerPlus(_PluginBase):
     def _normalize_media_tech_text(cls, text: str) -> str:
         """无死锁归一多词/带分隔符的技术标记（含 WEB-DLDVH.265 / DVHDR10-bitHEVC / HDR10bitDV / DVWEB-DL 等）。"""
         pre = cls._normalize_pack_name(str(text or ''))
-        pre = re.sub(r'(?i)dolby[ ._-]+vision', ' dolbyvision ', pre)
-        pre = re.sub(r'(?i)([1-9]\d{3}|[3-9]\d{2})\s*[x×]\s*([1-9]\d{3}|[2-9]\d{2})', r'\1x\2', pre)
-        pre = re.sub(r'(?i)(?<![0-9])(?:23\.976|29\.97|59\.94)[ ._-]*(?:fps|hz)', ' 24fps ', pre)
-        pre = re.sub(r'(?i)(?<![0-9])(?:23\.976|29\.97|59\.94)(?![a-z0-9])', ' 24fps ', pre)
-        # 在工作副本上直接无条件归一确定性复合技术标记，后续由全消费词法器统一过滤非技术串，彻底避免前后缀互相阻塞。
-        pre = re.sub(r'(?i)(?<![0-9])([hx])[ ._-]+(26[45])', r'\1\2', pre)
-        pre = re.sub(
-            r'(?i)(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4))'
-            r'(10|12|8)[ ._-]+bit',
-            r'\1bit',
-            pre,
-        )
-        pre = re.sub(r'(?i)web[ ._-]+(dl|rip)', r'web\1', pre)
-        pre = re.sub(r'(?i)blu[ ._-]+ray', 'bluray', pre)
-        pre = re.sub(r'(?i)dts[ ._-]*hd[ ._-]*(ma|hr)', r'dtshd\1', pre)
-        pre = re.sub(r'(?i)dts[ ._-]*(hd|x)', r'dts\1', pre)
-        pre = re.sub(r'(?i)(e?ac)[ ._-]+3(?![0-9])', r'\g<1>3', pre)
-        pre = re.sub(r'(?i)(?<![a-z0-9])vc[ ._-]+1(?![0-9])', 'vc1', pre)
-        pre = re.sub(r'(?i)mpeg[ ._-]+([24])(?![0-9])', r'mpeg\1', pre)
-        pre = re.sub(
-            r'(?i)(ddp?|dd\+|e?ac3|aac|flac|lpcm|pcm|opus|dts(?:hd(?:ma|hr)?|x)?|truehd|atmos)[ ._-]*[1257]\.[01](?![0-9])',
-            r'\1',
-            pre,
-        )
-        pre = re.sub(r'(?i)dd\+(?![a-z0-9])', 'ddplus', pre)
-        pre = re.sub(r'(?i)hdr10\+(?![a-z0-9])', 'hdr10plus', pre)
+        compiled = getattr(cls, '_TECH_NORM_COMPILED', None)
+        if compiled is None:
+            glued_after_codec = r'(?:' + cls._GLUED_AFTER_CH_NUM_PAT + r'|(?=' + cls._AUDIO_CH_PAT + r'))'
+            px_prefix = r'((?:[1-9]\d{3}|[3-9]\d{2})x(?:[1-9]\d{3}|[2-9]\d{2})(?:[pi])?)'
+            codec_lb = r'(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|(?<=[12567]\.[01]))'
+            pi_next = (
+                r'(?=$|[^a-zA-Z0-9]|(?i:' + cls._CH_NEXT_COMMON_PAT
+                + r'|' + cls._SD_CONTROLLED_PAT + r'|' + cls._SHORT_SUB_TAIL_PAT
+                + r'|(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k|3d|(?:8|10|12|16|24)[ ._-]?bit))'
+            )
+            compiled = (
+                (re.compile(r'(?i)dolby[ ._-]+vision'), ' dolbyvision '),
+                (re.compile(r'(?i)dolby[ ._-]*atmos'), 'atmos'),
+                (re.compile(r'(?i)dolby[ ._-]*digital[ ._-]*plus'), 'ddplus'),
+                (re.compile(r'(?i)dolby[ ._-]*digital'), 'dd'),
+                (re.compile(r'(?i)dolby[ ._-]*true[ ._-]*hd'), 'truehd'),
+                (re.compile(r'(?i)([1-9]\d{3}|[3-9]\d{2})\s*[x×]\s*([1-9]\d{3}|[2-9]\d{2})'), r'\1x\2'),
+                (re.compile(r'(?i)(web)[ ._-]+(dl|rip)'), r'\1\2'),
+                (re.compile(r'(?i)(blu)[ ._-]+(ray)'), r'\1\2'),
+                (re.compile(r'(?i)true[ ._-]+hd'), 'truehd'),
+                (re.compile(r'(?i)dts[ ._-]*hd[ ._-]*(ma|hr)'), r'dtshd\1'),
+                (re.compile(r'(?i)dts[ ._-]*(hd(?!r)|x)'), r'dts\1'),
+                (re.compile(r'(?i)([ufq]hd)[ ._-]+(rip|tv)'), r'\1\2'),
+                (re.compile(r'(?i)(bd|dvd)[ ._-]+(rip|remux)'), r'\1\2'),
+                (re.compile(r'(?i)(?<!u)(?<!f)(?<!q)(?<!true)(?<!dts)hd[ ._-]+(rip|tv|cam|ts)'), r'hd\1'),
+                (re.compile(r'(?i)(?<!hd)tv[ ._-]+rip'), 'tvrip'),
+                (re.compile(r'(?i)dd[ ._-]+plus'), 'ddplus'),
+                (re.compile(r'(?i)hdr10[ ._-]+plus'), 'hdr10plus'),
+                (re.compile(r'(?i)e[ ._-]+ac[ ._-]*3' + glued_after_codec), 'eac3'),
+                (re.compile(r'(?i)(e?ac)[ ._-]+3' + glued_after_codec), r'\g<1>3'),
+                (re.compile(r'(?i)mpeg[ ._-]+([24])' + glued_after_codec), r'mpeg\1'),
+                (re.compile(
+                    r'(?i)(ddp?|dd\+|ddplus|e?ac3|aac|flac|lpcm|pcm|opus|mp[23]|dts(?:hd(?:ma|hr)?|x)?|truehd|atmos)'
+                    r'[ ._-]*' + cls._AUDIO_CH_PAT
+                ), r'\1'),
+                (re.compile(r'(?i)' + codec_lb + r'([hx])[ ._-]+(26[45])'), r'\1\2'),
+                (re.compile(r'(?i)' + codec_lb + r'vc[ ._-]+1' + glued_after_codec), 'vc1'),
+                (re.compile(r'(?i)' + codec_lb + r'([12567]\.[01]|20|21|51|61|71|[1-8])[ ._-]+(' + cls._CH_UNIT_PAT + r')'), r'\1\2'),
+                (re.compile(r'(?i)' + px_prefix + r'(?:23\.976|29\.97|59\.94)[ ._-]*(fps|hz|[pi])'), r'\g<1>24\2'),
+                (re.compile(r'(?i)' + px_prefix + r'(?:23\.976|29\.97|59\.94)(?![a-z0-9])'), r'\g<1>24fps'),
+                (re.compile(r'(?i)' + px_prefix + r'(24|25|30|48|50|60|120)[ ._-]+(fps|hz)'), r'\g<1>\2\3'),
+                (re.compile(r'(?i)' + px_prefix + r'(24|25|30|48|50|60|120)[ ._-]+([pi])' + pi_next), r'\g<1>\2\3'),
+                (re.compile(r'(?i)' + codec_lb + r'(?:23\.976|29\.97|59\.94)[ ._-]*(fps|hz|[pi])'), r'24\1'),
+                (re.compile(r'(?i)' + codec_lb + r'(?:23\.976|29\.97|59\.94)(?![a-z0-9])'), '24fps'),
+                (re.compile(r'(?i)' + codec_lb + r'(24|25|30|48|50|60|120)[ ._-]+(fps|hz)'), r'\1\2'),
+                (re.compile(r'(?i)' + codec_lb + r'(24|25|30|48|50|60|120)[ ._-]+([pi])' + pi_next), r'\1\2'),
+                (re.compile(r'(?i)' + codec_lb + r'(\d+(?:\.\d+)?)[ ._-]+(kbps|mbps)'), r'\1\2'),
+                (re.compile(r'(?i)' + px_prefix + r'(8|10|12|16|24)[ ._-]+bit'), r'\1\2bit'),
+                (re.compile(r'(?i)' + codec_lb + r'(8|10|12|16|24)[ ._-]+bit'), r'\1bit'),
+                (re.compile(r'(?i)dd\+(?![a-z0-9])'), 'ddplus'),
+                (re.compile(r'(?i)hdr10\+(?![a-z0-9])'), 'hdr10plus'),
+            )
+            cls._TECH_NORM_COMPILED = compiled
+        for pat, repl in compiled:
+            pre = pat.sub(repl, pre)
         return pre
+
+    _TECH_PLATFORM_PREFIX_RE = re.compile(
+        r'(?i)(?:bilibili|paramount|netflix|peacock|amazon|disney|friday|hidive|linetv|'
+        r'apple|abema|iqiyi|tving|wavve|starz|youku|wowow|unext|hybrid|amzn|dsnp|atvp|'
+        r'hmax|hulu|pcok|pmtp|stan|crav|bili|viki|kktv|funi|mubi|itvx|mytv|hami|wetv|'
+        r'mgtv|tver|imax|hbo|viu|sho|amc|bbc|tvb|nhk|dmm|fod|max|nf|iq|tx|cr|yt|'
+        r'remastered|theatrical|directors?|collection|complete|extended|internal|'
+        r'restored|specials?|limited|unrated|'
+        r'(?:repack|proper)(?:(?!' + _NUM_TECH_ATOM_START_PAT + r')\d{1,2}(?![0-9]))?|'
+        r'boxset|multiaudios?|multi|'
+        r'uncut|rerip|batch|final|full|real|dualaudios?|dual|[2-9]audios?|audios?|pack|subs?|dub|raw|end|fin|'
+        r'big5|chs|cht|jpn|eng|chi|' + _SHORT_SUB_TAIL_PAT + r'|tv(?=(?i:dv|hdr|hlg|edr|dovi|dolby))|'
+        r'v(?=' + _NUM_TECH_ATOM_START_PAT + r')|v(?!' + _NUM_TECH_ATOM_START_PAT + r')\d{1,2}(?![0-9]))'
+    )
 
     @classmethod
     def _extract_media_tech_flags(cls, text: str, *, include_pixel_dims: bool = False):
-        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），提取分辨率、画质及未解析画质线索。"""
+        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。"""
         pre = cls._normalize_media_tech_text(text)
         resolutions = set()
         unknown_pixel = False
         has_dv = has_hdr = has_sdr = False
         ambiguous_effect = False
-        for chunk in re.findall(r'[A-Za-z0-9]+', pre):
-            pos = 0
-            n = len(chunk)
-            atoms = []
-            saw_res = False
-            ok = True
-            while pos < n:
-                m = cls._TECH_LEXER_ATOM_RE.match(chunk, pos)
+
+        def _lex_atoms(src: str, start: int = 0, *, allow_bridge: bool = False):
+            pos = start
+            end_n = len(src)
+            found = []
+            saw_r = False
+            while pos < end_n:
+                m = cls._TECH_LEXER_ATOM_RE.match(src, pos)
                 if m:
                     kind = m.lastgroup
                     val = m.group(0)
-                    atoms.append((kind, val))
+                    found.append((pos, kind, val))
                     if kind in ('px', 'res_pi', 'res_k'):
-                        saw_res = True
+                        saw_r = True
                     pos = m.end()
                     continue
-                if saw_res:
-                    fps_m = re.match(r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])', chunk[pos:])
+                if saw_r:
+                    fps_m = re.match(r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])', src[pos:])
                     if fps_m:
-                        atoms.append(('other', fps_m.group(0)))
+                        found.append((pos, 'other', fps_m.group(0)))
                         pos += fps_m.end()
                         continue
-                ok = False
-                break
-            if not ok or not atoms:
-                if re.search(
+                if allow_bridge:
+                    bm = cls._TECH_PLATFORM_PREFIX_RE.match(src, pos)
+                    if bm:
+                        found.append((pos, 'bridge', bm.group(0)))
+                        pos = bm.end()
+                        continue
+                return False, found
+            return bool(found), found
+
+        def _harvest_partial(src: str, found, fully_consumed: bool):
+            nonlocal unknown_pixel, ambiguous_effect
+            end_of_found = (found[-1][0] + len(found[-1][2])) if found else 0
+            for apos, kind, val in found:
+                if kind == 'res_pi':
+                    resolutions.add(val.lower())
+                elif kind == 'res_k':
+                    if not re.match(r'(?i)4kid(?:s|z|do)?(?![a-z])', src[apos:]):
+                        resolutions.add('2160p' if val.lower() == '4k' else '4320p')
+                elif kind == 'px' and include_pixel_dims:
+                    pm = re.fullmatch(r'(?i)(\d+)x(\d+)([pi])?', val)
+                    if pm:
+                        mapped = cls._PIXEL_DIM_TO_RES.get((pm.group(1), pm.group(2)))
+                        if not mapped:
+                            unknown_pixel = True
+                        else:
+                            if pm.group(3) and pm.group(3).lower() == 'i' and mapped.endswith('p'):
+                                mapped = mapped[:-1] + 'i'
+                            resolutions.add(mapped)
+                elif kind in ('dv', 'hdr'):
+                    atom_end = apos + len(val)
+                    if (fully_consumed or val.lower() not in ('edr', 'hdr', 'dv')
+                            or atom_end < end_of_found
+                            or (val.lower() in ('dv', 'hdr') and apos > 0)
+                            or not re.match(r'[A-Za-z]', src[atom_end:])):
+                        ambiguous_effect = True
+
+        fallback_compiled = getattr(cls, '_TECH_FALLBACK_COMPILED', None)
+        if fallback_compiled is None:
+            codec_lb = r'(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|(?<=[12567]\.[01]))'
+            res_tail = r'(?=$|[^0-9]|(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])|' + cls._NUM_TECH_ATOM_START_PAT + r')'
+            fallback_compiled = (
+                re.compile(
                     r'(?i)dolbyvision|dovi|hdr10(?:\+|plus)?|'
                     r'(?<![a-z])(?:hdr(?!ip)|hlg|edr(?![a-z]))|'
-                    r'(?<![a-z])dv(?!d)|'
-                    r'(?-i:(?:HDR(?!ip|IP|Ip)|DV(?!D|d)|HLG|EDR)(?=$|[0-9]|[^A-Za-z]|[A-Z][a-z]))',
-                    chunk,
-                ):
+                    r'(?<![a-z])dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|'
+                    r'(?-i:(?:HDR(?!ip|IP|Ip)|'
+                    r'DV(?!D(?!(?:D|d|TS|ts|UAL|ual|UB|ub|OLBY|olby|OVI|ovi|V|v|SNP|snp|ISNEY|isney|MM|mm|IRECTOR|irector|ISC|isc|IVX|ivx))|'
+                    r'd(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|HLG|EDR)'
+                    r'(?=$|[0-9]|[^A-Za-z]|[A-Z][a-z]|'
+                    r'(?i:web|blu|bd|dvd|hdtv|remux|hevc|avc|av1|avs[23]|[hx]26[45]|'
+                    r'(?:10|12|8)bit|atmos|truehd|dts|ddp?|ddplus|dd|e?ac3|aac|flac|opus|'
+                    r'uhd|fhd|qhd|sdr|hdr|dv|dovi|hlg|edr|imax|hybrid|repack|proper|complete|full|dual|dub|multi|audio)))'
+                ),
+                re.compile(r'(?i)' + codec_lb + r'(4320|2160|1440|1080|720|576|540|480|360|240)([pi])' + res_tail),
+                re.compile(
+                    r'(?i)' + codec_lb + r'([48])k(?!id(?:s|z|do)?(?![a-z]))'
+                    + r'(?=$|[^a-z]|(?-i:[A-Z])|'
+                    + cls._CORE_TECH_NEXT_PAT + r'|' + cls._KNOWN_PLATFORM_PAT + r'|'
+                    + r'(?:8|10|12|16|24)bit|' + cls._SHORT_SUB_TAIL_PAT + r')'
+                ),
+                re.compile(r'(?i)' + codec_lb + r'([1-9]\d{3}|[3-9]\d{2})x([1-9]\d{3}|[2-9]\d{2})([pi])?' + res_tail),
+            )
+            cls._TECH_FALLBACK_COMPILED = fallback_compiled
+        amb_re, res_pi_re, res_k_re, px_re = fallback_compiled
+
+        for chunk in cls._TECH_CHUNK_RE.findall(pre):
+            ok, atoms = _lex_atoms(chunk, 0, allow_bridge=False)
+            if not ok or not atoms:
+                ext_ok, ext_atoms = _lex_atoms(chunk, 0, allow_bridge=True)
+                _harvest_partial(chunk, ext_atoms, ext_ok)
+                if amb_re.search(chunk):
                     ambiguous_effect = True
+                for rm in res_pi_re.finditer(chunk):
+                    resolutions.add((rm.group(1) + rm.group(2)).lower())
+                    if rm.end() < len(chunk):
+                        t_ok, t_atoms = _lex_atoms(chunk, rm.end(), allow_bridge=True)
+                        _harvest_partial(chunk, t_atoms, t_ok)
+                for km in res_k_re.finditer(chunk):
+                    resolutions.add('2160p' if km.group(1) == '4' else '4320p')
+                    if km.end() < len(chunk):
+                        t_ok, t_atoms = _lex_atoms(chunk, km.end(), allow_bridge=True)
+                        _harvest_partial(chunk, t_atoms, t_ok)
+                if include_pixel_dims:
+                    for pm in px_re.finditer(chunk):
+                        mapped = cls._PIXEL_DIM_TO_RES.get((pm.group(1), pm.group(2)))
+                        if not mapped:
+                            unknown_pixel = True
+                        else:
+                            if pm.group(3) and pm.group(3).lower() == 'i' and mapped.endswith('p'):
+                                mapped = mapped[:-1] + 'i'
+                            resolutions.add(mapped)
+                        if pm.end() < len(chunk):
+                            t_ok, t_atoms = _lex_atoms(chunk, pm.end(), allow_bridge=True)
+                            _harvest_partial(chunk, t_atoms, t_ok)
                 continue
-            for kind, val in atoms:
+            for _, kind, val in atoms:
                 if kind == 'res_pi':
                     resolutions.add(val.lower())
                 elif kind == 'res_k':
@@ -15736,73 +16263,99 @@ class QbOptimizerPlus(_PluginBase):
         ):
             return True
         norm = cls._normalize_pack_name(raw)
+        compiled_ep = getattr(cls, '_DIR_RESIDUAL_EP_COMPILED', None)
+        if compiled_ep is None:
+            compiled_ep = (
+                re.compile(
+                    r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}'
+                    r'(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                    r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')'
+                    + cls._ROMAN_RANGE_PAT + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + cls._EP_KW_SEP_PAT + r'|E' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                    r'(?<=[a-z0-9])(?:episodes?|eps)' + cls._EP_KW_SEP_PAT + r'\d+|'
+                    r'(?:episodes?)' + cls._EP_KW_SEP_PAT + r'(?:'
+                    + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<![a-z0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?:'
+                    + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?:\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT
+                    + r'|(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r')|'
+                    r'(?<![a-z0-9])e(?:' + cls._ROMAN_EP_NOSEP_PAT + r'|'
+                    r'[\s._\-:#\(\[\{【「『<]*no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
+                    r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<=[0-9])e(?:' + cls._ROMAN_EP_NOSEP_PAT + r'|'
+                    r'[\s._\-:#\(\[\{【「『<]*no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
+                    r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<=(?:19|20)\d{2})e[ivxl]' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT
+                ),
+                re.compile(
+                    r'(?<=[a-zA-Z0-9])E(?:'
+                    + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'|'
+                    r'[\s._\-:#\(\[\{【「『<]*(?i:no)(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x)|'
+                    r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'
+                    r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<=[a-z0-9])E[IVXL]' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<=[a-z0-9])E[\s._\-:#\(\[\{【「『<]+(?:I|V|X|L(?!\.[a-z](?:\.|$)))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                    r'(?<=[a-zA-Z0-9])E[pP]s?(?:'
+                    r'[\s._\-:#\(\[\{【「『<]*(?i:no)(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
+                    + cls._ROMAN_RANGE_MULTI_PAT.upper()
+                    + r')' + cls._ROMAN_SEASON_TAIL_PAT
+                ),
+                re.compile(
+                    r'(?<=[a-z0-9])E[pP]s?' + cls._EP_KW_SEP_PAT + r'\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT
+                    + r'|(?i:(?<=[a-z0-9])ep0\d+|(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT + r')'
+                ),
+                re.compile(r'(?<=[A-Z])E[pP]s?(?:' + cls._EP_KW_SEP_PAT + r')(\d{1,4})' + cls._GLUED_SEASON_TAIL_PAT),
+                re.compile(
+                    r'(?<=[a-z0-9])E(?:\d{1,4}|'
+                    r'[\s._\-:#\(\[\{【「『<]*(?i:no\.?)[\s._\-:#\(\[\{【「『<]*\d{1,4}|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?\d{1,4})'
+                    + cls._GLUED_SEASON_TAIL_PAT + r'|'
+                    r'(?i:(?<=[0-9])e(?:\d{1,4}|'
+                    r'[\s._\-:#\(\[\{【「『<]*no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?\d{1,4})'
+                    + cls._GLUED_SEASON_TAIL_PAT + r')'
+                ),
+                re.compile(
+                    r'(?<=[A-Z])E(?:[\s._\-:#\(\[\{【「『<]*(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(\d{1,4})|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})|(\d{1,4}))'
+                    + cls._GLUED_SEASON_TAIL_PAT
+                ),
+                re.compile(r'(?i)(?<![0-9])\d{1,3}\s*[x×]\s*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT),
+            )
+            cls._DIR_RESIDUAL_EP_COMPILED = compiled_ep
+        ep_re1, ep_re2, ep_re3, ep_re4, ep_re5, ep_re6, ep_re7 = compiled_ep
         for comp in norm.split('/'):
             if not comp:
                 continue
-            if re.search(
-                r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}'
-                r'(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')\d+|'
-                r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')'
-                + cls._ROMAN_RANGE_PAT + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + cls._EP_KW_SEP_PAT + r'|E' + cls._E_SINGLE_SEP_PAT + r')\d+|'
-                r'(?<=[a-z])(?:episodes?|eps)' + cls._EP_KW_SEP_PAT + r'\d+|'
-                r'(?<![a-z0-9])(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'(?:'
-                + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                r'(?<![a-z0-9])e(?:' + cls._ROMAN_EP_NOSEP_PAT + r'|'
-                r'[\s._\-:#\(\[\{【「『<]+no\.?[\s._\-:#\(\[\{【「『<]*' + cls._ROMAN_RANGE_PAT + r'|'
-                r'[\s._\-:#\(\[\{【「『<]+(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
-                r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + cls._ROMAN_RANGE_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                r'(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT,
-                comp,
-            ) or re.search(
-                r'(?<=[a-zA-Z])E(?:'
-                + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'|'
-                r'[\s._\-:#\(\[\{【「『<]+(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?i:' + cls._ROMAN_RANGE_PAT + r')|'
-                r'[\s._\-:#\(\[\{【「『<]+(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x)|'
-                r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r')'
-                r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                r'(?<=[a-z])E[\s._\-:#\(\[\{【「『<]+(?:I|V|X|L(?!\.[a-z](?:\.|$)))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                r'(?<=[a-zA-Z])E[pP]s?(?:'
-                r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r')|'
-                + cls._ROMAN_RANGE_MULTI_PAT.upper()
-                + r')' + cls._ROMAN_SEASON_TAIL_PAT,
-                comp,
-            ):
+            if ep_re1.search(comp) or ep_re2.search(comp):
                 return True
-            stripped = cls._PACK_TECH.sub(' ', cls._SEASON_TECH_STRIP_RE.sub(' ', comp))
-            stripped_no_year = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' ', stripped)
-            if re.search(
-                r'(?<=[a-z])E[pP]s?' + cls._EP_KW_SEP_PAT + r'\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT + r'|(?i:(?<=[a-z])ep0\d+)',
-                stripped_no_year,
-            ):
+            stripped = cls._PACK_TECH.sub(' \x01tech ', cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', comp))
+            stripped_no_year = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' \x01tech ', stripped)
+            if ep_re3.search(stripped_no_year):
                 return True
-            for m_ep in re.finditer(r'(?<=[A-Z])E[pP]s?(?:' + cls._EP_KW_SEP_PAT + r')(\d{1,4})' + cls._GLUED_SEASON_TAIL_PAT, stripped_no_year):
+            for m_ep in ep_re4.finditer(stripped_no_year):
                 prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ep.start() + 2])
                 if not (prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS):
                     return True
-            if re.search(
-                r'(?<=[a-z])E(?:\d{1,4}|'
-                r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?\d{1,4})'
-                + cls._GLUED_SEASON_TAIL_PAT,
-                stripped_no_year,
-            ):
+            if ep_re5.search(stripped_no_year):
                 return True
-            for m_ue in re.finditer(
-                r'(?<=[A-Z])E(?:[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})|(\d{1,4}))'
-                + cls._GLUED_SEASON_TAIL_PAT,
-                stripped_no_year,
-            ):
+            for m_ue in ep_re6.finditer(stripped_no_year):
                 prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ue.start() + 1])
                 if prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS:
                     continue
                 return True
-            if re.search(r'(?i)(?<![0-9])\d{1,3}\s*[x×]\s*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT, stripped):
+            if ep_re7.search(stripped):
                 return True
             if re.search(
                 r'(?i)(?<![a-z0-9])\d{1,4}v\d{1,2}(?![a-z0-9])|'
                 r'[\(\[\{【「『<]\s*v\d{1,2}\s*[\)\]\}\}】」』>][\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
                 r'(?<![a-z0-9])v\d{1,2}[\s._\-:#\(\[\{【「『<]+\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
-                r'(?:(?<![a-z0-9])(?:seasons?|series|s)|(?<=[a-zA-Z])(?-i:S)|(?<=[a-z])s)[\s._\-:#\(\[\{【「『<]*\d{1,3}[\s._\)\]\}\}】」』>]*'
+                r'(?:(?<![a-z0-9])(?:seasons?|series|s)|(?<=[a-zA-Z0-9])(?-i:S)|(?<=[a-z])s)[\s._\-:#\(\[\{【「『<]*\d{1,3}[\s._\)\]\}\}】」』>]*'
                 r'[\(\[\{【「『<#]+\s*(?:no\.?[\s._\-:#]*)?\d{1,4}(?:v\d{1,2})?(?![a-z0-9])',
                 stripped_no_year,
             ):
@@ -15819,10 +16372,15 @@ class QbOptimizerPlus(_PluginBase):
                 r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*[集话話期回]',
                 comp,
             ) or re.search(
-                r'(?<=[a-z])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*[集话話期回]',
+                r'(?<=[a-zA-Z0-9])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*[集话話期回]|'
+                r'(?<=[a-z])[IVXL]\s*[集话話期回]',
                 comp,
             ):
                 return True
+            for rm in re.finditer(r'(?<=[A-Z0-9])([IVXL])\s*[集话話期回]', comp):
+                word_m = re.search(r'([A-Za-z]+)$', comp[:rm.end(1)])
+                if not (word_m and word_m.group(1).lower() in cls._CN_ROMAN_SINGLE_EXCLUSIONS):
+                    return True
         return False
 
     @classmethod
@@ -15859,14 +16417,14 @@ class QbOptimizerPlus(_PluginBase):
         def _rest_clean(head: str, tail: str) -> bool:
             if (cls._dir_has_residual_episode(head)
                     or cls._dir_has_residual_episode(tail)
-                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head))
-                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail))):
+                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
+                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
                 return False
             if tail:
                 # 禁止主集号后直接粘连非分隔字符或连接符+数字/集号（含 .+02 / .[v2]02 / .[02v2] / .0002 / .02of12 / .to.02）
                 if re.match(r'^(?![ ._\-\(\[\{【「『]|v\d{1,2}(?:[^a-zA-Z0-9]|$))', tail, re.I):
                     return False
-                tail_no_tech = cls._PACK_TECH.sub(' ', cls._SEASON_TECH_STRIP_RE.sub(' ', tail))
+                tail_no_tech = cls._PACK_TECH.sub(' ', cls._SEASON_TECH_STRIP_RE.sub(' ', tail.replace('\x01tech', ' ')))
                 tail_no_tech = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' ', tail_no_tech)
                 ver_tag = r'[\s._\-]*[\(\[\{【「『<]?\s*v\d{1,2}\s*[\)\]\}\}】」』>]?'
                 if re.match(
@@ -15915,7 +16473,7 @@ class QbOptimizerPlus(_PluginBase):
             if parsed_eps != target_eps:
                 return False
             return _rest_clean(stem[:m.start()], stem[m.end():])
-        stripped = cls._SEASON_TECH_STRIP_RE.sub(' ', stem)
+        stripped = cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', stem)
         nxm = list(re.finditer(r'(?i)(?<![0-9])(\d{1,2})\s*[x×]\s*(\d{1,4})(?:v\d{1,2})?(?![a-z0-9])', stripped))
         if len(nxm) > 1:
             return False
@@ -16024,7 +16582,7 @@ class QbOptimizerPlus(_PluginBase):
             return None
         if not cls._text_seasons_consistent(head, {season}) or not cls._text_seasons_consistent(tail, {season}):
             return None
-        if cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head)) or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail)):
+        if cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head)) or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail)):
             return None
         if tail and not re.match(r'^(?: - |[ ._])', tail):
             return None
@@ -16738,8 +17296,8 @@ class QbOptimizerPlus(_PluginBase):
                         and cls._text_seasons_consistent(head, {s_val})
                         and cls._text_seasons_consistent(tail, {s_val})
                         and cls._stem_episodes_consistent(raw_base, s_val, {e_val})
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head))
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail))):
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
                     return s_val, e_val
             return None, None
         if len(matches) > 1:
@@ -16759,8 +17317,8 @@ class QbOptimizerPlus(_PluginBase):
                 }
                 if (e_val >= 1 and len(dir_seasons) == 1
                         and (not tail or re.match(r'^(?: - |[ ._])', tail))
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head))
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail))):
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
                     s_val = next(iter(dir_seasons))
                     if (cls._text_seasons_consistent(raw_dir, {s_val})
                             and cls._text_seasons_consistent(raw_stem, {s_val})
@@ -16863,6 +17421,7 @@ class QbOptimizerPlus(_PluginBase):
             imported_seasons = defaultdict(set)
             own_targets = defaultdict(set)
             own_evidence = defaultdict(set)
+            cross_evidence = defaultdict(set)
             for dest, (row, keys) in latest_success.items():
                 if dest in conflicts:
                     continue
@@ -16901,9 +17460,8 @@ class QbOptimizerPlus(_PluginBase):
                         own_targets[(owner, src_key)].add((dest, row_ts))
             for dest, row, keys, path_conflict in all_own_rows:
                 owner = str(self._field(row, 'download_hash') or '').lower()
-                row_ts = self._record_ts(row)
-                if not owner or not self._valid_epoch(row_ts):
-                    continue
+                raw_ts = self._record_ts(row)
+                row_ts = raw_ts if self._valid_epoch(raw_ts) else None
                 row_tmdbs = {k[1] for k in keys if isinstance(k, tuple) and len(k) > 1 and k[1]}
                 raw_tmdb = self._strict_nonneg_int(self._field(row, 'tmdbid'))
                 if raw_tmdb:
@@ -16915,11 +17473,24 @@ class QbOptimizerPlus(_PluginBase):
                 src_base = posixpath.basename(src_raw).lower() if src_raw else ''
                 src_s, src_e = self._parse_transfer_src_se(src_raw)
                 tv_se = frozenset((k[5], k[6]) for k in keys if isinstance(k, tuple) and len(k) >= 7 and k[0] == 'tv')
+                if not tv_se and self._audit_media_type(self._field(row, 'type')) != MediaType.MOVIE.value:
+                    ep_name = posixpath.basename(dest) if dest else posixpath.basename(src_raw)
+                    tv_se = frozenset(self._content_episodes(row, ep_name, allow_metainfo=False))
+                    if not tv_se and dest:
+                        ds, de = self._parse_transfer_src_se(dest)
+                        if ds is not None and de is not None:
+                            tv_se = frozenset({(ds, de)})
                 is_movie = (any(isinstance(k, tuple) and len(k) >= 2 and k[0] == 'movie' for k in keys)
                             or self._audit_media_type(self._field(row, 'type')) == MediaType.MOVIE.value)
                 status_ok = self._field(row, 'status') in (True, 1)
                 row_size = self._record_size(row)
                 order = self._history_order(row)
+                cross_tuple = (owner, dest, row_ts, order, bool(status_ok), int(row_size or 0),
+                               frozenset(keys), tv_se, bool(is_movie), bool(path_conflict))
+                for t_id in row_tmdbs:
+                    cross_evidence[t_id].add(cross_tuple)
+                if not owner:
+                    continue
                 ev_tuple = (dest, row_ts, order, bool(status_ok), int(row_size or 0),
                             src_norm, src_base, src_s, src_e, tv_se, bool(is_movie), bool(path_conflict))
                 for t_id in row_tmdbs:
@@ -16929,6 +17500,7 @@ class QbOptimizerPlus(_PluginBase):
                 self._last_transfer_imported_seasons = dict(imported_seasons)
                 self._last_transfer_own_targets = dict(own_targets)
                 self._last_transfer_own_evidence = dict(own_evidence)
+                self._last_transfer_cross_evidence = dict(cross_evidence)
                 return targets, seen_dests
             return None
         except Exception as error:
@@ -17043,6 +17615,25 @@ class QbOptimizerPlus(_PluginBase):
                     own_ev_map[ev_pair] = set(items_set)
                 else:
                     own_ev_map.setdefault(ev_pair, set()).update(items_set)
+        cross_ev_map = self.__dict__.setdefault('_content_cross_evidence', {})
+        if not incremental:
+            cross_ev_map.clear()
+        else:
+            for c_tid in list(cross_ev_map):
+                if c_tid in refresh_ids:
+                    cross_ev_map.pop(c_tid, None)
+                    continue
+                kept_ce = {item for item in cross_ev_map[c_tid] if item[1] not in affected}
+                if kept_ce:
+                    cross_ev_map[c_tid] = kept_ce
+                else:
+                    cross_ev_map.pop(c_tid, None)
+        for c_tid, items_set in (getattr(self, '_last_transfer_cross_evidence', None) or {}).items():
+            if c_tid in refresh_ids or c_tid in self._content_targets_ids:
+                if c_tid in refresh_ids or not incremental:
+                    cross_ev_map[c_tid] = set(items_set)
+                else:
+                    cross_ev_map.setdefault(c_tid, set()).update(items_set)
         if affected_ids or affected:
             self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
         self._evict_guard_extra_targets(affected_ids, affected)
@@ -17160,6 +17751,9 @@ class QbOptimizerPlus(_PluginBase):
 
         if not dest:
             return False
+        if self._enable_spool_guard and not self._valid_epoch(row_ts):
+            _mark_err()
+            return False
         if deadline is not None:
             if time.monotonic() >= deadline:
                 _mark_err()
@@ -17172,10 +17766,28 @@ class QbOptimizerPlus(_PluginBase):
                 _mark_err()
                 return False
             if dest_exists is not True:
+                if self._enable_spool_guard and self._valid_epoch(row_ts):
+                    rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                    r_det = {}
+                    r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                    if (time.monotonic() >= deadline
+                            or r_state == 'UNKNOWN'
+                            or r_det.get('receipt_error')
+                            or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                        _mark_err()
                 return False
             try:
                 dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
             except FileNotFoundError:
+                if self._enable_spool_guard and self._valid_epoch(row_ts):
+                    rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                    r_det = {}
+                    r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                    if (time.monotonic() >= deadline
+                            or r_state == 'UNKNOWN'
+                            or r_det.get('receipt_error')
+                            or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                        _mark_err()
                 return False
             except Exception:
                 _mark_err()
@@ -17184,6 +17796,15 @@ class QbOptimizerPlus(_PluginBase):
                 _mark_err()
                 return False
             if not isinstance(dest_size, int) or dest_size <= 0:
+                if self._enable_spool_guard and self._valid_epoch(row_ts):
+                    rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                    r_det = {}
+                    r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
+                    if (time.monotonic() >= deadline
+                            or r_state == 'UNKNOWN'
+                            or r_det.get('receipt_error')
+                            or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                        _mark_err()
                 return False
             if self._enable_spool_guard and self._valid_epoch(row_ts):
                 rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
@@ -17227,9 +17848,13 @@ class QbOptimizerPlus(_PluginBase):
             cutoff = self._transfer_cutoff(torrent)
             norm_d = self._norm_receipt_path(dest)
             rel = [it for it in own_ev_map.get((self_hash, tmdb), ())
-                   if isinstance(it, tuple) and len(it) == 12 and self._valid_epoch(it[1]) and it[1] >= cutoff
+                   if isinstance(it, tuple) and len(it) == 12
+                   and (not self._valid_epoch(it[1]) or it[1] >= cutoff)
                    and it[0] and self._norm_receipt_path(it[0]) == norm_d]
             if rel:
+                if any(not self._valid_epoch(it[1]) for it in rel):
+                    _mark_err()
+                    return False
                 max_ord = max(it[2] for it in rel)
                 if any((not it[3]) or it[11] for it in rel if it[2] == max_ord):
                     return False
