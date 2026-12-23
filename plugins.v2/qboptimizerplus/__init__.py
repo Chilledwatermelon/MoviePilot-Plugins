@@ -120,7 +120,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.41"
+    plugin_version = "1.12.42"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -519,6 +519,8 @@ class QbOptimizerPlus(_PluginBase):
         self._moved_removed = 0
         self._reviewed_shells = set()
         self._clean_evidence_seen = set()
+        self._wal_run_seq = getattr(self, '_wal_run_seq', 0) + 1
+        self._wal_clear_counted = set()
         self._emergency_low_disk = False
         self._started_paths = _PathIndex()
         self._conservative_paths = _PathIndex()
@@ -630,6 +632,11 @@ class QbOptimizerPlus(_PluginBase):
         self._last_transfer_target_ts = {}
         self._content_imported_seasons = {}
         self._last_transfer_imported_seasons = {}
+        self._content_own_targets = {}
+        self._last_transfer_own_targets = {}
+        self._content_own_evidence = {}
+        self._last_transfer_own_evidence = {}
+        self._content_target_epoch = 0
         self._movie_best_queued = {}
         self._guard_temp_targets = None
         self._guard_extra_targets = {}
@@ -1482,7 +1489,9 @@ class QbOptimizerPlus(_PluginBase):
                 if not names:
                     stats['skip_reason'] = 'no_backlog'
                     return 0
+                prev_round_deadline = getattr(self, '_round_deadline', math.inf)
                 deadline = time.monotonic() + 8
+                self._round_deadline = deadline
                 self._cross_downloader_content_keys = {}
                 try:
                     for name in names:
@@ -1513,6 +1522,7 @@ class QbOptimizerPlus(_PluginBase):
                     elif stats['started'] and stats['skip_reason'] == 'deadline':
                         stats['skip_reason'] = 'partial_deadline'
                 finally:
+                    self._round_deadline = prev_round_deadline
                     self._quick_mode = False
                     self.save_data('optimization_finished', time.time())
         except Exception as error:
@@ -1877,6 +1887,14 @@ class QbOptimizerPlus(_PluginBase):
             self._save_schedule_entries('slow_trial_state')
 
     def _quick_refill_locked(self, stats, deadline):
+        prev_round_deadline = getattr(self, '_round_deadline', math.inf)
+        self._round_deadline = deadline
+        try:
+            return self._quick_refill_locked_inner(stats, deadline)
+        finally:
+            self._round_deadline = prev_round_deadline
+
+    def _quick_refill_locked_inner(self, stats, deadline):
         name = self._current_downloader
         self._quick_sample_trials(deadline)
         stats.update(budget_gb=None, free_gb=None)
@@ -3234,10 +3252,12 @@ class QbOptimizerPlus(_PluginBase):
                                         pre_force_readded=0, pre_force_other_state=0, post_sample_changed=0,
                                         partial_batch=0, confirmed_after_retry=0, skip_reason='no_downloader'))
         self._phase_name, self._phase_start = 'init', time.monotonic()
+        self._in_optimize_run = True
         try:
             self._release_pending_brakes()
             return self._run_optimization()
         finally:
+            self._in_optimize_run = False
             with _SPOOL_LIMIT_STATE_LOCK:
                 self._run_lifecycle_epoch = None
                 if not self._release_pending_brakes():
@@ -6393,7 +6413,8 @@ class QbOptimizerPlus(_PluginBase):
 
 
     def _delete_torrent(self, downloader_obj, torrent, all_torrents, prefix, *, record_only=False,
-                        replacement=None, require_unstarted_moved=False, verified_drop=False, duplicate_of=None,
+                        replacement=None, require_unstarted_moved=False, require_library_evidence=False,
+                        verified_drop=False, duplicate_of=None,
                         drop_evidence=None, site_gone=False, require_min_active=False, deadline=math.inf,
                         zombie_drop=False, zombie_baseline=None, zombie_library=False, library_dup=False):
         orig_paths = self._session_paths(torrent)
@@ -6515,6 +6536,11 @@ class QbOptimizerPlus(_PluginBase):
             guard = self._evidence_cache[torrent_hash]
             if require_unstarted_moved and not self._verified_moved_shell(current, files):
                 return False
+            if require_library_evidence and (
+                    not guard['media'] or guard['library'] != guard['media']
+                    or (guard.get('library_guard', set()) & guard['media'])
+                    or guard['backlog'] or guard['partial'] or guard['side_blocked']):
+                return False
             guard_entry = self._schedule_entries('file_upload_guard').get(torrent_hash, {})
             if (guard['side_blocked']
                     or (not record_only and (guard['backlog'] or guard_entry.get('receipt_errors')))
@@ -6535,7 +6561,8 @@ class QbOptimizerPlus(_PluginBase):
                         live=drop_evidence is not None):
                     return abort('empty_drop_unauthorized')
             if record_only and self._is_progress_complete(current) and (
-                    guard['moved'] != guard['media'] or guard['partial'] or not self._only_sidecars(current, files)):
+                    guard['moved'] != guard['media'] or guard['partial'] or not self._only_sidecars(current, files)
+                    or (not library_dup and not duplicate_of and (guard.get('library_guard', set()) & guard['media']))):
                 return False
             verified_files = {}
             if replacement:
@@ -7242,10 +7269,6 @@ class QbOptimizerPlus(_PluginBase):
                 return False, 'media_mismatch'
             seasons = set(entry.get('seasons') or ())
             actual_seasons = set(getattr(actual_meta, 'season_list', None) or ())
-            if seasons and actual_seasons != seasons:
-                # 候选种名未写季号且原任务仅单季时，交由后续逐文件集号/季号核验。
-                if not (not actual_seasons and len(seasons) == 1):
-                    return False, 'season_mismatch'
             requested = {tuple(pair) for pair in entry.get('episode_pairs') or ()}
             if tv:
                 if old.hash not in self._evidence_cache and self._upload_blocked(downloader_obj, old, refresh=True):
@@ -7263,8 +7286,15 @@ class QbOptimizerPlus(_PluginBase):
                     if len(seasons) != 1:
                         return False, 'season_mismatch'
                     requested.update((next(iter(seasons)), ep) for ep in entry['episodes'])
+                seasons |= {s for s, _ in requested}
             elif entry.get('episodes') or requested:
                 return False, 'episode_uncovered'
+            if seasons and not self._text_seasons_consistent(new.name, seasons):
+                return False, 'season_mismatch'
+            if seasons and actual_seasons != seasons:
+                # 候选种名未写季号且原任务仅单季时，交由后续逐文件集号/季号核验。
+                if not (not actual_seasons and len(seasons) == 1):
+                    return False, 'season_mismatch'
             videos = [f for f in files if f.priority and f.name.lower().endswith(self.MEDIA_EXTS)]
             if not videos or any(f.size <= 0 for f in videos):
                 return False, 'files_unknown'
@@ -7276,12 +7306,21 @@ class QbOptimizerPlus(_PluginBase):
                 if time.monotonic() >= deadline:
                     return False, 'deadline'
                 if tv:
-                    if seasons and not self._replacement_dir_season_ok(file.name, seasons):
-                        return False, 'season_mismatch'
                     pairs = self._episode_pairs(meta, seasons)
                     if not pairs:
                         return False, 'unparsed_media'
-                    if seasons and any(season not in seasons for season, _ in pairs):
+                    file_seasons = {season for season, _ in pairs}
+                    if len(file_seasons) != 1:
+                        return False, 'season_mismatch'
+                    file_season = next(iter(file_seasons))
+                    if seasons and file_season not in seasons:
+                        return False, 'season_mismatch'
+                    if not self._text_seasons_consistent(file.name, {file_season}):
+                        return False, 'season_mismatch'
+                    file_eps = {ep for _, ep in pairs}
+                    file_dir = posixpath.dirname(str(file.name or '').replace('\\', '/'))
+                    if (not self._dir_episodes_consistent(file_dir, file_season, file_eps)
+                            or not self._stem_episodes_consistent(file.name, file_season, file_eps)):
                         return False, 'season_mismatch'
                     covered.update(pairs)
                 if (getattr(meta, 'year', None) and str(meta.year) != str(original.year)
@@ -7298,20 +7337,374 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'换种媒体识别失败 {new.hash} ({type(error).__name__})')
             return False, 'recognize_error'
 
-    @staticmethod
-    def _replacement_dir_season_ok(file_name, target_seasons) -> bool:
+    _PIXEL_DIM_PAT = (
+        r'(?:7680\s*[x×]\s*4320|4096\s*[x×]\s*2160|3840\s*[x×]\s*2160|1920\s*[x×]\s*1080|1280\s*[x×]\s*720|'
+        r'1024\s*[x×]\s*576|720\s*[x×]\s*576|720\s*[x×]\s*480|640\s*[x×]\s*480|640\s*[x×]\s*360)'
+        r'(?:[pi](?:(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz)?|(?:8|10|12)bit)?)?'
+    )
+    _PIXEL_DIM_GENERAL_PAT = (
+        r'(?:[1-9]\d{3}|[3-9]\d{2})\s*[x×]\s*(?:[1-9]\d{3}|[2-9]\d{2})'
+        r'(?:[pi](?:(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz)?|(?:8|10|12)bit)?)?'
+    )
+    _PIXEL_DIM_RE = re.compile(
+        r'(?i)(?<![0-9])([1-9]\d{3}|[3-9]\d{2})\s*[x×]\s*([1-9]\d{3}|[2-9]\d{2})'
+        r'(?:([pi])(?:(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz)?|(?:8|10|12)bit)?)?(?![0-9])'
+    )
+    _PIXEL_DIM_TO_RES = {
+        ('7680', '4320'): '4320p',
+        ('4096', '2160'): '2160p',
+        ('3840', '2160'): '2160p',
+        ('1920', '1080'): '1080p',
+        ('1280', '720'): '720p',
+        ('1024', '576'): '576p',
+        ('720', '576'): '576p',
+        ('720', '480'): '480p',
+        ('640', '480'): '480p',
+        ('640', '360'): '360p',
+    }
+    _ROMAN_NUM_PAT = (
+        r'(?:c{1,3}(?:xc|xl|l?x{0,3})?(?:ix|iv|v?i{0,3})?|'
+        r'(?:xc|xl|l?x{1,3}|l)(?:ix|iv|v?i{0,3})?|'
+        r'ix|iv|vi{0,3}|i{1,3})'
+    )
+    _ROMAN_RANGE_PAT = (
+        r'(?:(?:xc|xl|l?x{1,3}|l)(?:ix|iv|v?i{0,3})?|'
+        r'ix|iv|vi{0,3}|i{1,3})'
+    )
+    _ROMAN_RANGE_MULTI_PAT = (
+        r'(?:(?:xc|xl|l?x{2,3}|l(?:x{1,3}|ix|iv|v?i{1,3}|v)|x(?:ix|iv|v?i{1,3}|v))(?:ix|iv|v?i{0,3})?|'
+        r'ix|iv|vi{1,3}|i{2,3})'
+    )
+    _ROMAN_EP_NOSEP_PAT = r'(?!(?-i:li)(?=$|[^a-zA-Z0-9]))' + _ROMAN_RANGE_MULTI_PAT
+    _ROMAN_SEASON_NOSEP_PAT = r'(?!(?-i:ix)(?=$|[^a-zA-Z0-9]))' + _ROMAN_RANGE_MULTI_PAT
+    _EN_CARDINAL_PAT = (
+        r'(?:zero|hundred|(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)'
+        r'(?:[ ._-]*(?:one|two|three|four|five|six|seven|eight|nine))?|'
+        r'ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|'
+        r'one|two|three|four|five|six|seven|eight|nine)'
+    )
+    _EN_ORDINAL_PAT = (
+        r'(?:(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)'
+        r'[ ._-]*(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)|'
+        r'twentieth|thirtieth|fortieth|fiftieth|sixtieth|seventieth|eightieth|ninetieth|'
+        r'tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|'
+        r'first|second|third|fourth|fifth|sixth|seventh|eighth|ninth)'
+    )
+    _SEASON_KW_SEP_PAT = r'[\s._\-:#\(\[\{【「『<]*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?'
+    _TECH_GLUED_TAIL_PAT = (
+        r'(?:uhd|fhd|qhd|hd|bd|hdr(?:10(?:\+|plus)?)?|dv|dovi|sdr|hlg|edr|hevc|avc|av1|'
+        r'web(?:dl|rip)?|blu(?:ray)?|remux|atmos|ddp?|aac|dts|flac|truehd|x26[45]|h\.?26[45]|'
+        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])?(?![0-9])|'
+        r'(?:8|10|12|16|24)bit(?![a-z0-9]))'
+    )
+    _SEASON_TECH_STRIP_RE = re.compile(
+        r'(?i)(?<![a-z0-9])(?:'
+        + _PIXEL_DIM_GENERAL_PAT + r'|'
+        r'dts(?:[ ._-]*hd(?:[ ._-]*ma)?|[ ._-]*x)?(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'atmos(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'truehd(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'(?:e?ac[ ._-]?3|dd(?:\+|p)?|aac|flac|lpcm|opus|mp[23])(?:[ ._-]*\d(?:\.\d)?)?|'
+        r'(?:h[ ._-]?|x\.?)26[45]|avs[23]|'
+        r'(?:(?:uhd|fhd|qhd|hd|sd|8k|4k|2k))?(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi](?:' + _TECH_GLUED_TAIL_PAT + r')*|'
+        r'(?:uhd|fhd|qhd|hd|sd)?[48]k(?:' + _TECH_GLUED_TAIL_PAT + r')*|'
+        r'(?<![0-9.])(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]*(?:fps|hz)|'
+        r'(?<![0-9.])\d+(?:\.\d+)?[ ._-]*(?:kbps|mbps|gb|mb)|'
+        r'(?<![0-9.])(?:(?:10|12|8)[ ._-]*bits?|[2-9][ ._-]*audios?)|'
+        r'hdr(?:10(?:\+|plus)?)?|hevc|avc|sdr\d*'
+        r')(?![a-z0-9])'
+    )
+    _SEASON_PLURAL_EXCLUSIONS = frozenset({
+        'episode', 'episodes', 'ep', 'eps', 'part', 'parts', 'disc', 'discs', 'cd', 'cds',
+        'file', 'files', 'track', 'tracks', 'chapter', 'chapters', 'audio', 'audios',
+        'sub', 'subs', 'subtitle', 'subtitles', 'channel', 'channels', 'bit', 'bits',
+        'scene', 'scenes', 'version', 'versions', 'cut', 'cuts', 'edition', 'editions',
+        'fps', 'kbps', 'mbps', 'ms', 'ns', 'us', 'hz', 'khz', 'mhz', 'ghz',
+        'bytes', 'kbs', 'mbs', 'gbs', 'tbs',
+        'dts', 'avs', 'ps', 'ios', 'macos', 'tvos', 'ipados', 'watchos', 'os', 'vs', 'es', 'eos',
+    })
+    _PLATFORM_RELEASE_PAT = (
+        r'(?:(?:nf|netflix|amzn|amazon|dsnp|disney|atvp|apple|hmax|max|hbo|hulu|pcok|peacock|'
+        r'pmtp|paramount|stan|crav|bili|bilibili|iq|iqiyi|viki|viu|kktv|tving|wavve|abema|'
+        r'funi|hidive|mubi|sho|starz|amc|bbc|itvx|mytv|friday|hami|linetv|youku|wetv|tx|mgtv|'
+        r'nhk|wowow|dmm|unext|fod|tver|cr|yt)(?=$|[^a-zA-Z0-9])|'
+        r'(?-i:[A-Z]{2,8})(?=[ ._-]+(?i:web|blu|bd|dvd|hdtv|remux|2160|1080|720|4k|8k|hdr|dv|hevc|h\.?26|x26)))'
+    )
+    _MEDIA_TAIL_NEXT_PAT = (
+        r'(?=$|[^a-zA-Z0-9]|(?i:(?:v|ver|rev)\d|ep?\d|'
+        r'complete|full|end|fin|final|repack|proper|real|rerip|internal|limited|uncut|extended|unrated|'
+        r'imax|hybrid|remastered|restored|remux|pack|batch|specials?|part|pt|cd|disc|vol|'
+        r'chs|cht|big5|jpn|eng|chi|(?:sc|tc|gb)(?=$|[^a-zA-Z0-9])|'
+        r'uhd|fhd|qhd|hd|sd|hdr|dv|dovi|dolby|sdr|hlg|edr|hevc|avc|av1|x26[45]|h\.?26[45]|'
+        r'web|blu|bd|dvd|hdtv|atmos|truehd|dts|ddp?|aac|flac|opus|e?ac3|'
+        + _PLATFORM_RELEASE_PAT + r'|'
+        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[48]k|(?:10|12|8)bit|[1257]\.[01]|'
+        + _PIXEL_DIM_GENERAL_PAT + r'|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])?|(?:19|20)\d{2}))'
+    )
+    _MEDIA_TAG_WORD_PAT = (
+        r'(?i:(?:e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*(?:\d|' + _ROMAN_RANGE_PAT + r'(?![a-zA-Z0-9]))|'
+        r'(?:v|ver|rev)\d{1,2}(?![0-9])|'
+        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]' + _MEDIA_TAIL_NEXT_PAT + r'|[48]k' + _MEDIA_TAIL_NEXT_PAT + r'|'
+        + _PIXEL_DIM_GENERAL_PAT + _MEDIA_TAIL_NEXT_PAT + r'|'
+        r'(?:10|12|8)[ ._-]?bit' + _MEDIA_TAIL_NEXT_PAT + r'|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz)' + _MEDIA_TAIL_NEXT_PAT + r'|'
+        r'(?:19|20)\d{2}(?![0-9])|'
+        + _PLATFORM_RELEASE_PAT + r'|'
+        r'(?:web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:rip|remux)?|dvd(?:rip)?|hdtv|'
+        r'[hx]\.?26[45]|hevc|avc|av1|avs[23]|hdr(?:10(?:\+|plus)?)?|dovi|dolby(?:[ ._-]?vision)?|sdr\d*|hlg|edr|'
+        r'uhd|fhd|qhd|hd|sd|dv|'
+        r'(?:atmos|truehd|dts(?:[ ._-]?(?:hd(?:[ ._-]?(?:ma|hr))?|x))?|dd(?:\+|p)?|e?ac[ ._-]?3|aac|flac|opus)(?:[ ._-]*[1257]\.[01])?|'
+        r'complete|full|end|fin|final|repack\d*|proper\d*|real|rerip|internal|limited|uncut|extended|unrated|'
+        r'directors?|theatrical|imax|hybrid|remastered|restored|remux|pack|batch|boxset|collection|'
+        r'specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|multi|dual|subs?|dub|raw|'
+        r'chs|cht|sc|tc|gb|big5|jpn|eng|chi)'
+        + _MEDIA_TAIL_NEXT_PAT + r'))'
+    )
+    _GLUED_TECH_START_PAT = (
+        r'(?=(?i:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]' + _MEDIA_TAIL_NEXT_PAT
+        + r'|' + _PIXEL_DIM_GENERAL_PAT + _MEDIA_TAIL_NEXT_PAT
+        + r'|[48]k' + _MEDIA_TAIL_NEXT_PAT
+        + r'|(?:10|12|8)[ ._-]?bit' + _MEDIA_TAIL_NEXT_PAT
+        + r'|(?:19|20)\d{2}(?![0-9])))'
+    )
+    _SEASON_NUM_END_PAT = r'(?:(?![0-9])|' + _GLUED_TECH_START_PAT + r')'
+    _GLUED_SEASON_TAIL_PAT = (
+        r'(?:(?=$|[^a-zA-Z0-9])|(?=' + _MEDIA_TAG_WORD_PAT + r'))'
+    )
+    _ROMAN_SEASON_TAIL_PAT = (
+        r'(?=$|[^A-Za-z0-9]|[0-9]|'
+        r'(?-i:(?<=[IVXLC])(?=[A-Z][a-z]))|'
+        + _MEDIA_TAG_WORD_PAT + r')'
+    )
+    _GLUED_EP_UPPER_EXCLUSIONS = frozenset({
+        'the', 'one', 'movie', 'anime', 'serie', 'time', 'file', 'line', 'mode', 'zone',
+        'code', 'type', 'core', 'live', 'love', 'life', 'game', 'home', 'name', 'note',
+        'page', 'rate', 'rule', 'safe', 'same', 'save', 'side', 'site', 'size', 'some',
+        'take', 'tale', 'tape', 'true', 'tube', 'wave', 'wide', 'wire', 'space', 'stage',
+        'state', 'style', 'table', 'title', 'voice', 'whole', 'frame', 'scene', 'phase',
+        'complete', 'episode', 'release', 'archive', 'feature', 'picture', 'source',
+        'volume', 'sample', 'finale', 'remake', 'update', 'encode', 'deluxe',
+        'deep', 'keep', 'step', 'sleep', 'prep',
+    })
+    _SEASON_RANGE_STEP_RE = re.compile(
+        r'(?i)^(?:'
+        r'[\s._\-:\)\]\}\}】」』>]*(?P<sep_w>(?<![a-z])(?:to|thru|through|and)(?:(?![a-z])|(?=\d|seasons?|series|s[\s._\-:#\(\[\{【「『<]*\d)))|'
+        r'[\s._\)\]\}\}】」』>]*(?P<sep_s>[-~～—–至到&+,、;；和与])'
+        r')'
+        r'[\s._\-:#\(\[\{【「『<]*'
+        r'(?:(?P<kw>seasons?|series)[\s._\-:#\(\[\{【「『<]*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|'
+        r'(?P<kw_s>s)[\s._\-:#\(\[\{【「『<]*(?:(?:(?<![a-z])no|(?-i:No))\.?[\s._\-:#\(\[\{【「『<]*)?)?'
+        r'(?:(?P<num_glued>\d{1,2})' + _GLUED_TECH_START_PAT + r'|(?P<num>\d{1,4})(?![0-9])|(?P<roman>' + _ROMAN_RANGE_PAT + r')' + _ROMAN_SEASON_TAIL_PAT + r')'
+    )
+    _SEASON_RANGE_TRAILING_BAD_RE = re.compile(
+        r'(?i)^(?:'
+        r'[\s._\-:\)\]\}\}】」』>]*(?:(?<![a-z])(?:to|thru|through|and)(?:(?![a-z])|(?=\d|seasons?|series|s[\s._\-:#\(\[\{【「『<]*\d)))|'
+        r'[\s._\)\]\}\}】」』>]*(?:[-~～—–至到&+,、;；和与])'
+        r')'
+        r'[\s._\-:#\(\[\{【「『<]*'
+        r'(?:(?:seasons?|series)(?![a-z])|[零〇一二两兩三四五六七八九十百千]|'
+        + _EN_CARDINAL_PAT + r'(?![a-z0-9]))'
+    )
+
+    @classmethod
+    def _expand_season_expr(cls, expr: str):
+        """解析季号表达式（支持单季、范围、多季列举）；无法消歧或范围异常返回 None。"""
+        cleaned = re.sub(r'(?i)\b(?:seasons?|series|s)\b', '', str(expr or ''))
+        tokens = re.findall(r'(?i)\d+|[-~～—–至到&+,、;；和与]|\b(?:to|and)\b', cleaned)
+        if not tokens:
+            return None
+        nums = set()
+        prev = None
+        pending_range = False
+        for tok in tokens:
+            if tok.isdigit():
+                if len(tok) > 4:
+                    return None
+                val = int(tok)
+                if pending_range:
+                    if prev is None or val < prev or val - prev > 50:
+                        return None
+                    nums.update(range(prev, val + 1))
+                    pending_range = False
+                else:
+                    nums.add(val)
+                prev = val
+            elif tok in ('-', '~', '～', '—', '–', '至', '到') or tok.lower() == 'to':
+                if prev is None:
+                    return None
+                pending_range = True
+            else:
+                pending_range = False
+        if pending_range or not nums:
+            return None
+        return nums
+
+    @classmethod
+    def _consume_season_tail(cls, first_val: int, tail: str):
+        """逐段消费季号后的范围/列举尾部；保留有效范围并在年份/完整技术后缀前停止，无法消歧时返回 None。"""
+        nums = {first_val}
+        prev = first_val
+        pos = 0
+        while pos < len(tail):
+            rm = cls._SEASON_RANGE_STEP_RE.match(tail[pos:])
+            if not rm:
+                # 尾部紧跟分隔符 + 季号关键字或未消费的中文/英文数字（如 S01-SeasonX / S01-二 / S01-Two）一律拒绝。
+                if cls._SEASON_RANGE_TRAILING_BAD_RE.match(tail[pos:]):
+                    return None
+                break
+            sep = rm.group('sep_w') or rm.group('sep_s')
+            kw = rm.group('kw') or rm.group('kw_s')
+            roman = rm.group('roman')
+            num_glued = rm.group('num_glued')
+            num_str = num_glued or rm.group('num')
+            after = tail[pos + rm.end():]
+            if roman or not num_str:
+                return None
+            val = int(num_str)
+            is_range = sep in ('-', '~', '～', '—', '–', '至', '到') or sep.lower() in ('to', 'thru', 'through')
+            if not kw:
+                if not num_glued and (
+                    (len(num_str) == 4 and 1900 <= val <= 2099)
+                    or (num_str in ('480', '576', '720', '1080', '1440', '2160', '4320')
+                        and re.match(r'(?i)[pi]' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                    or (num_str in ('2', '4', '8')
+                        and re.match(r'(?i)k' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                    or (num_str in ('8', '10', '12')
+                        and re.match(r'(?i)bits?' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                    or (num_str in ('24', '25', '30', '48', '50', '60', '120')
+                        and re.match(r'(?i)(?:fps|hz)' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                    or re.match(r'(?i)(?:kbps|mbps|mb|gb)' + cls._MEDIA_TAIL_NEXT_PAT, after)
+                ):
+                    break
+                if val < 1 or val > 99:
+                    return None
+            if is_range:
+                if val < prev or val - prev > 50:
+                    return None
+                nums.update(range(prev, val + 1))
+            else:
+                nums.add(val)
+            prev = val
+            pos += rm.end()
+        return nums
+
+    @classmethod
+    def _text_seasons_consistent(cls, text, target_seasons) -> bool:
+        """逐路径组件统一核验所有显式季号（中文、罗马、范围、空格、标题粘连、NxM、复合季号）均属于 target_seasons。"""
+        if not target_seasons:
+            return True
+        raw_text = str(text or '').replace('\\', '/')
+        # 0. NFKC 之前即拦截显式 Unicode 罗马数字季号（如 SⅡ、KnotSⅡ、SⅣ、SeasonⅡ、Ⅱ季 等），防止归一化后歧义。
+        if re.search(
+            r'(?i)(?:s|seasons?|series)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*季',
+            raw_text,
+        ):
+            return False
+        norm = cls._normalize_pack_name(raw_text)
+        if not norm:
+            return True
+        s_tail = cls._GLUED_SEASON_TAIL_PAT
+        s_num_explicit = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}(?![0-9]))'
+        s_num_glued = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}' + s_tail + r')'
+        s_patterns = (
+            re.compile(r'(?i)(?<![a-z0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_explicit),
+            re.compile(r'(?i)(?<=[0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
+            re.compile(r'(?i)(?<![a-z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
+            re.compile(r'(?<=[a-zA-Z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
+            re.compile(r'(?<=[a-z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
+            re.compile(r'(?i)(?<=[a-z])s(?:\s+|[\s._\-:]{0,3}\s*)(0\d' + cls._GLUED_TECH_START_PAT + r'|0\d{1,3}' + s_tail + r')'),
+            re.compile(r'(?i)(?<=[a-z])s[\s._\-:]*[#\(\[\{【「『<]\s*(\d{1,4})(?![0-9])'),
+            re.compile(r'(?<=[A-Z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
+        )
+        for comp in norm.split('/'):
+            if not comp:
+                continue
+            # 1. 中文季号：“第...季”及省略“第”的 2季/全2季/1-2季/汉字或罗马季（含 Knot二季 / 剧名二季 / II季）均严格核验或拒绝。
+            for cm in re.finditer(r'第([^/\\集话話期回]{1,24}?)季', comp):
+                inner = cm.group(1)
+                if not re.fullmatch(r'[\d\s\-~～—–至到&+,、;；和与第季]+', inner):
+                    return False
+                inner_clean = re.sub(r'[第季]', ' ', inner)
+                parsed = cls._expand_season_expr(inner_clean)
+                if not parsed or not parsed <= target_seasons:
+                    return False
+            if re.search(
+                r'(?i)(?:\d+\s*[-~～—–至到&+,、;；和与]\s*\d+|全\s*[\d零〇一二两兩三四五六七八九十百千]+)\s*季|'
+                r'(?:[零〇二两兩三五六七八九十百千]+|[零〇一二两兩三四五六七八九十百千]{2,})\s*季|'
+                r'(?<![零〇一二两兩三四五六七八九十百千])[一四]\s*季'
+                r'(?=$|[^\u4e00-\u9fff]|全|完结|完結|合集|国语|粤语|粵语|中字|双语|高清|超清|简体|繁体|簡體|繁體|简中|繁中|蓝光|藍光|原盘|字幕|内封|外挂|无删减|未删减|版|篇|部|集|话|期)|'
+                r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*季',
+                comp,
+            ) or re.search(
+                r'(?<=[a-z])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*季',
+                comp,
+            ):
+                return False
+            for cm in re.finditer(r'(?<![0-9])(\d{1,2})\s*季', comp):
+                if int(cm.group(1)) not in target_seasons:
+                    return False
+            stripped = cls._SEASON_TECH_STRIP_RE.sub(' ', comp)
+            # 2. 罗马数字、中文数字及英文词/序数词季号（含全大写/驼峰粘连、冒号/点/括号/编号符与完整发行/技术后缀，如 SII / KnotSIIREPACK / KnotSIIFull / KNOTS.II / S.IV / S[II]）。
+            roman_tail = cls._ROMAN_SEASON_TAIL_PAT
+            if re.search(
+                r'(?i)(?:(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT
+                + r'(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT
+                + r')' + roman_tail + r'|'
+                + r'(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'[零〇一二两兩三四五六七八九十百千]|'
+                + r'(?<![a-z0-9])s(?:' + cls._ROMAN_SEASON_NOSEP_PAT + r'|'
+                + r'[\s._\-:#\(\[\{【「『<]+(?:(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x|'
+                + r'(?:i|v|l)(?!\.[a-z](?:\.|$)))))' + roman_tail + r'|'
+                + r'(?:(?<![a-z0-9])|(?<=[a-zA-Z]))s[\s._\-:]*[#\(\[\{【「『<]\s*' + cls._ROMAN_RANGE_PAT + roman_tail + r'|'
+                + cls._EN_ORDINAL_PAT + r'[ ._-]*(?:seasons?|series)(?![a-z0-9]))',
+                stripped,
+            ) or re.search(
+                r'(?<=[a-z])S(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r')' + roman_tail + r'|'
+                r'(?<=[A-Z])S' + cls._ROMAN_RANGE_MULTI_PAT.upper() + roman_tail + r'|'
+                r'(?<=[a-zA-Z])S[\s._\-:#\(\[\{【「『<]+(?:'
+                r'(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?i:' + cls._ROMAN_RANGE_PAT + r')|'
+                r'(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r')|X|V|I|L(?!\.[a-z](?:\.|$)))' + roman_tail,
+                stripped,
+            ):
+                return False
+            for m in re.finditer(r'(?i)(?<![0-9])(\d{1,2})(?:st|nd|rd|th)[ ._-]*(?:seasons?|series)(?![a-z0-9])', stripped):
+                if int(m.group(1)) not in target_seasons:
+                    return False
+            # 3. 显式 Season / Seasons / Series（含括号/编号符/No./标题粘连及分辨率拆分，如 Season022160p23.976fps / Season [02]）+ 逐段范围消费。
+            for m in re.finditer(r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + s_num_explicit, stripped):
+                first_val = int(m.group(1))
+                nums = cls._consume_season_tail(first_val, stripped[m.end():])
+                if not nums or not nums <= target_seasons:
+                    return False
+            # 4. NxM 季集写法（支持标题粘连 Show2x02、1 位集号、乘号、版本及合法发行/技术后缀如 2x02WEB-DL，像素分辨率已在上方剥离）。
+            for m in re.finditer(r'(?i)(?<![0-9])(\d{1,2})\s*[x×]\s*(\d{1,3})(?:v\d{1,2})?' + s_tail, stripped):
+                val = int(m.group(1))
+                if 1 <= val <= 50 and val not in target_seasons:
+                    return False
+            # 5. S 季号（含边界、任意空格、冒号、括号/编号符、标题粘连 KnotS[02] / KnotS02v2 / KnotS02complete / S:02 / shows 02 / shows02）+ 逐段范围消费。
+            for idx_p, pat in enumerate(s_patterns):
+                for m in pat.finditer(stripped):
+                    if idx_p >= 3:
+                        # 排除 Episodes 02 / Parts 02 / Audios 02 / FPS:60 / DTS2 / AVS2 / iOS16 等明确非季号复数及技术缩写。
+                        prefix_m = re.search(r'([A-Za-z]+)$', stripped[:m.start() + 1])
+                        if prefix_m and prefix_m.group(1).lower() in cls._SEASON_PLURAL_EXCLUSIONS:
+                            continue
+                    first_val = int(m.group(1))
+                    if first_val not in target_seasons:
+                        return False
+                    nums = cls._consume_season_tail(first_val, stripped[m.end():])
+                    if not nums or not nums <= target_seasons:
+                        return False
+        return True
+
+    @classmethod
+    def _replacement_dir_season_ok(cls, file_name, target_seasons) -> bool:
         if not target_seasons:
             return True
         directory = posixpath.dirname(str(file_name or '').replace('\\', '/'))
         if not directory:
             return True
-        if re.search(r'第\s*[零〇一二两三四五六七八九十百千]+\s*季', directory):
-            return False
-        for token in re.findall(r'(?i)(?<![a-z0-9])(?:s|season[ ._-]*)(\d+)|第\s*(\d+)\s*季', directory):
-            number = token[0] or token[1]
-            if len(number) > 4 or int(number) not in target_seasons:
-                return False
-        return True
+        return cls._text_seasons_consistent(directory, target_seasons)
 
     def _recheck_replacement_blocked(self, downloader_obj, torrents, *, deadline=math.inf):
         """每 6 小时重核因 season_mismatch 冻结的换种任务，单季文件核验通过后解除永久锁死。"""
@@ -7338,10 +7731,28 @@ class QbOptimizerPlus(_PluginBase):
             last_check = row.get('rechecked_at')
             if self._valid_epoch(last_check) and 0 <= now - float(last_check) < self.REPLACEMENT_BLOCKED_RECHECK_SECONDS:
                 continue
+            task_hash_l = str(getattr(task, 'hash', '') or '').lower()
             old_hash = str(row.get('old_hash') or '').lower()
-            old = by_hash.get(old_hash) if old_hash else None
-            if old is not None and (old.state.lower() in self.CONTENT_ACTIVE_STATES
-                                    or old.hash.lower() in pending_old):
+            if not old_hash or old_hash == task_hash_l:
+                blocked[key] = dict(row, rechecked_at=now)
+                dirty = True
+                continue
+            if old_hash in pending_old:
+                blocked[key] = dict(row, rechecked_at=now)
+                dirty = True
+                continue
+            old = by_hash.get(old_hash)
+            if old is not None:
+                saved_old_added = row.get('old_added_on')
+                old_added_live = getattr(old, 'added_on', None)
+                if (self._valid_epoch(saved_old_added) and old_added_live != saved_old_added) or (
+                        not self._valid_epoch(saved_old_added) and self._valid_epoch(old_added_live)
+                        and self._valid_epoch(row.get('added_on')) and old_added_live > row['added_on']):
+                    # 原种同哈希重加或会话已变更，直接维持冻结，禁止退化为旧种已消失分支。
+                    blocked[key] = dict(row, rechecked_at=now)
+                    dirty = True
+                    continue
+            if old is not None and old.state.lower() in self.CONTENT_ACTIVE_STATES:
                 blocked[key] = dict(row, rechecked_at=now)
                 dirty = True
                 continue
@@ -7362,35 +7773,61 @@ class QbOptimizerPlus(_PluginBase):
                 orig = self._original_identity(old) if old is not None else None
                 if time.monotonic() >= deadline:
                     break
-                target_seasons = set()
-                if old is not None:
+                # 严禁从候选自身历史反推目标季号、集号或 TMDB：仅认冻结快照、原种对象或原种哈希历史。
+                target_seasons = {int(s) for s in (row.get('seasons') or ()) if isinstance(s, int) and not isinstance(s, bool)}
+                expected_tmdb = str(row.get('old_tmdb_id') or '').strip()
+                requested_pairs = {
+                    (int(p[0]), int(p[1])) for p in (row.get('episode_pairs') or ())
+                    if isinstance(p, (list, tuple)) and len(p) == 2
+                    and isinstance(p[0], int) and not isinstance(p[0], bool)
+                    and isinstance(p[1], int) and not isinstance(p[1], bool)
+                }
+                if requested_pairs:
+                    target_seasons |= {s for s, _ in requested_pairs}
+                if old is not None and not target_seasons:
                     target_seasons = set(getattr(MetaInfo(old.name), 'season_list', None) or ())
-                histories = {}
-                need_hist = (not target_seasons) or (old is None)
-                if need_hist:
-                    candidates = [old, task] if old is not None else [task]
-                    missing_hashes = []
-                    for cand in candidates:
-                        hist = getattr(self, '_content_histories', {}).get(cand.hash)
-                        if hist is not None:
-                            histories[cand.hash] = hist
-                        else:
-                            missing_hashes.append(cand.hash)
-                    if missing_hashes and time.monotonic() < deadline:
+                old_hist = None
+                if (not target_seasons or (old is None and (not expected_tmdb or not requested_pairs))) and old_hash != task_hash_l:
+                    old_key = old.hash if old is not None else old_hash
+                    old_hist = getattr(self, '_content_histories', {}).get(old_key)
+                    if old_hist is None and time.monotonic() < deadline:
                         from app.db.downloadhistory_oper import DownloadHistoryOper
-                        fetched = self._bounded_rpc(DownloadHistoryOper().get_by_hashes, deadline, missing_hashes)
+                        fetched = self._bounded_rpc(DownloadHistoryOper().get_by_hashes, deadline, [old_key])
                         if time.monotonic() >= deadline:
                             break
                         if isinstance(fetched, Mapping):
-                            histories.update(fetched)
-                    if not target_seasons:
-                        for cand in candidates:
-                            hist = histories.get(cand.hash)
-                            raw_s = self._field(hist, 'seasons') or self._field(hist, 'season')
-                            if raw_s not in (None, ''):
-                                target_seasons = self._content_numbers(raw_s, 'S')
-                                if target_seasons:
-                                    break
+                            old_hist = fetched.get(old_key) or fetched.get(old_hash)
+                    if old_hist is not None:
+                        hist_hash = str(self._field(old_hist, 'download_hash') or '').strip().lower()
+                        hash_ok = bool(hist_hash) and hist_hash == old_hash
+                        hist_t_raw = self._field(old_hist, 'tmdbid')
+                        hist_t_str = str(hist_t_raw).strip() if hist_t_raw not in (None, '') else ''
+                        hist_s_raw = self._field(old_hist, 'seasons')
+                        if hist_s_raw in (None, ''):
+                            hist_s_raw = self._field(old_hist, 'season')
+                        hist_s_present = hist_s_raw not in (None, '')
+                        hist_seasons = self._content_numbers(hist_s_raw, 'S') if hist_s_present else set()
+                        # 区分缺失、解析失败和明确匹配：非空且解析失败或含多季/错季文本一律维持冻结；
+                        # 补集要求原哈希、TMDB 及单季身份全部正向核实。
+                        hist_s_valid = (
+                            hist_s_present
+                            and bool(hist_seasons)
+                            and self._text_seasons_consistent(str(hist_s_raw), hist_seasons)
+                        )
+                        tmdb_consistent = bool(hist_t_str) and (not expected_tmdb or hist_t_str == expected_tmdb)
+                        season_consistent = hist_s_valid and (not target_seasons or hist_seasons == target_seasons)
+                        if hash_ok and tmdb_consistent and season_consistent:
+                            if not target_seasons:
+                                target_seasons = hist_seasons
+                            if not expected_tmdb:
+                                expected_tmdb = hist_t_str
+                            if not requested_pairs and len(target_seasons) == 1 and hist_seasons == target_seasons:
+                                raw_ep = self._field(old_hist, 'episodes')
+                                if raw_ep in (None, ''):
+                                    raw_ep = self._field(old_hist, 'episode')
+                                if raw_ep not in (None, ''):
+                                    s_only = next(iter(target_seasons))
+                                    requested_pairs.update((s_only, ep) for ep in self._content_numbers(raw_ep, 'E'))
                 verified = False
                 if len(target_seasons) == 1:
                     actual_meta = MetaInfo(task.name)
@@ -7398,35 +7835,65 @@ class QbOptimizerPlus(_PluginBase):
                     if time.monotonic() >= deadline:
                         break
                     actual_seasons = set(getattr(actual_meta, 'season_list', None) or ())
-                    # 仅放行种名真正缺季号（actual_seasons 为空）的单季候选，禁止显式错季（如 S02）自我证明。
+                    # 仅放行种名真正缺季号（actual_seasons 为空）且不含错季文本的单季候选。
                     media_ok = (actual is not None and actual.type == MediaType.TV
-                                and not actual_seasons)
+                                and not actual_seasons
+                                and self._text_seasons_consistent(task.name, target_seasons))
                     if media_ok and old is not None:
                         if (not orig or orig.type != MediaType.TV
                                 or not self._same_media(orig, actual, actual_meta, task.name)
+                                or (expected_tmdb and str(getattr(orig, 'tmdb_id', '')) != expected_tmdb)
                                 or bool(self.SPECIAL_TITLE_RE.search(task.name)) != bool(self.SPECIAL_TITLE_RE.search(old.name))):
                             media_ok = False
                     elif media_ok and old is None:
-                        task_hist = histories.get(task.hash)
-                        hist_tmdb = self._field(task_hist, 'tmdbid') if task_hist is not None else None
-                        if not hist_tmdb or str(getattr(actual, 'tmdb_id', '')) != str(hist_tmdb):
+                        if not expected_tmdb or str(getattr(actual, 'tmdb_id', '')) != expected_tmdb:
                             media_ok = False
+                    if media_ok and old is not None:
+                        if old.hash not in self._evidence_cache and self._upload_blocked(downloader_obj, old, refresh=True):
+                            media_ok = False
+                        else:
+                            partial_o, rem_o = self._remaining_episodes(downloader_obj, old, deadline=deadline)
+                            if partial_o is None or time.monotonic() >= deadline:
+                                break
+                            if rem_o is None:
+                                media_ok = False
+                            elif rem_o:
+                                requested_pairs.update(rem_o)
+                    if media_ok and not requested_pairs:
+                        # 无法建立有效请求集时维持冻结，禁止空集通过覆盖校验。
+                        media_ok = False
                     if media_ok:
                         videos = [f for f in files if f.priority and f.name.lower().endswith(self.MEDIA_EXTS)]
                         if videos and all(f.size > 0 for f in videos):
                             all_ok = True
+                            covered = set()
                             for file in videos:
                                 if time.monotonic() >= deadline:
                                     all_ok = None
                                     break
-                                if not self._replacement_dir_season_ok(file.name, target_seasons):
-                                    all_ok = False
-                                    break
                                 fmeta = MetaInfo(Path(file.name).stem)
+                                if time.monotonic() >= deadline:
+                                    all_ok = None
+                                    break
                                 pairs = self._episode_pairs(fmeta, target_seasons)
-                                if not pairs or any(s not in target_seasons for s, _ in pairs):
+                                if not pairs:
                                     all_ok = False
                                     break
+                                f_seasons = {s for s, _ in pairs}
+                                if len(f_seasons) != 1 or not f_seasons <= target_seasons:
+                                    all_ok = False
+                                    break
+                                if not self._text_seasons_consistent(file.name, f_seasons):
+                                    all_ok = False
+                                    break
+                                f_season = next(iter(f_seasons))
+                                f_eps = {ep for _, ep in pairs}
+                                f_dir = posixpath.dirname(str(file.name or '').replace('\\', '/'))
+                                if (not self._dir_episodes_consistent(f_dir, f_season, f_eps)
+                                        or not self._stem_episodes_consistent(file.name, f_season, f_eps)):
+                                    all_ok = False
+                                    break
+                                covered.update(pairs)
                                 if orig is not None:
                                     if (getattr(fmeta, 'year', None) and str(fmeta.year) != str(orig.year)
                                             and not self._same_media(orig, actual, fmeta, file.name)):
@@ -7435,9 +7902,13 @@ class QbOptimizerPlus(_PluginBase):
                                     if getattr(fmeta, 'year', None) and not self._title_set(fmeta) & self._title_set(orig):
                                         all_ok = False
                                         break
-                            if all_ok is None:
+                            if all_ok is None or time.monotonic() >= deadline:
                                 break
+                            if not requested_pairs or not requested_pairs <= covered:
+                                all_ok = False
                             verified = all_ok
+                if time.monotonic() >= deadline:
+                    break
                 if verified:
                     blocked.pop(key, None)
                     self._protected_hashes.discard(task.hash)
@@ -7732,7 +8203,17 @@ class QbOptimizerPlus(_PluginBase):
                                       'episode_uncovered', 'unparsed_media', 'disc_blocked'):
                             self._protected_hashes.add(new.hash)
                             self._schedule_entries('replacement_blocked')[new.hash] = dict(
-                                added_on=new.added_on, old_hash=old.hash, reason=detail)
+                                added_on=new.added_on,
+                                old_hash=old.hash,
+                                old_added_on=entry.get('old_added_on', old.added_on),
+                                old_tmdb_id=str(entry.get('candidate_tmdbid') or entry.get('old_tmdb_id') or ''),
+                                seasons=sorted({int(s) for s in (entry.get('seasons') or ()) if isinstance(s, int) and not isinstance(s, bool)}),
+                                episode_pairs=[list(p) for p in sorted({
+                                    (int(pair[0]), int(pair[1])) for pair in (entry.get('episode_pairs') or ())
+                                    if isinstance(pair, (list, tuple)) and len(pair) == 2
+                                })],
+                                reason=detail,
+                            )
                             self._save_schedule_entries('replacement_blocked')
                         return self.IDENTITY_UNCONFIRMED
                     if entry.get('attempt_recorded') and entry.get('candidate_tmdbid'):
@@ -8586,13 +9067,21 @@ class QbOptimizerPlus(_PluginBase):
             text = text[len('/mnt/media/'):]
         return text.lstrip('/')
 
-    def _receipt_state(self, record, expected_size, details=None):
+    def _receipt_state(self, record, expected_size, details=None, *, deadline=math.inf):
         try:
+            if time.monotonic() >= deadline:
+                return 'UNKNOWN'
             path = Path(self._spool_receipts_file)
-            stat = path.stat()
+            stat = (self._bounded_rpc(path.stat, deadline) if math.isfinite(deadline) else path.stat())
+            if stat is None or time.monotonic() >= deadline:
+                return 'UNKNOWN'
             key = (stat.st_ino, stat.st_mtime_ns, stat.st_size)
             if not self._receipts_cache or self._receipts_cache[0] != key:
-                loaded = json.loads(path.read_text(encoding='utf-8'))
+                def _load_receipts():
+                    return json.loads(path.read_text(encoding='utf-8'))
+                loaded = (self._bounded_rpc(_load_receipts, deadline) if math.isfinite(deadline) else _load_receipts())
+                if not isinstance(loaded, Mapping) or time.monotonic() >= deadline:
+                    return 'UNKNOWN'
                 raw_receipts = loaded['receipts']
                 if isinstance(raw_receipts, dict):
                     raw_receipts = list(raw_receipts.values())
@@ -8604,6 +9093,8 @@ class QbOptimizerPlus(_PluginBase):
                     tpath = item['target_path']
                     index.setdefault((acct, self._norm_receipt_path(tpath)), []).append(item)
                 self._receipts_cache = (key, loaded, index)
+            if time.monotonic() >= deadline:
+                return 'UNKNOWN'
             _, data, index = self._receipts_cache
             sampled = self._timestamp(data.get('sampled_at') or data.get('generated_at'))
             if not 0 <= time.time() - sampled <= 90 or data.get('complete') is not True:
@@ -8668,7 +9159,9 @@ class QbOptimizerPlus(_PluginBase):
             return False
 
     def _classify_transfer_evidence(self, torrent, file, records, local_present=False, details=None, *,
-                                    downloader=None, diskless=None, read_only=False):
+                                    downloader=None, diskless=None, read_only=False, deadline=math.inf):
+        if time.monotonic() >= deadline:
+            return 'UNKNOWN'
         sources = self._source_paths(torrent, file.name)
         matching = [row for row in records if str(self._field(row, 'src') or '').replace('\\', '/') in sources]
         if not matching:
@@ -8690,8 +9183,56 @@ class QbOptimizerPlus(_PluginBase):
         size = self._record_size(latest)
         if expected <= 0 or (size and size != expected):
             return 'UNKNOWN'
+        self_hash_l = str(getattr(torrent, 'hash', '') or '').lower()
         other_hash = self._field(latest, 'download_hash') or self._field(latest, 'hash')
-        cross_seed = bool(other_hash and str(other_hash).lower() != torrent.hash.lower())
+        cross_seed = bool(other_hash and str(other_hash).lower() != self_hash_l)
+        # 聚合本会话本哈希在同源文件上的最新整理证据：严禁更新的其他哈希记录或不同目标掩盖本会话失败/待传。
+        own_rows = [
+            row for row in matching
+            if str(self._field(row, 'download_hash') or self._field(row, 'hash') or '').lower() == self_hash_l
+        ]
+        if own_rows:
+            own_by_target = {}
+            for row in own_rows:
+                tkey = self._norm_receipt_path(self._transfer_target_path(row))
+                prev_r = own_by_target.get(tkey)
+                if prev_r is None or self._history_order(row) > self._history_order(prev_r) or (
+                        self._history_order(row) == self._history_order(prev_r)
+                        and self._field(row, 'status') not in (True, 1)):
+                    own_by_target[tkey] = row
+            latest_own = max(own_rows, key=self._history_order)
+            if cross_seed and self._field(latest_own, 'status') not in (True, 1):
+                return 'TRANSFER_FAILED'
+            latest_tkey = self._norm_receipt_path(self._transfer_target_path(latest))
+            # 独立目标（含同哈希不同目标）若最新记录为失败，无论是否开启 spool guard 均阻断。
+            for tkey, orow in own_by_target.items():
+                if orow is latest:
+                    continue
+                if self._field(orow, 'status') not in (True, 1):
+                    if cross_seed or (tkey and tkey != latest_tkey) or (
+                            not tkey and self._history_order(orow) >= self._history_order(latest)):
+                        return 'TRANSFER_FAILED'
+            if self._enable_spool_guard or (cross_seed and not self._add_stopped_candidate(torrent)):
+                own_pending = False
+                for tkey, orow in own_by_target.items():
+                    if orow is latest:
+                        continue
+                    if self._field(orow, 'status') not in (True, 1):
+                        continue
+                    if time.monotonic() >= deadline:
+                        return 'UNKNOWN'
+                    odet = {}
+                    ostate = self._receipt_state(orow, self._record_size(orow) or expected, odet, deadline=deadline)
+                    if time.monotonic() >= deadline:
+                        return 'UNKNOWN'
+                    if odet.get('receipt_error'):
+                        if details is not None:
+                            details['receipt_error'] = True
+                        return 'UNKNOWN'
+                    if ostate == 'UPLOAD_PENDING':
+                        own_pending = True
+                if own_pending:
+                    return 'UPLOAD_PENDING'
         if cross_seed:
             if size != expected or self._record_ts(latest) < getattr(torrent, 'added_on', 0) - 60:
                 return 'UNKNOWN'
@@ -8709,18 +9250,33 @@ class QbOptimizerPlus(_PluginBase):
         if not local_present and self._field(latest, 'mode') != 'move':
             return 'UNKNOWN'
         if self._enable_spool_guard or (cross_seed and not self._add_stopped_candidate(torrent)):
-            return self._receipt_state(latest, expected, details)
-        return 'CONFIRMED' if size == expected else 'UNKNOWN'
+            res_state = self._receipt_state(latest, expected, details, deadline=deadline)
+            return 'UNKNOWN' if time.monotonic() >= deadline else res_state
+        return 'CONFIRMED' if size == expected and time.monotonic() < deadline else 'UNKNOWN'
 
     def _automatic_source(self, history):
         username = unicodedata.normalize('NFKC', str(self._field(history, 'username') or '')).casefold()
         normalized = re.sub(r'[\s_-]+', '', username)
         return normalized in {'rss', '订阅', 'rss订阅', 'subscribe', 'rank', '榜单', 'popular', 'qb种子优化', 'qb种子优化plus'}
 
-    @staticmethod
-    def _same_size_target(dest, expected):
-        return bool(dest and os.path.isabs(dest) and expected > 0 and not os.path.islink(dest)
-                    and os.path.isfile(dest) and os.path.getsize(dest) == expected)
+    def _same_size_target(self, dest, expected, *, deadline=math.inf):
+        if not dest or not os.path.isabs(dest) or expected <= 0 or time.monotonic() >= deadline:
+            return False
+
+        def _probe():
+            return (not os.path.islink(dest) and os.path.isfile(dest)
+                    and os.path.getsize(dest) == expected)
+
+        if math.isinf(deadline):
+            try:
+                return bool(_probe())
+            except OSError:
+                return False
+        try:
+            res = self._bounded_rpc(_probe, deadline)
+        except OSError:
+            return False
+        return bool(res) and time.monotonic() < deadline
 
     def _automatic_media(self, torrent):
         history = self._get_download_history(torrent.hash)
@@ -8728,11 +9284,14 @@ class QbOptimizerPlus(_PluginBase):
                 and self._automatic_source(history)
                 and bool(self._original_identity(torrent)))
 
-    def _classify_prior_library_evidence(self, torrent, file, records, details=None, automatic=None):
+    def _classify_prior_library_evidence(self, torrent, file, records, details=None, automatic=None, *,
+                                         deadline=math.inf):
         """只认添加前 14 天内另一已离场任务的精确源文件及仍在库的目标。"""
         if details is None:
             details = {}
         try:
+            if time.monotonic() >= deadline:
+                return 'UNKNOWN'
             sources = self._source_paths(torrent, file.name)
             matching = [row for row in records if self._field(row, 'src') in sources]
             if not matching:
@@ -8746,12 +9305,16 @@ class QbOptimizerPlus(_PluginBase):
                     or file.size <= 0 or self._record_size(latest) != file.size
                     or not old_hash or old_hash == torrent.hash.lower()
                     or any(owner.hash.lower() == old_hash for owner in self._ownership_torrents)
-                    or not dest or not os.path.isabs(dest) or not os.path.isfile(dest)
-                    or os.path.getsize(dest) != file.size):
+                    or not dest or not os.path.isabs(dest)
+                    or not self._same_size_target(dest, file.size, deadline=deadline)
+                    or time.monotonic() >= deadline):
                 return 'UNKNOWN'
             if not (self._automatic_media(torrent) if automatic is None else automatic):
                 return 'UNKNOWN'
-            if self._enable_spool_guard and self._receipt_state(latest, file.size, details) != 'CONFIRMED':
+            if (self._enable_spool_guard
+                    and self._receipt_state(latest, file.size, details, deadline=deadline) != 'CONFIRMED'):
+                return 'UNKNOWN'
+            if time.monotonic() >= deadline:
                 return 'UNKNOWN'
             details.update(src=self._field(latest, 'src'), dest=dest, size=file.size,
                            uploaded_at=details.get('uploaded_at') or self._timestamp(self._field(latest, 'uploaded_at')) or None)
@@ -8786,6 +9349,25 @@ class QbOptimizerPlus(_PluginBase):
                     if candidate != name:
                         partial.add(file.index)
         return present, partial
+
+    def _local_file_size_mismatch(self, torrent, file) -> bool:
+        """检查本地普通文件名载荷实际大小是否与声明 file.size 不一致（用于识别未带 .!qB 后缀的未完成载荷）。"""
+        if not self._paths_known or not os.path.isabs(getattr(torrent, 'save_path', '') or ''):
+            return False
+        name = self._alias(file.name)
+        for root in self._roots(torrent):
+            path = Path(root) / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return True
+            if path.is_symlink() or not path.is_file():
+                return True
+            if info.st_size != file.size:
+                return True
+        return False
 
     def _completed_diagnostic(self, torrent, reason, section='rejected'):
         if self._quick_mode or getattr(self, '_metrics', None) is None or not self._is_progress_complete(torrent):
@@ -8898,13 +9480,20 @@ class QbOptimizerPlus(_PluginBase):
                 index[key].append(row)
         return index
 
-    def _audit_target(self, dest, size):
-        if not dest or not os.path.isabs(dest) or '..' in Path(dest).parts or size <= 0:
+    def _audit_target(self, dest, size, *, deadline=math.inf):
+        if not dest or not os.path.isabs(dest) or '..' in Path(dest).parts or size <= 0 or time.monotonic() >= deadline:
             return False
         # 限定媒体库挂载点，回执通过后才触碰 FUSE，包括解析符号链接。
         path = os.path.normpath(dest)
-        return (any(os.path.commonpath((path, root)) == root for root in self.DISKLESS_TARGET_ROOTS)
-                and os.path.realpath(path) == path and self._same_size_target(path, size))
+        if not any(os.path.commonpath((path, root)) == root for root in self.DISKLESS_TARGET_ROOTS):
+            return False
+        if math.isinf(deadline):
+            real = os.path.realpath(path)
+        else:
+            real = self._bounded_rpc(os.path.realpath, deadline, path)
+            if real is None or time.monotonic() >= deadline:
+                return False
+        return real == path and self._same_size_target(path, size, deadline=deadline) and time.monotonic() < deadline
 
     def _diskless_file_status(self, torrent, file, history, latest, deadline, audit):
         sources = self._source_paths(torrent, file.name)
@@ -9009,16 +9598,27 @@ class QbOptimizerPlus(_PluginBase):
                 return 'deadline'
             size = self._record_size(row)
             dest = self._field(row, 'dest') or self._transfer_target_path(row)
-            if (self._field(row, 'status') in (True, 1) and self._field(row, 'mode') == 'move'
+            if not (self._field(row, 'status') in (True, 1) and self._field(row, 'mode') == 'move'
                     and 0 < self._record_ts(row) <= time.time()
-                    and self._norm_receipt_path(dest) == self._norm_receipt_path(self._transfer_target_path(row))
-                    and (not (library or self._enable_spool_guard) or self._receipt_state(row, size) == 'CONFIRMED')
-                    and time.monotonic() < deadline and self._audit_target(dest, size)):
+                    and self._norm_receipt_path(dest) == self._norm_receipt_path(self._transfer_target_path(row))):
+                continue
+            if library or self._enable_spool_guard:
+                r_state = self._receipt_state(row, size, deadline=deadline)
+                if time.monotonic() >= deadline:
+                    return 'deadline'
+                if r_state != 'CONFIRMED':
+                    continue
+            if time.monotonic() >= deadline:
+                return 'deadline'
+            target_ok = self._audit_target(dest, size, deadline=deadline)
+            if time.monotonic() >= deadline:
+                return 'deadline'
+            if target_ok:
                 if library:
                     audit['library'].append((self._history_order(row), self._audit_row_identity(row),
                                              self._field(row, 'src'), dest))
                 return 'exact' if matching else 'cross_version'
-        return 'upload_unconfirmed'
+        return 'deadline' if time.monotonic() >= deadline else 'upload_unconfirmed'
 
     def _audit_diskless_task(self, downloader, torrent, deadline, audit, progress):
         self._known_roots(torrent)
@@ -9186,25 +9786,63 @@ class QbOptimizerPlus(_PluginBase):
             self._completed_guard_protected.add(torrent.hash)
         return True
 
+    def _reset_wal_clear_reads(self, torrent_hash, added_on):
+        """非只读异常/空清单/缺项场景下立即归零待对账 WAL 连续计数并持久化，阻断非连续回读凑齐清除。"""
+        table = self._schedule_entries('file_upload_guard')
+        entry = table.get(torrent_hash)
+        if not isinstance(entry, dict) or entry.get('added_on') != added_on:
+            return
+        pending_lib = entry.get('library_skipped_pending')
+        if not isinstance(pending_lib, Mapping) or not pending_lib:
+            return
+        changed = False
+        cleaned = {}
+        for k_str, meta in pending_lib.items():
+            if isinstance(meta, Mapping) and (meta.get('clear_reads') or 'last_clear_ts' in meta):
+                updated = dict(meta)
+                updated['clear_reads'] = 0
+                updated.pop('last_clear_ts', None)
+                cleaned[k_str] = updated
+                changed = True
+            else:
+                cleaned[k_str] = meta
+        if changed:
+            entry['library_skipped_pending'] = cleaned
+            try:
+                self._save_guard_ownership(torrent_hash)
+            except Exception as error:
+                self._protected_hashes.add(torrent_hash)
+                logger.warning(f'归零待对账 WAL 连续计数持久化失败 {torrent_hash}: {error}')
+
     def _upload_blocked(self, downloader_obj, torrent, refresh=False, files=None, records=None, *, read_only=False):
         torrent_hash = torrent.hash
         if read_only:
             refresh = True
             self._readonly_evidence_cache.pop(torrent_hash, None)
         if torrent_hash in self._protected_hashes:
+            if not read_only and not any(k[0] == torrent_hash for k in self.__dict__.get('_wal_clear_counted', ())):
+                self._reset_wal_clear_reads(torrent_hash, getattr(torrent, 'added_on', None))
             return True
         if not refresh and torrent_hash in self._evidence_cache:
-            return self._evidence_cache[torrent_hash]['blocked']
+            cached_ev = self._evidence_cache[torrent_hash]
+            if (not cached_ev.get('library_guard')
+                    or cached_ev.get('target_epoch') == getattr(self, '_content_target_epoch', 0)):
+                return cached_ev['blocked']
         if files is None:
             if read_only:
                 status_ro, files = self._get_torrent_files_state(downloader_obj, torrent_hash, read_only=True)
                 if status_ro != 'READY' or not files:
                     return True
             else:
-                files = self._get_torrent_files(downloader_obj, torrent_hash, force_refresh=refresh)
+                try:
+                    files = self._get_torrent_files(downloader_obj, torrent_hash, force_refresh=refresh)
+                except Exception:
+                    self._reset_wal_clear_reads(torrent_hash, getattr(torrent, 'added_on', None))
+                    raise
         if not files:
             if read_only:
                 return True
+            self._reset_wal_clear_reads(torrent_hash, getattr(torrent, 'added_on', None))
             entry = self._schedule_entries('file_upload_guard').get(torrent_hash, {})
             if entry.get('added_on') == torrent.added_on and entry.pop('clean_transfer_identity', None):
                 self._guard_dirty = True
@@ -9221,32 +9859,154 @@ class QbOptimizerPlus(_PluginBase):
         if entry.get('added_on') != getattr(torrent, 'added_on', 0):
             self._clear_guard_pause(entry)
             entry.pop('confirmed_files', None)
+            entry.pop('library_skipped', None)
+            entry.pop('library_skipped_pending', None)
+            entry.pop('legacy_skipped_unmigrated', None)
             rebuilt = (self.get_data('partfile_rebuilt') or {}).get(torrent_hash)
             if not isinstance(rebuilt, dict) or rebuilt.get('added_on') != getattr(torrent, 'added_on', 0):
                 entry = {}
         legacy = (self.get_data('moved_files_handled') or {}).get(torrent_hash, [])
         skipped = set(entry.get('skipped', legacy.get('moved', []) if isinstance(legacy, dict) else legacy))
+        orig_skipped = set(skipped)
+        stale_skipped = set(entry.get('stale_skipped', []))
+        has_lib_skip_field = 'library_skipped' in entry
+        library_skipped = dict(entry.get('library_skipped') or {}) if isinstance(entry.get('library_skipped'), Mapping) else {}
+        library_skipped_pending = (
+            dict(entry.get('library_skipped_pending') or {})
+            if isinstance(entry.get('library_skipped_pending'), Mapping) else {}
+        )
+        lib_pending_idx = {int(k) for k in library_skipped_pending if isinstance(k, str) and k.isdigit()}
         wanted = {file.index for file in files if file.priority != 0}
-        selected = set(entry.setdefault('initial_selected', sorted(wanted | skipped))) | skipped | wanted
+        selected = (
+            set(entry.setdefault('initial_selected', sorted(wanted | skipped | stale_skipped | lib_pending_idx)))
+            | skipped | wanted | stale_skipped | lib_pending_idx
+        )
         previous = entry.get('states', {})
         unresolved = set(entry.get('unresolved', []))
         prior_unresolved = set(unresolved)
         reasons = dict(entry.get('unresolved_reasons', {}))
         unresolved_since = dict(entry.get('unresolved_since', {}))
-        stale_skipped = set(entry.get('stale_skipped', []))
         prior_moved = dict(entry.get('prior_moved', {}))
         confirmed = dict(entry.get('confirmed_files', {}))
+        if not has_lib_skip_field and 'legacy_skipped_unmigrated' not in entry:
+            legacy_unmigrated = {i for i in skipped if str(i) not in confirmed and str(i) not in prior_moved}
+        else:
+            legacy_unmigrated = {
+                int(i) for i in (entry.get('legacy_skipped_unmigrated') or ())
+                if isinstance(i, int) and not isinstance(i, bool) and int(i) in skipped
+            }
+        files_by_index = {file.index: file for file in files}
+        files_list_incomplete = (
+            bool(selected - set(files_by_index))
+            or len(files_by_index) != len(files)
+            or any(
+                not getattr(f, 'identity_known', True)
+                or type(getattr(f, 'priority', None)) is not int
+                or f.size <= 0
+                for f in files
+                if f.index in selected
+            )
+        )
+        identity_mismatch = set()
+        for k_str, meta in library_skipped.items():
+            if not (isinstance(k_str, str) and k_str.isdigit() and isinstance(meta, Mapping)):
+                continue
+            idx = int(k_str)
+            if idx not in skipped:
+                continue
+            f_obj = files_by_index.get(idx)
+            if (f_obj is None or not getattr(f_obj, 'identity_known', True)
+                    or f_obj.size <= 0
+                    or meta.get('name') != f_obj.name
+                    or meta.get('size') != int(f_obj.size)):
+                identity_mismatch.add(idx)
+        orig_library_skipped_pending = {
+            k: (dict(v) if isinstance(v, Mapping) else v)
+            for k, v in library_skipped_pending.items()
+        }
+        # Pass 1: 先完成全部已选/持久化 WAL 身份核验，任一文件名称、大小、优先级或清单完整性冲突均统一阻断并归零整批 WAL 计数。
+        valid_pending_keys = []
+        for k_str, meta in list(library_skipped_pending.items()):
+            if not (isinstance(k_str, str) and k_str.isdigit() and isinstance(meta, Mapping)):
+                if not read_only:
+                    library_skipped_pending.pop(k_str, None)
+                continue
+            idx = int(k_str)
+            f_obj = files_by_index.get(idx)
+            f_prio = getattr(f_obj, 'priority', None) if f_obj is not None else None
+            prio_valid = type(f_prio) is int
+            if (f_obj is None or not getattr(f_obj, 'identity_known', True)
+                    or not prio_valid
+                    or f_obj.size <= 0
+                    or meta.get('name') != f_obj.name
+                    or meta.get('size') != int(f_obj.size)):
+                identity_mismatch.add(idx)
+            valid_pending_keys.append((k_str, idx, meta, f_prio if prio_valid else None))
+        wal_round_invalid = (
+            files_list_incomplete
+            or bool(identity_mismatch)
+            or self._paused_files_evidence_invalid(torrent_hash)
+        )
+        wal_counted = self.__dict__.setdefault('_wal_clear_counted', set())
+        wal_incremented_this_call = set()
+        if not read_only:
+            if wal_round_invalid:
+                for k_str, _idx, meta, _f_prio in valid_pending_keys:
+                    if meta.get('clear_reads') or 'last_clear_ts' in meta:
+                        updated_meta = dict(meta)
+                        updated_meta['clear_reads'] = 0
+                        updated_meta.pop('last_clear_ts', None)
+                        library_skipped_pending[k_str] = updated_meta
+            else:
+                for k_str, idx, meta, f_prio in valid_pending_keys:
+                    if f_prio is not None and f_prio > 0:
+                        pending_ts = meta.get('ts')
+                        last_read_ts = meta.get('last_clear_ts')
+                        now_ts = time.time()
+                        count_key = (torrent_hash, k_str)
+                        if not self._valid_epoch(pending_ts):
+                            updated_meta = dict(meta)
+                            updated_meta['ts'] = now_ts
+                            updated_meta['clear_reads'] = 0
+                            updated_meta.pop('last_clear_ts', None)
+                            library_skipped_pending[k_str] = updated_meta
+                        elif (count_key not in wal_counted
+                              and now_ts - float(pending_ts) >= 30
+                              and (not self._valid_epoch(last_read_ts) or now_ts - float(last_read_ts) >= 30)):
+                            wal_counted.add(count_key)
+                            wal_incremented_this_call.add(k_str)
+                            reads = int(meta.get('clear_reads') or 0) + 1
+                            if reads >= 2:
+                                library_skipped_pending.pop(k_str, None)
+                                lib_pending_idx.discard(idx)
+                            else:
+                                updated_meta = dict(meta)
+                                updated_meta['clear_reads'] = reads
+                                updated_meta['last_clear_ts'] = now_ts
+                                library_skipped_pending[k_str] = updated_meta
+                    elif meta.get('clear_reads') or 'last_clear_ts' in meta:
+                        updated_meta = dict(meta)
+                        updated_meta['clear_reads'] = 0
+                        updated_meta.pop('last_clear_ts', None)
+                        library_skipped_pending[k_str] = updated_meta
         receipt_errors = []
         missing_history = False
         states, missing, moved, partial, present = {}, set(), set(), set(), set()
         diskless, exact, live_cache = {}, set(), set()
         library = set()
+        guard_lib_matched = set()
         has_transfer_evidence = set()
         all_media_count = sum(1 for file in files if file.name.lower().endswith(self.MEDIA_EXTS))
         media = {file.index for file in files if file.index in selected and file.name.lower().endswith(self.MEDIA_EXTS)}
         blocked = backlog = side_blocked = history_unavailable = False
         boundary_side = False
-        guard_hist_tried = guard_extra_tried = False
+        lib_guard_tried = False
+        lib_guard_hist = None
+        lib_guard_spec = None
+        lib_guard_bundle = None
+        lib_guard_self_only = True
+        lib_guard_incomplete = False
+        d1_incomplete_files = set()
         try:
             present, partial = self._local_files(torrent, files)
             missing = selected - present
@@ -9274,12 +10034,17 @@ class QbOptimizerPlus(_PluginBase):
             named = {path for file in files for path in self._source_paths(torrent, file.name)}
             directories = [str(Path(root) / top) + '/' for root in self._source_roots(torrent)
                            for top in self._file_tops(files)]
+            round_dl = getattr(self, '_round_deadline', math.inf)
             for path, history in indexed.items():
                 if path in named or not any(path.startswith(directory) for directory in directories):
                     continue
                 latest = history[0]
+                side_dl = min(round_dl, time.monotonic() + 2.0)
                 if (self._field(latest, 'status') not in (True, 1)
-                        or self._enable_spool_guard and self._receipt_state(latest, self._record_size(latest)) != 'CONFIRMED'):
+                        or time.monotonic() >= side_dl
+                        or (self._enable_spool_guard
+                            and self._receipt_state(latest, self._record_size(latest), deadline=side_dl) != 'CONFIRMED')
+                        or time.monotonic() >= round_dl):
                     side_blocked = True
             completed_full = self._is_progress_complete(torrent)
             completion_hint = self._first_int_attr(torrent, ['completion_on']) > 0
@@ -9292,13 +10057,26 @@ class QbOptimizerPlus(_PluginBase):
             automatic = None
             for file in files:
                 index = file.index
+                if index in identity_mismatch:
+                    key = str(index)
+                    states[key] = 'UNKNOWN'
+                    reasons[key] = 'identity_mismatch'
+                    unresolved.add(index)
+                    stale_skipped.discard(index)
+                    if key not in unresolved_since or not self._valid_epoch(unresolved_since.get(key)):
+                        unresolved_since[key] = time.time()
+                    blocked = True
+                    if index not in media:
+                        side_blocked = True
+                    continue
                 exists = index in present
                 sources = self._source_paths(torrent, file.name)
                 matching = [row for path in sources for row in indexed.get(path, [])]
+                file_rcpt_dl = min(round_dl, time.monotonic() + 2.0)
                 details = {}
                 evidence = self._classify_transfer_evidence(torrent, file, matching, exists, details,
                                                             downloader=downloader_obj, diskless=diskless,
-                                                            read_only=read_only)
+                                                            read_only=read_only, deadline=file_rcpt_dl)
                 saved = confirmed.get(str(index), {})
                 latest = max(matching, key=self._history_order) if matching else None
                 saved_target = saved.get('target_path') or saved.get('dest')
@@ -9311,25 +10089,34 @@ class QbOptimizerPlus(_PluginBase):
                             probe_details = {}
                             saved_row = dict(account_id=saved.get('account_id') or self._spool_account_id,
                                              target_path=saved_target, date=saved.get('uploaded_at'))
-                            recheck_state = self._receipt_state(saved_row, file.size, probe_details)
+                            cache_dl = min(round_dl, time.monotonic() + 2.0)
+                            recheck_state = self._receipt_state(saved_row, file.size, probe_details, deadline=cache_dl)
+                            timed_out_cache = time.monotonic() >= cache_dl or time.monotonic() >= round_dl
                             cached_dest = saved.get('dest') or saved_target
-                            if (recheck_state == 'CONFIRMED' and self._timestamp(saved['uploaded_at']) >= cutoff
-                                    and self._norm_receipt_path(cached_dest) == self._norm_receipt_path(saved_target)
-                                    and self._same_size_target(cached_dest, file.size)
+                            cache_same_size = (
+                                not timed_out_cache and recheck_state == 'CONFIRMED'
+                                and self._timestamp(saved['uploaded_at']) >= cutoff
+                                and self._norm_receipt_path(cached_dest) == self._norm_receipt_path(saved_target)
+                                and self._same_size_target(cached_dest, file.size, deadline=cache_dl)
+                            )
+                            timed_out_cache = timed_out_cache or time.monotonic() >= cache_dl or time.monotonic() >= round_dl
+                            if (not timed_out_cache and cache_same_size
                                     and not any(self._field(row, 'status') not in (True, 1)
                                                 and self._record_ts(row) >= self._timestamp(saved['uploaded_at'])
                                                 for path in sources for row in prior.get(path, []))):
                                 library.add(index)
                                 live_cache.add(index)
-                            if recheck_state == 'CONFIRMED' or probe_details.get('receipt_missing'):
+                            if not timed_out_cache and (recheck_state == 'CONFIRMED' or probe_details.get('receipt_missing')):
                                 evidence = 'CONFIRMED'
-                            else:
+                            elif not timed_out_cache:
                                 if probe_details.get('receipt_error'):
                                     details['receipt_error'] = True
                                 confirmed.pop(str(index), None)
                         else:
-                            evidence = 'CONFIRMED'
-                    elif (details.get('receipt_missing') and self._record_ts(latest) <= self._timestamp(saved['uploaded_at'])
+                            if time.monotonic() < round_dl:
+                                evidence = 'CONFIRMED'
+                    elif (details.get('receipt_missing') and time.monotonic() < round_dl
+                          and self._record_ts(latest) <= self._timestamp(saved['uploaded_at'])
                           and self._norm_receipt_path(self._transfer_target_path(latest)) == self._norm_receipt_path(saved_target)):
                         evidence = 'CONFIRMED'
                 if index in media and not exists and not matching and evidence != 'CONFIRMED':
@@ -9338,72 +10125,257 @@ class QbOptimizerPlus(_PluginBase):
                         details = {}
                         if automatic is None:
                             automatic = self._automatic_media(torrent)
-                        evidence = self._classify_prior_library_evidence(torrent, file, older, details, automatic)
-                        if evidence == 'CONFIRMED':
+                        prior_dl = min(round_dl, time.monotonic() + 2.0)
+                        evidence = self._classify_prior_library_evidence(
+                            torrent, file, older, details, automatic, deadline=prior_dl)
+                        if evidence == 'CONFIRMED' and time.monotonic() < prior_dl and time.monotonic() < round_dl:
                             prior_moved[str(index)] = details
                             library.add(index)
+                        elif evidence == 'CONFIRMED':
+                            evidence = 'UNKNOWN'
                 elif not history_unavailable:
                     prior_moved.pop(str(index), None)
-                if (index in media and not exists and not read_only and not matching
-                        and not completed_full and not history_unavailable and evidence == 'UNKNOWN'
-                        and getattr(self, '_enable_library_dup_guard', False)):
-                    dl = min(getattr(self, '_round_deadline', math.inf), time.monotonic() + 2.0)
-                    cur_sig = self._content_session_sig(torrent)
-                    prev_hs = getattr(self, '_content_history_sessions', {}).get(torrent_hash)
-                    hs_ok = (prev_hs is not None and len(prev_hs) >= 4 and len(cur_sig) >= 4
-                             and prev_hs[:4] == cur_sig[:4])
-                    if not hs_ok and not guard_hist_tried and time.monotonic() < dl:
-                        guard_hist_tried = True
-                        self._cache_mp_sources([torrent], deadline=dl)
-                        prev_hs = getattr(self, '_content_history_sessions', {}).get(torrent_hash)
-                        hs_ok = (prev_hs is not None and len(prev_hs) >= 4 and len(cur_sig) >= 4
-                                 and prev_hs[:4] == cur_sig[:4])
-                    hist = getattr(self, '_content_histories', {}).get(torrent_hash)
-                    if (hist is not None and hs_ok
-                            and self._field(hist, 'download_hash') == torrent_hash):
-                        spec = self._pack_spec(hist, torrent.name)
-                        if spec:
-                            file_keys = self._parse_season_pack_media_file(file.name, spec[0])
-                        elif all_media_count == 1:
-                            t_keys = self._content_version_keys(hist, torrent.name, allow_metainfo=False)
-                            f_keys = self._content_version_keys(hist, Path(file.name).name, allow_metainfo=False)
-                            file_keys = t_keys if (t_keys and f_keys and t_keys == f_keys) else None
-                        else:
-                            file_keys = None
-                        if file_keys:
-                            temp_bundle = getattr(self, '_guard_temp_targets', None)
-                            if temp_bundle is not None:
-                                g_targets, g_ts = temp_bundle[0], temp_bundle[1]
-                                g_imp = temp_bundle[2] if len(temp_bundle) > 2 else None
-                            else:
-                                tmdb = self._strict_nonneg_int(self._field(hist, 'tmdbid'))
-                                if tmdb and tmdb not in self._content_targets_ids:
-                                    extra = self.__dict__.setdefault('_guard_extra_targets', {})
-                                    bundle = extra.get(tmdb)
-                                    if bundle is None and not guard_extra_tried and time.monotonic() < dl:
-                                        guard_extra_tried = True
-                                        res = self._content_transfer_targets({tmdb}, dl)
-                                        if res is not None:
-                                            bundle = (
-                                                res[0],
-                                                dict(getattr(self, '_last_transfer_target_ts', {})),
-                                                dict(getattr(self, '_last_transfer_imported_seasons', {})),
-                                            )
-                                            extra[tmdb] = bundle
-                                    if bundle is not None:
-                                        g_targets, g_ts, g_imp = bundle
-                                    else:
-                                        g_targets, g_ts, g_imp = None, None, None
+                lib_skip_meta = (library_skipped.get(str(index))
+                                 if isinstance(library_skipped.get(str(index)), Mapping) else None)
+                lib_pending_meta = (library_skipped_pending.get(str(index))
+                                    if isinstance(library_skipped_pending.get(str(index)), Mapping) else None)
+                orig_wal_pending_meta = (orig_library_skipped_pending.get(str(index))
+                                         if isinstance(orig_library_skipped_pending.get(str(index)), Mapping) else None)
+                is_lib_skipped = (
+                    index not in identity_mismatch
+                    and file.priority == 0
+                    and getattr(file, 'identity_known', True) and file.size > 0
+                    and (lib_pending_meta is not None
+                         or orig_wal_pending_meta is not None
+                         or (index in skipped and (lib_skip_meta is not None or index in legacy_unmigrated)))
+                )
+                needs_d1 = (
+                    index not in identity_mismatch
+                    and (
+                        is_lib_skipped
+                        or orig_wal_pending_meta is not None
+                        or index in stale_skipped
+                        or (not completed_full and (
+                            file.progress > 0 or index in skipped or index in unresolved
+                            or previous.get(str(index)) in ('LOCAL_PRESENT', 'CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')
+                            or str(getattr(torrent, 'state', '')).lower() == 'missingfiles'
+                        ))
+                    )
+                )
+                want_lib_guard = (
+                    index in media and not exists and not read_only and not history_unavailable
+                    and getattr(self, '_enable_library_dup_guard', False)
+                    and (needs_d1 or evidence == 'CONFIRMED' or bool(matching)
+                         or str(index) in confirmed or str(index) in prior_moved)
+                )
+                if want_lib_guard:
+                    round_dl = getattr(self, '_round_deadline', math.inf)
+                    if time.monotonic() >= round_dl:
+                        d1_incomplete_files.add(index)
+                    else:
+                        if not lib_guard_tried:
+                            lib_guard_tried = True
+                            cur_sig = self._content_session_sig(torrent)
+                            prev_hs = getattr(self, '_content_history_sessions', {}).get(torrent_hash)
+                            hs_ok = (prev_hs is not None and len(prev_hs) >= 4 and len(cur_sig) >= 4
+                                     and prev_hs[:4] == cur_sig[:4])
+                            prev_cm = getattr(self, '_content_history_clean_miss', {}).get(torrent_hash)
+                            cm_ok = (prev_cm is not None and len(prev_cm) >= 4 and len(cur_sig) >= 4
+                                     and prev_cm[:4] == cur_sig[:4])
+                            if not hs_ok and not cm_ok and time.monotonic() < round_dl:
+                                for _ in range(2):
+                                    hist_dl = min(round_dl, time.monotonic() + 2.0)
+                                    if time.monotonic() >= hist_dl:
+                                        break
+                                    self._cache_mp_sources([torrent], deadline=hist_dl)
+                                    prev_hs = getattr(self, '_content_history_sessions', {}).get(torrent_hash)
+                                    hs_ok = (prev_hs is not None and len(prev_hs) >= 4 and len(cur_sig) >= 4
+                                             and prev_hs[:4] == cur_sig[:4])
+                                    prev_cm = getattr(self, '_content_history_clean_miss', {}).get(torrent_hash)
+                                    cm_ok = (prev_cm is not None and len(prev_cm) >= 4 and len(cur_sig) >= 4
+                                             and prev_cm[:4] == cur_sig[:4])
+                                    if hs_ok or cm_ok or time.monotonic() < hist_dl or time.monotonic() + 1.0 >= round_dl:
+                                        break
+                            if not hs_ok and not cm_ok:
+                                lib_guard_incomplete = True
+                            hist = getattr(self, '_content_histories', {}).get(torrent_hash)
+                            if hist is not None and hs_ok and self._field(hist, 'download_hash') == torrent_hash:
+                                lib_guard_hist = hist
+                                lib_guard_spec = self._pack_spec(hist, torrent.name)
+                                lib_guard_self_only = not self._guard_library_auto_source(torrent, hist)
+                                temp_bundle = getattr(self, '_guard_temp_targets', None)
+                                if temp_bundle is not None:
+                                    lib_guard_bundle = (
+                                        temp_bundle[0],
+                                        temp_bundle[1],
+                                        temp_bundle[2] if len(temp_bundle) > 2 else None,
+                                        temp_bundle[3] if len(temp_bundle) > 3 else None,
+                                        temp_bundle[4] if len(temp_bundle) > 4 else None,
+                                    )
                                 else:
-                                    g_targets = getattr(self, '_content_targets', None)
-                                    g_ts = getattr(self, '_content_target_ts', None)
-                                    g_imp = None
-                            self_only = not self._guard_library_auto_source(torrent, hist)
-                            if self._guard_library_file_confirmed(
-                                    torrent, file, file_keys, g_targets, g_ts, dl,
-                                    imported_seasons=g_imp, self_only=self_only):
-                                evidence = 'CONFIRMED'
-                                library.add(index)
+                                    tmdb = self._strict_nonneg_int(self._field(hist, 'tmdbid'))
+                                    if tmdb and tmdb not in self._content_targets_ids:
+                                        extra = self.__dict__.setdefault('_guard_extra_targets', {})
+                                        bundle = None if refresh else extra.get(tmdb)
+                                        if bundle is None and time.monotonic() < round_dl:
+                                            for _ in range(2):
+                                                db_dl = min(round_dl, time.monotonic() + 3.0)
+                                                if time.monotonic() >= db_dl:
+                                                    break
+                                                res = self._content_transfer_targets({tmdb}, db_dl)
+                                                if res is not None:
+                                                    bundle = (
+                                                        res[0],
+                                                        dict(getattr(self, '_last_transfer_target_ts', {})),
+                                                        dict(getattr(self, '_last_transfer_imported_seasons', {})),
+                                                        dict(getattr(self, '_last_transfer_own_targets', {})),
+                                                        dict(getattr(self, '_last_transfer_own_evidence', {})),
+                                                    )
+                                                    extra[tmdb] = bundle
+                                                    break
+                                                if time.monotonic() < db_dl or time.monotonic() + 1.5 >= round_dl:
+                                                    break
+                                        lib_guard_bundle = bundle
+                                        if lib_guard_bundle is None:
+                                            lib_guard_incomplete = True
+                                    elif tmdb and refresh:
+                                        # 强制刷新时同步补拉最新整理记录，避免先缓存空快照导致新增本会话失败记录漏检。
+                                        if time.monotonic() >= round_dl:
+                                            lib_guard_incomplete = True
+                                            lib_guard_bundle = None
+                                        else:
+                                            fresh_res = None
+                                            for _ in range(2):
+                                                db_dl = min(round_dl, time.monotonic() + 3.0)
+                                                if time.monotonic() >= db_dl:
+                                                    break
+                                                fresh_res = self._content_transfer_targets({tmdb}, db_dl)
+                                                if fresh_res is not None:
+                                                    break
+                                                if time.monotonic() < db_dl or time.monotonic() + 1.5 >= round_dl:
+                                                    break
+                                            if fresh_res is None:
+                                                lib_guard_incomplete = True
+                                                lib_guard_bundle = None
+                                            else:
+                                                fresh_own_ev = dict(getattr(self, '_last_transfer_own_evidence', {}))
+                                                own_ev_all = self.__dict__.setdefault('_content_own_evidence', {})
+                                                for k_ev in [k for k in own_ev_all if k[1] == tmdb]:
+                                                    own_ev_all.pop(k_ev, None)
+                                                for k_ev, v_ev in fresh_own_ev.items():
+                                                    if k_ev[1] == tmdb:
+                                                        own_ev_all[k_ev] = set(v_ev)
+                                                self._merge_content_targets({tmdb}, fresh_res, incremental=True)
+                                                lib_guard_bundle = (
+                                                    getattr(self, '_content_targets', None),
+                                                    getattr(self, '_content_target_ts', None),
+                                                    None,
+                                                    None,
+                                                    None,
+                                                )
+                                    else:
+                                        lib_guard_bundle = (
+                                            getattr(self, '_content_targets', None),
+                                            getattr(self, '_content_target_ts', None),
+                                            None,
+                                            None,
+                                            None,
+                                        )
+                        if lib_guard_incomplete or time.monotonic() >= round_dl:
+                            d1_incomplete_files.add(index)
+                        if lib_guard_hist is not None and lib_guard_bundle is not None and time.monotonic() < round_dl:
+                            if lib_guard_spec:
+                                file_keys = self._parse_season_pack_media_file(file.name, lib_guard_spec[0])
+                            elif all_media_count == 1:
+                                t_keys = self._content_version_keys(lib_guard_hist, torrent.name, allow_metainfo=False)
+                                f_keys = self._content_version_keys(lib_guard_hist, Path(file.name).name, allow_metainfo=False)
+                                file_keys = t_keys if (t_keys and f_keys and t_keys == f_keys) else None
+                            else:
+                                file_keys = None
+                            # 版本无关本会话负向核验：严禁其他 hash 精确 move、既往在库、confirmed_files 缓存或 D1 放行覆盖本会话失败/待传回执。
+                            own_ev_map = (
+                                self.__dict__.get('_content_own_evidence')
+                                if (len(lib_guard_bundle) <= 4 or lib_guard_bundle[4] is None)
+                                else lib_guard_bundle[4]
+                            )
+                            neg_tmdb = self._strict_nonneg_int(self._field(lib_guard_hist, 'tmdbid'))
+                            neg_dl = min(round_dl, time.monotonic() + 2.0)
+                            own_neg = self._check_own_session_negative_evidence(
+                                torrent, file, file_keys, own_ev_map, neg_dl,
+                                tmdb_id=neg_tmdb, all_media_count=all_media_count,
+                                confirmed_entry=saved,
+                            )
+                            if own_neg.get('has_transfer_evidence'):
+                                has_transfer_evidence.add(index)
+                            if own_neg.get('probe_error') or time.monotonic() >= neg_dl or time.monotonic() >= round_dl:
+                                d1_incomplete_files.add(index)
+                            own_neg_blocked = bool(
+                                own_neg.get('transfer_failed') or own_neg.get('receipt_error')
+                                or own_neg.get('upload_pending') or own_neg.get('probe_error')
+                            )
+                            if own_neg_blocked:
+                                library.discard(index)
+                                live_cache.discard(index)
+                                exact.discard(index)
+                                guard_lib_matched.discard(index)
+                                prior_moved.pop(str(index), None)
+                                confirmed.pop(str(index), None)
+                                if own_neg.get('receipt_error'):
+                                    details['receipt_error'] = True
+                                if own_neg.get('transfer_failed'):
+                                    evidence = 'TRANSFER_FAILED'
+                                elif own_neg.get('upload_pending'):
+                                    evidence = 'UPLOAD_PENDING'
+                                else:
+                                    evidence = 'UNKNOWN'
+                            elif not matching and needs_d1 and evidence == 'UNKNOWN' and file_keys:
+                                file_dl = min(round_dl, time.monotonic() + 2.0)
+                                gd = {}
+                                if (self._guard_library_file_confirmed(
+                                        torrent, file, file_keys, lib_guard_bundle[0], lib_guard_bundle[1], file_dl,
+                                        imported_seasons=lib_guard_bundle[2],
+                                        own_targets=(lib_guard_bundle[3] if len(lib_guard_bundle) > 3 else None),
+                                        self_only=lib_guard_self_only,
+                                        out_details=gd)
+                                        and time.monotonic() < file_dl and time.monotonic() < round_dl):
+                                    evidence = 'CONFIRMED'
+                                    guard_lib_matched.add(index)
+                                    if not wal_round_invalid and file.priority == 0 and (index in skipped or index in lib_pending_idx):
+                                        skipped.add(index)
+                                        library_skipped[str(index)] = {'name': file.name, 'size': int(file.size)}
+                                        library_skipped_pending.pop(str(index), None)
+                                        lib_pending_idx.discard(index)
+                                        legacy_unmigrated.discard(index)
+                                else:
+                                    if gd.get('has_transfer_evidence') or gd.get('probe_error'):
+                                        has_transfer_evidence.add(index)
+                                    if gd.get('probe_error') or time.monotonic() >= file_dl or time.monotonic() >= round_dl:
+                                        d1_incomplete_files.add(index)
+                                    if gd.get('receipt_error'):
+                                        details['receipt_error'] = True
+                                    if gd.get('upload_pending'):
+                                        evidence = 'UPLOAD_PENDING'
+                # 本会话负向取证未完成（如查库超时）时，严禁放行未完成全量负向核验的 CONFIRMED 结果。
+                if evidence == 'CONFIRMED' and not exists and index in d1_incomplete_files:
+                    evidence = 'UNKNOWN'
+                    library.discard(index)
+                    live_cache.discard(index)
+                    exact.discard(index)
+                    guard_lib_matched.discard(index)
+                    prior_moved.pop(str(index), None)
+                matching_size_ok = False
+                if evidence == 'CONFIRMED' and not exists and matching:
+                    dest_chk = self._field(latest, 'dest') or self._field(self._item_info(latest, 'dest_fileitem'), 'path') or ''
+                    size_dl = min(round_dl, time.monotonic() + 2.0)
+                    if time.monotonic() >= size_dl:
+                        evidence = 'UNKNOWN'
+                    else:
+                        matching_size_ok = self._same_size_target(dest_chk, file.size, deadline=size_dl)
+                        if time.monotonic() >= size_dl or time.monotonic() >= round_dl:
+                            matching_size_ok = False
+                            evidence = 'UNKNOWN'
+                if evidence == 'CONFIRMED' and not exists and time.monotonic() >= round_dl:
+                    evidence = 'UNKNOWN'
                 if completed_full and index in media and not exists:
                     if not (index in stale_skipped and file.priority == 0 and not matching and str(index) not in prior_moved):
                         if not matching and evidence == 'UNKNOWN':
@@ -9430,6 +10402,22 @@ class QbOptimizerPlus(_PluginBase):
                                        account_id=self._field(latest, 'account_id') or self._field(dest_info, 'account_id') or self._spool_account_id)
                         confirmed[str(index)] = details
                     if exists:
+                        if index in lib_pending_idx:
+                            # 存在待对账 WAL 时，普通文件存在也必须遵守宽限期与两轮独立确认，结合进度与实际大小识别未完成载荷。
+                            key = str(index)
+                            incomplete_local = (
+                                index in partial
+                                or not self._valid_file_evidence(file)
+                                or file.progress < 1.0
+                                or self._local_file_size_mismatch(torrent, file)
+                            )
+                            reasons[key] = 'progress' if (file.progress > 0 or incomplete_local) else 'skipped'
+                            unresolved.add(index)
+                            if key not in unresolved_since or not self._valid_epoch(unresolved_since.get(key)):
+                                seed_ts = entry.get('guard_paused_at') if index in prior_unresolved else None
+                                unresolved_since[key] = float(seed_ts) if self._valid_epoch(seed_ts) else time.time()
+                            blocked = True
+                            continue
                         unresolved.discard(index)
                         reasons.pop(str(index), None)
                         unresolved_since.pop(str(index), None)
@@ -9441,7 +10429,7 @@ class QbOptimizerPlus(_PluginBase):
                             owner_hash = self._move_owner(latest) or str(self._field(latest, 'hash') or '').lower()
                             owners_clear = owner_hash == torrent_hash.lower() or not any(
                                 t.hash.lower() == owner_hash and not diskless.get(t.hash) for t in self._ownership_torrents)
-                            if (self._same_size_target(dest, file.size)
+                            if (matching_size_ok
                                     and self._record_size(latest) == file.size
                                     and self._field(latest, 'status') in (True, 1)
                                     and self._field(latest, 'mode') == 'move'
@@ -9452,6 +10440,22 @@ class QbOptimizerPlus(_PluginBase):
                                 library.add(index)
                                 if owner_hash and owners_clear:
                                     exact.add(index)
+                        if matching or str(index) in confirmed or str(index) in prior_moved:
+                            if not (wal_round_invalid and index in lib_pending_idx):
+                                legacy_unmigrated.discard(index)
+                                if not wal_round_invalid and file.priority == 0 and index in lib_pending_idx:
+                                    skipped.add(index)
+                                    library_skipped_pending.pop(str(index), None)
+                                    lib_pending_idx.discard(index)
+                        if wal_round_invalid and index in lib_pending_idx:
+                            key = str(index)
+                            reasons[key] = 'progress' if file.progress > 0 else 'skipped'
+                            unresolved.add(index)
+                            if key not in unresolved_since or not self._valid_epoch(unresolved_since.get(key)):
+                                seed_ts = entry.get('guard_paused_at') if index in prior_unresolved else None
+                                unresolved_since[key] = float(seed_ts) if self._valid_epoch(seed_ts) else time.time()
+                            blocked = True
+                            continue
                         moved.add(index)
                         unresolved.discard(index)
                         reasons.pop(str(index), None)
@@ -9463,20 +10467,31 @@ class QbOptimizerPlus(_PluginBase):
                         has_transfer_evidence.add(index)
                     if index in stale_skipped:
                         if (file.priority == 0 and not history_unavailable
+                                and time.monotonic() < round_dl
                                 and index not in partial and not matching and key not in prior_moved
+                                and key not in library_skipped and key not in library_skipped_pending
+                                and index not in legacy_unmigrated
+                                and not details.get('receipt_error')
+                                and index not in has_transfer_evidence
+                                and index not in d1_incomplete_files
                                 and evidence == 'UNKNOWN'
                                 and str(getattr(torrent, 'state', '')).lower() != 'missingfiles'):
                             unresolved.discard(index)
                             reasons.pop(key, None)
                             unresolved_since.pop(key, None)
                             continue
-                        stale_skipped.discard(index)
+                        if ((index not in d1_incomplete_files and time.monotonic() < round_dl)
+                                or details.get('receipt_error')
+                                or index in has_transfer_evidence
+                                or evidence != 'UNKNOWN'):
+                            stale_skipped.discard(index)
                     reason = reasons.get(key)
                     boundary_overlap = (
                         file.priority == 0 and not completed_full and not history_unavailable
-                        and index not in skipped and index not in partial
+                        and index not in skipped and index not in lib_pending_idx and index not in partial
                         and str(getattr(torrent, 'state', '')).lower() != 'missingfiles'
                         and not matching and key not in prior_moved and evidence == 'UNKNOWN'
+                        and not details.get('receipt_error') and index not in has_transfer_evidence
                         and reason in (None, 'progress')
                         and previous.get(key) not in ('LOCAL_PRESENT', 'CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')
                         and self._valid_file_evidence(file) and file.size > 0
@@ -9493,18 +10508,19 @@ class QbOptimizerPlus(_PluginBase):
                         unresolved_since.pop(key, None)
                     elif file.progress > 0 or completed_full:
                         reason = 'progress'
-                    elif index in skipped:
+                    elif index in skipped or index in lib_pending_idx:
                         reason = 'skipped'
                     elif str(getattr(torrent, 'state', '')).lower() == 'missingfiles':
                         reason = 'missingfiles'
                     elif (matching or key in prior_moved or evidence != 'UNKNOWN'
+                          or details.get('receipt_error') or index in has_transfer_evidence
                           or previous.get(key) in ('CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')):
                         reason = 'transfer_evidence'
                     elif index in unresolved and reason in (None, 'legacy'):
                         # 零进度、无任何本地/整理证据的旧 legacy 标记安全自愈，避免永久锁死。
                         if (not completed_full and not history_unavailable
                                 and self._valid_file_evidence(file) and file.progress == 0
-                                and index not in partial and index not in skipped
+                                and index not in partial and index not in skipped and index not in lib_pending_idx
                                 and not matching and key not in prior_moved and evidence == 'UNKNOWN'
                                 and str(getattr(torrent, 'state', '')).lower() != 'missingfiles'
                                 and previous.get(key) not in ('LOCAL_PRESENT', 'CONFIRMED', 'TRANSFER_FAILED', 'UPLOAD_PENDING')):
@@ -9516,6 +10532,8 @@ class QbOptimizerPlus(_PluginBase):
                             reason = 'legacy'
                         else:
                             blocked = True
+                    if not reason and index in d1_incomplete_files:
+                        reason = 'd1_incomplete'
                     if reason:
                         reasons[key] = reason
                         unresolved.add(index)
@@ -9534,11 +10552,23 @@ class QbOptimizerPlus(_PluginBase):
                       or (exists and not file.name.lower().endswith(self.SIDE_EXTS + self.SUB_EXTS))
                       or (evidence == 'UNKNOWN' and matching)):
                     side_blocked = True
+            for idx in identity_mismatch:
+                if idx not in files_by_index:
+                    k_str = str(idx)
+                    states[k_str] = 'UNKNOWN'
+                    reasons[k_str] = 'identity_mismatch'
+                    unresolved.add(idx)
+                    stale_skipped.discard(idx)
+                    if k_str not in unresolved_since or not self._valid_epoch(unresolved_since.get(k_str)):
+                        unresolved_since[k_str] = time.time()
+                    blocked = True
+                    side_blocked = True
             if (present or any(state == 'LOCAL_PRESENT' for state in previous.values())
                     or any(f.progress > 0 for f in files)
                     or any(self._first_int_attr(torrent, [f]) > 0 for f in ('downloaded', 'completed'))):
                 entry['had_local_payload'] = True
             clean = (not history_unavailable and not backlog and not side_blocked and not receipt_errors
+                     and not d1_incomplete_files and not lib_pending_idx
                      and not entry.get('had_local_payload') and not entry.get('local_vanished')
                      and not skipped and not prior_moved and not confirmed
                      and not partial and not present and not moved and self._zero_activity(torrent)
@@ -9565,15 +10595,65 @@ class QbOptimizerPlus(_PluginBase):
                 blocked = True
         except Exception as error:
             entry.pop('clean_transfer_identity', None)
+            if not read_only:
+                library_skipped_pending = {}
+                for k_orig, v_orig in orig_library_skipped_pending.items():
+                    if isinstance(v_orig, Mapping):
+                        reset_v = dict(v_orig)
+                        reset_v['clear_reads'] = 0
+                        reset_v.pop('last_clear_ts', None)
+                        library_skipped_pending[k_orig] = reset_v
+                    else:
+                        library_skipped_pending[k_orig] = v_orig
+                for k_inc in wal_incremented_this_call:
+                    wal_counted.discard((torrent_hash, k_inc))
             logger.warning(f'逐文件核验失败，保留 {torrent.name}: {error}')
             blocked = backlog = side_blocked = True
             states = previous
+        round_dl_after = getattr(self, '_round_deadline', math.inf)
+        orig_wal_idxs = {int(k) for k in orig_library_skipped_pending if isinstance(k, str) and k.isdigit()}
+        wal_evidence_incomplete = (
+            history_unavailable
+            or lib_guard_incomplete
+            or bool(d1_incomplete_files & orig_wal_idxs)
+            or time.monotonic() >= round_dl_after
+        )
+        if not read_only and orig_library_skipped_pending and (wal_round_invalid or wal_evidence_incomplete):
+            reverted = {}
+            for k_orig, v_orig in orig_library_skipped_pending.items():
+                if isinstance(v_orig, Mapping):
+                    reset_v = dict(v_orig)
+                    reset_v['clear_reads'] = 0
+                    reset_v.pop('last_clear_ts', None)
+                    reverted[k_orig] = reset_v
+                else:
+                    reverted[k_orig] = v_orig
+            library_skipped_pending = reverted
+            lib_pending_idx = set(orig_wal_idxs)
+            skipped = (skipped - orig_wal_idxs) | (orig_skipped & orig_wal_idxs)
+            unresolved.update(orig_wal_idxs)
+            blocked = True
+            for k_inc in wal_incremented_this_call:
+                wal_counted.discard((torrent_hash, k_inc))
+            wal_incremented_this_call.clear()
+        if not read_only and wal_incremented_this_call:
+            end_ts = time.time()
+            for k_inc in wal_incremented_this_call:
+                cur_meta = library_skipped_pending.get(k_inc)
+                if isinstance(cur_meta, Mapping) and cur_meta.get('clear_reads'):
+                    updated_meta = dict(cur_meta)
+                    updated_meta['last_clear_ts'] = max(float(cur_meta.get('last_clear_ts') or 0), end_ts)
+                    library_skipped_pending[k_inc] = updated_meta
         boundary_side_only = boundary_side and not side_blocked
         side_blocked |= boundary_side
         ev_record = dict(added_on=getattr(torrent, 'added_on', None), blocked=blocked, moved=moved, media=media,
-                         missing=missing, library=library, exact=exact, live_cache=live_cache,
+                         missing=missing, library=library, library_guard=guard_lib_matched,
+                         identity_mismatch=set(identity_mismatch),
+                         exact=exact, live_cache=live_cache,
                          partial=partial, backlog=backlog, side_blocked=side_blocked,
-                         stale_skipped=set(stale_skipped), transfer_evidence=has_transfer_evidence)
+                         stale_skipped=set(stale_skipped), transfer_evidence=has_transfer_evidence,
+                         d1_incomplete=set(d1_incomplete_files),
+                         target_epoch=getattr(self, '_content_target_epoch', 0))
         if boundary_side_only:
             ev_record['boundary_side_only'] = True
         if read_only:
@@ -9594,6 +10674,16 @@ class QbOptimizerPlus(_PluginBase):
         entry.update(confirmed_files=confirmed, side_blocked=side_blocked, receipt_errors=receipt_errors,
                      added_on=getattr(torrent, 'added_on', 0), states=states, skipped=sorted(skipped),
                      unresolved=sorted(unresolved), unresolved_reasons=reasons, prior_moved=prior_moved)
+        if library_skipped or has_lib_skip_field:
+            entry['library_skipped'] = {k: v for k, v in library_skipped.items() if k.isdigit() and int(k) in skipped}
+        if library_skipped_pending:
+            entry['library_skipped_pending'] = {k: v for k, v in library_skipped_pending.items() if k.isdigit()}
+        else:
+            entry.pop('library_skipped_pending', None)
+        if legacy_unmigrated:
+            entry['legacy_skipped_unmigrated'] = sorted(legacy_unmigrated)
+        else:
+            entry.pop('legacy_skipped_unmigrated', None)
         if unresolved_since:
             entry['unresolved_since'] = unresolved_since
         else:
@@ -9648,8 +10738,13 @@ class QbOptimizerPlus(_PluginBase):
         else:
             entry.pop('alerted', None)
         if table.get(torrent_hash) != entry:
-            critical = any(table.get(torrent_hash, {}).get(field, []) != entry.get(field, [])
-                           for field in ('guard_paused', 'guard_pause_pending', 'skipped', 'stale_skipped', 'guard_pause_added_on'))
+            prev_entry = table.get(torrent_hash, {})
+            critical = (
+                any(prev_entry.get(field, []) != entry.get(field, [])
+                    for field in ('guard_paused', 'guard_pause_pending', 'skipped', 'stale_skipped', 'guard_pause_added_on'))
+                or any((prev_entry.get(field) or {}) != (entry.get(field) or {})
+                       for field in ('library_skipped', 'library_skipped_pending'))
+            )
             table[torrent_hash] = entry
             self._guard_dirty = True
             if critical:
@@ -9658,7 +10753,7 @@ class QbOptimizerPlus(_PluginBase):
                 self._flush_guards()
         if notify:
             self._send('error', '上传证据未闭合，已保护下载任务', self._name(torrent.name))
-        if media and moved >= media and not blocked and self._unfinished_pause(torrent):
+        if media and moved >= media and not (guard_lib_matched & media) and not blocked and self._unfinished_pause(torrent):
             self._evidence_cache[torrent_hash]['moved_identity'] = self._recheck_identity(torrent, files)
         return blocked
 
@@ -9754,51 +10849,331 @@ class QbOptimizerPlus(_PluginBase):
         stamp = self._record_ts(history)
         return not stamp or self._valid_epoch(torrent.added_on) and torrent.added_on <= stamp + 86400
 
-    def _guard_library_file_confirmed(self, torrent, file, file_keys, targets, target_ts, deadline, *,
-                                      imported_seasons=None, self_only=False):
-        if not file_keys or not targets:
-            return False
-        if not self._enable_spool_guard and not self_only:
-            return self._content_library_hit(torrent, targets, deadline, fresh=True, keys=file_keys,
-                                             include_self=True, target_ts=target_ts,
-                                             imported_seasons=imported_seasons) is True
+    def _check_own_session_negative_evidence(self, torrent, file, file_keys, own_evidence_map, deadline, *,
+                                             tmdb_id=None, all_media_count=1, confirmed_entry=None):
+        """版本无关的本会话负向证据核验：按同源/同目标分组取 _history_order 最新记录，兼顾重试恢复、同序冲突及独立目标失败。"""
+        out = {}
         self_hash = str(getattr(torrent, 'hash', '') or '').lower()
-        if self_only and (not self_hash or not self._valid_epoch(getattr(torrent, 'added_on', None))):
+        if not self_hash or not self._valid_epoch(getattr(torrent, 'added_on', None)) or not own_evidence_map:
+            return out
+        if time.monotonic() >= deadline:
+            out['probe_error'] = True
+            return out
+        tmdbs = {k[1] for k in (file_keys or ()) if isinstance(k, tuple) and len(k) > 1 and k[1]}
+        if tmdb_id:
+            tmdbs.add(tmdb_id)
+        if not tmdbs:
+            return out
+        cutoff = self._transfer_cutoff(torrent)
+        candidates = []
+        for t_id in tmdbs:
+            for item in own_evidence_map.get((self_hash, t_id), ()):
+                if isinstance(item, tuple) and len(item) == 12 and self._valid_epoch(item[1]) and item[1] >= cutoff:
+                    candidates.append(item)
+        if not candidates:
+            return out
+        sources_norm = {self._norm_receipt_path(p) for p in self._source_paths(torrent, file.name) if p}
+        file_base = posixpath.basename(str(file.name or '').replace('\\', '/')).lower()
+        file_se = {(k[5], k[6]) for k in (file_keys or ()) if isinstance(k, tuple) and len(k) >= 7 and k[0] == 'tv'}
+        if not file_se:
+            fs, fe = self._parse_transfer_src_se(file.name)
+            if fs is not None and fe is not None:
+                file_se = {(fs, fe)}
+        file_is_movie = any(isinstance(k, tuple) and len(k) >= 2 and k[0] == 'movie' for k in (file_keys or ()))
+        saved_norm = ''
+        saved_up = 0.0
+        if isinstance(confirmed_entry, Mapping):
+            st = confirmed_entry.get('target_path') or confirmed_entry.get('dest')
+            if st:
+                saved_norm = self._norm_receipt_path(st)
+                saved_up = self._timestamp(confirmed_entry.get('uploaded_at'))
+        matched_items = []
+        for item in candidates:
+            dest, row_ts, order, status_ok, row_size, src_norm, src_base, src_s, src_e, tv_se, is_movie, path_conflict = item
+            matched_file = (
+                (bool(src_norm) and src_norm in sources_norm)
+                or (src_s is not None and src_e is not None and (src_s, src_e) in file_se)
+                or (bool(file_se) and bool(tv_se) and bool(file_se & tv_se))
+                or (file_is_movie and is_movie and all_media_count == 1)
+                or (all_media_count == 1 and bool(src_base) and src_base == file_base)
+            )
+            if matched_file:
+                matched_items.append(item)
+        if not matched_items:
+            return out
+        out['has_transfer_evidence'] = True
+        dest_groups = defaultdict(list)
+        empty_dest_groups = defaultdict(list)
+        latest_ok_by_src = {}
+        for item in matched_items:
+            dest, row_ts, order, status_ok, row_size, src_norm, src_base, src_s, src_e, tv_se, is_movie, path_conflict = item
+            src_key = src_norm or src_base or (f'se:{src_s}:{src_e}' if src_s is not None and src_e is not None else '')
+            if dest:
+                dest_groups[(src_key, self._norm_receipt_path(dest))].append(item)
+                if status_ok and not path_conflict and src_key:
+                    prev_ok = latest_ok_by_src.get(src_key)
+                    if prev_ok is None or order > prev_ok:
+                        latest_ok_by_src[src_key] = order
+            else:
+                empty_dest_groups[src_key].append(item)
+
+        eval_items = []
+        for grp in dest_groups.values():
+            max_order = max(it[2] for it in grp)
+            latest_grp = [it for it in grp if it[2] == max_order]
+            if len({(it[3], it[4], it[11]) for it in latest_grp}) > 1:
+                out['probe_error'] = True
+            eval_items.extend(latest_grp)
+        for src_key, grp in empty_dest_groups.items():
+            max_order = max(it[2] for it in grp)
+            ok_order = latest_ok_by_src.get(src_key)
+            if ok_order is not None and ok_order > max_order:
+                continue
+            latest_grp = [it for it in grp if it[2] == max_order]
+            if len({(it[3], it[4], it[11]) for it in latest_grp}) > 1:
+                out['probe_error'] = True
+            eval_items.extend(latest_grp)
+
+        seen_dests = set()
+        for dest, row_ts, order, status_ok, row_size, src_norm, src_base, src_s, src_e, tv_se, is_movie, path_conflict in eval_items:
+            if path_conflict:
+                out['probe_error'] = True
+            if not status_ok:
+                out['transfer_failed'] = True
+                continue
+            if not dest or (dest, row_ts) in seen_dests:
+                continue
+            seen_dests.add((dest, row_ts))
+            if time.monotonic() >= deadline:
+                out['probe_error'] = True
+                break
+            dest_exists = self._content_dest_exists(dest, deadline, fresh=True)
+            if dest_exists is None or time.monotonic() >= deadline:
+                out['probe_error'] = True
+                continue
+            if not self._enable_spool_guard:
+                continue
+            rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+            same_confirmed = (bool(saved_norm) and saved_up > 0 and row_ts <= saved_up
+                              and self._norm_receipt_path(dest) == saved_norm)
+            if dest_exists is True:
+                try:
+                    dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
+                except Exception:
+                    dest_size = None
+                if not dest_size or dest_size <= 0 or time.monotonic() >= deadline:
+                    out['probe_error'] = True
+                    probe_sz = row_size if (isinstance(row_size, int) and row_size > 0) else (getattr(file, 'size', 0) or 0)
+                    if probe_sz > 0 and time.monotonic() < deadline:
+                        r_det = {}
+                        r_state = self._receipt_state(rec, probe_sz, r_det, deadline=deadline)
+                        if r_det.get('receipt_error'):
+                            out['receipt_error'] = True
+                        if r_state == 'UPLOAD_PENDING' and not (r_det.get('receipt_missing') and same_confirmed):
+                            out['upload_pending'] = True
+                    continue
+                r_det = {}
+                r_state = self._receipt_state(rec, dest_size, r_det, deadline=deadline)
+                if time.monotonic() >= deadline or r_state == 'UNKNOWN':
+                    out['probe_error'] = True
+                if r_det.get('receipt_error'):
+                    out['receipt_error'] = True
+                if r_state == 'UPLOAD_PENDING' and not (r_det.get('receipt_missing') and same_confirmed):
+                    out['upload_pending'] = True
+            else:
+                probe_sz = row_size if (isinstance(row_size, int) and row_size > 0) else (getattr(file, 'size', 0) or 0)
+                if probe_sz > 0 and time.monotonic() < deadline:
+                    r_det = {}
+                    r_state = self._receipt_state(rec, probe_sz, r_det, deadline=deadline)
+                    if time.monotonic() >= deadline or r_state == 'UNKNOWN':
+                        out['probe_error'] = True
+                    if r_det.get('receipt_error'):
+                        out['receipt_error'] = True
+                    if r_state == 'UPLOAD_PENDING' and not (r_det.get('receipt_missing') and same_confirmed):
+                        out['upload_pending'] = True
+                elif time.monotonic() >= deadline:
+                    out['probe_error'] = True
+        return out
+
+    def _guard_library_file_confirmed(self, torrent, file, file_keys, targets, target_ts, deadline, *,
+                                      imported_seasons=None, own_targets=None, self_only=False, out_details=None):
+        if not file_keys or time.monotonic() >= deadline:
             return False
-        cutoff = self._transfer_cutoff(torrent) if self_only else 0
+        own_map = self.__dict__.get('_content_own_targets') if own_targets is None else own_targets
+        if not targets and not own_map:
+            return False
+        self_hash = str(getattr(torrent, 'hash', '') or '').lower()
+        valid_added = self._valid_epoch(getattr(torrent, 'added_on', None))
+        if self_only and (not self_hash or not valid_added):
+            return False
+        cutoff = self._transfer_cutoff(torrent) if valid_added else math.inf
+        all_matched = True
+        any_evidence = False
+        any_receipt_err = False
+        any_upload_pending = False
+        any_probe_error = False
         for key in file_keys:
-            lookup_keys = self._lookup_target_keys(torrent, key, imported_seasons=imported_seasons)
+            if time.monotonic() >= deadline:
+                any_probe_error = True
+                all_matched = False
+                break
+            # 先取未做实盘过滤的原始别名键收集本会话负向转移/回执证据，再仅对实盘验证通过的键允许正向确认。
+            raw_lookup_keys = self._lookup_target_keys(
+                torrent, key, imported_seasons=imported_seasons, verify_alias_dest=False,
+            )
+            alias_probe_err = {}
+            verified_lookup_keys = set(self._lookup_target_keys(
+                torrent, key, imported_seasons=imported_seasons,
+                deadline=deadline, verify_alias_dest=True, fresh_alias=True,
+                out_probe_error=alias_probe_err,
+            ))
             matched = False
-            for lkey in lookup_keys:
-                for dest, owner in targets.get(lkey, ()):
-                    if self_only:
-                        if owner != self_hash:
-                            continue
-                        row_ts = (target_ts or {}).get((dest, owner))
-                        if not self._valid_epoch(row_ts) or row_ts < cutoff:
-                            continue
-                    if self._content_dest_exists(dest, deadline, fresh=True) is not True:
-                        continue
-                    if not self._enable_spool_guard:
+            key_evidence = False
+            key_receipt_err = False
+            key_upload_pending = False
+            key_probe_error = False
+            cross_probe_error = bool(alias_probe_err.get('probe_error'))
+            seen_own_dests = set()
+
+            def _check_own_target(dest, row_ts, *, allow_confirm):
+                nonlocal matched, key_evidence, key_receipt_err, key_upload_pending, key_probe_error
+                key_evidence = True
+                if time.monotonic() >= deadline:
+                    key_probe_error = True
+                    return
+                dest_exists = self._content_dest_exists(dest, deadline, fresh=True)
+                if dest_exists is None:
+                    key_probe_error = True
+                if not self._enable_spool_guard:
+                    if allow_confirm and dest_exists is True and time.monotonic() < deadline:
                         matched = True
-                        break
-                    row_ts = (target_ts or {}).get((dest, owner))
-                    if not self._valid_epoch(row_ts):
-                        continue
+                    return
+                if not self._valid_epoch(row_ts):
+                    return
+                dest_size = None
+                if dest_exists is True:
                     try:
                         dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
                     except Exception:
                         dest_size = None
                     if not dest_size or dest_size <= 0:
+                        key_probe_error = True
+                        dest_size = None
+                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                if dest_exists is True and dest_size and dest_size > 0:
+                    r_det = {}
+                    r_state = self._receipt_state(rec, dest_size, r_det, deadline=deadline)
+                    if r_state == 'CONFIRMED' and time.monotonic() < deadline:
+                        if allow_confirm:
+                            matched = True
+                    else:
+                        if r_det.get('receipt_error'):
+                            key_receipt_err = True
+                        if r_state == 'UPLOAD_PENDING':
+                            key_upload_pending = True
+                        if r_state == 'UNKNOWN' or time.monotonic() >= deadline:
+                            key_probe_error = True
+                else:
+                    probe_sz = getattr(file, 'size', 0) or 0
+                    if probe_sz > 0 and time.monotonic() < deadline:
+                        r_det = {}
+                        r_state = self._receipt_state(rec, probe_sz, r_det, deadline=deadline)
+                        if r_det.get('receipt_error'):
+                            key_receipt_err = True
+                        if r_state == 'UPLOAD_PENDING':
+                            key_upload_pending = True
+                        if r_state == 'UNKNOWN' or time.monotonic() >= deadline:
+                            key_probe_error = True
+                    elif time.monotonic() >= deadline:
+                        key_probe_error = True
+
+            # 1. 扫描 targets（含未经过滤的原始别名键）中的本会话及跨哈希目标。
+            for lkey in raw_lookup_keys:
+                can_confirm_key = lkey in verified_lookup_keys
+                for dest, owner in (targets or {}).get(lkey, ()):
+                    row_ts = (target_ts or {}).get((dest, owner))
+                    is_own_cur = (bool(self_hash) and owner == self_hash
+                                  and self._valid_epoch(row_ts) and row_ts >= cutoff)
+                    if self_only and not is_own_cur:
+                        continue
+                    if is_own_cur:
+                        seen_own_dests.add((dest, row_ts))
+                        _check_own_target(dest, row_ts, allow_confirm=can_confirm_key)
+                        continue
+                    if not can_confirm_key:
+                        continue
+                    if time.monotonic() >= deadline:
+                        cross_probe_error = True
+                        continue
+                    try:
+                        dest_exists = self._content_dest_exists(dest, deadline, fresh=True)
+                    except Exception:
+                        dest_exists = None
+                    if dest_exists is None:
+                        cross_probe_error = True
+                        continue
+                    if dest_exists is not True:
+                        continue
+                    if not self._enable_spool_guard:
+                        if time.monotonic() < deadline:
+                            matched = True
+                        else:
+                            cross_probe_error = True
+                        continue
+                    if not self._valid_epoch(row_ts):
+                        continue
+                    try:
+                        dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
+                    except FileNotFoundError:
+                        dest_size = 0
+                    except Exception:
+                        cross_probe_error = True
+                        dest_size = None
+                    if dest_size is None:
+                        cross_probe_error = True
+                        continue
+                    if dest_size <= 0:
                         continue
                     rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
-                    if self._receipt_state(rec, dest_size) == 'CONFIRMED':
+                    r_det = {}
+                    r_state = self._receipt_state(rec, dest_size, r_det, deadline=deadline)
+                    if r_state == 'CONFIRMED' and time.monotonic() < deadline:
                         matched = True
-                        break
-                if matched:
-                    break
+                    elif (time.monotonic() >= deadline
+                          or r_state == 'UNKNOWN'
+                          or r_det.get('receipt_error')
+                          or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
+                        cross_probe_error = True
+
+            # 2. 扫描独立保存的本会话整理目标（防止同一目标路径被更新的其他哈希覆盖后遗漏本会话失败/待传回执）。
+            if self_hash and valid_added and own_map:
+                for lkey in raw_lookup_keys:
+                    for dest, row_ts in own_map.get((self_hash, lkey), ()):
+                        if not self._valid_epoch(row_ts) or row_ts < cutoff or (dest, row_ts) in seen_own_dests:
+                            continue
+                        seen_own_dests.add((dest, row_ts))
+                        _check_own_target(dest, row_ts, allow_confirm=False)
+
+            # 同会话明确失败回执/待传回执/探盘异常优先于跨哈希命中；跨哈希探盘超时且缺少独立有效确认时同样上报探盘异常。
+            if key_receipt_err or key_upload_pending or key_probe_error:
+                matched = False
+            any_evidence |= key_evidence
+            any_receipt_err |= key_receipt_err
+            any_upload_pending |= key_upload_pending
+            any_probe_error |= key_probe_error or (cross_probe_error and not matched)
             if not matched:
-                return False
+                all_matched = False
+        if not all_matched or time.monotonic() >= deadline:
+            if isinstance(out_details, dict):
+                if any_evidence:
+                    out_details['has_transfer_evidence'] = True
+                if any_receipt_err:
+                    out_details['receipt_error'] = True
+                if any_upload_pending:
+                    out_details['upload_pending'] = True
+                if any_probe_error:
+                    out_details['probe_error'] = True
+            return False
         return True
 
     def _skip_stale_guard_files_verified(self, downloader_obj, torrent, stale_indexes, *, deadline=math.inf):
@@ -9807,37 +11182,91 @@ class QbOptimizerPlus(_PluginBase):
         if not stale_indexes or time.monotonic() >= deadline:
             return False
         try:
+            def _files_evidence_valid(file_list):
+                return (bool(file_list) and not self._paused_files_evidence_invalid(key)
+                        and all(getattr(f, 'identity_known', True)
+                                and type(getattr(f, 'priority', None)) is int
+                                for f in file_list))
+
             original = self._file_identity(self._get_torrent_files(downloader_obj, key))
             if time.monotonic() >= deadline:
                 return False
             files = self._get_torrent_files(downloader_obj, key, force_refresh=True)
-            if self._paused_files_evidence_invalid(key) or time.monotonic() >= deadline:
+            if not _files_evidence_valid(files) or time.monotonic() >= deadline:
                 return False
             if not set(stale_indexes) <= original.keys() or self._file_identity(files) != original:
                 raise ValueError('超期失踪文件身份或选择已变化')
             to_skip = sorted(f.index for f in files if f.index in stale_indexes and f.priority)
+            entry = self._schedule_entries('file_upload_guard').get(key)
+            if not isinstance(entry, dict) or entry.get('added_on') != getattr(torrent, 'added_on', None):
+                raise ValueError('上传保护条目已失效')
+            prev_stale = list(entry.get('stale_skipped', []))
+            merged = sorted(set(prev_stale) | set(stale_indexes))
             if to_skip:
                 live = self._session(downloader_obj.qbc, key)
                 if (time.monotonic() >= deadline or not live or not live.added_on
                         or live.added_on != getattr(torrent, 'added_on', None)
                         or self._session_paths(live) != self._session_paths(torrent)
-                        or live.name != torrent.name or not self._unfinished_pause(live)
-                        or self._file_identity(self._get_torrent_files(downloader_obj, key, force_refresh=True)) != original):
+                        or live.name != torrent.name or not self._unfinished_pause(live)):
                     raise ValueError('跳过超期失踪文件前会话已变化')
+                refreshed_pre = self._get_torrent_files(downloader_obj, key, force_refresh=True)
+                if (time.monotonic() >= deadline
+                        or not _files_evidence_valid(refreshed_pre)
+                        or self._file_identity(refreshed_pre) != original
+                        or any(f.priority <= 0 for f in refreshed_pre if f.index in to_skip)):
+                    raise ValueError('跳过超期失踪文件前会话或文件身份异常')
                 self._invalidate_transfer_records(key)
-                if downloader_obj.qbc.torrents_file_priority(torrent_hash=key, file_ids=to_skip, priority=0) is False:
+                # 先预写待对账 stale_skipped 再下发 qB 写操作；预写后再次校验 deadline，超时则回滚预写且绝不下发 RPC。
+                def _rollback_stale_entry():
+                    if prev_stale:
+                        entry['stale_skipped'] = prev_stale
+                    else:
+                        entry.pop('stale_skipped', None)
+                    self._save_guard_ownership(key)
+
+                def _targets_confirmed_unchanged(chk_files):
+                    if not _files_evidence_valid(chk_files) or time.monotonic() >= deadline:
+                        return False
+                    if self._file_identity(chk_files) != original:
+                        return False
+                    by_idx = {f.index: f for f in chk_files}
+                    for idx in to_skip:
+                        f_obj = by_idx.get(idx)
+                        if f_obj is None or f_obj.priority <= 0:
+                            return False
+                    return True
+
+                if merged != prev_stale:
+                    entry['stale_skipped'] = merged
+                    self._save_guard_ownership(key)
+                    if time.monotonic() >= deadline:
+                        _rollback_stale_entry()
+                        raise ValueError('跳过超期失踪文件预写后预算耗尽')
+                elif time.monotonic() >= deadline:
+                    raise ValueError('跳过超期失踪文件写前预算耗尽')
+                rpc_ok = False
+                try:
+                    rpc_ok = downloader_obj.qbc.torrents_file_priority(torrent_hash=key, file_ids=to_skip, priority=0)
+                except Exception:
+                    rpc_ok = False
+                    if time.monotonic() < deadline:
+                        chk = self._get_torrent_files(downloader_obj, key, force_refresh=True)
+                        if _targets_confirmed_unchanged(chk):
+                            _rollback_stale_entry()
+                    raise
+                if rpc_ok is False:
+                    if time.monotonic() < deadline:
+                        chk = self._get_torrent_files(downloader_obj, key, force_refresh=True)
+                        if _targets_confirmed_unchanged(chk):
+                            _rollback_stale_entry()
                     raise RuntimeError('qB 未接受超期失踪文件优先级调整')
                 for index in to_skip:
                     fname, fsize, _ = original[index]
                     original[index] = (fname, fsize, False)
                 files = self._get_torrent_files(downloader_obj, key, force_refresh=True)
-                if self._file_identity(files) != original or time.monotonic() >= deadline:
+                if not _files_evidence_valid(files) or self._file_identity(files) != original or time.monotonic() >= deadline:
                     raise ValueError('超期失踪文件跳过回读不一致')
-            entry = self._schedule_entries('file_upload_guard').get(key)
-            if not isinstance(entry, dict) or entry.get('added_on') != getattr(torrent, 'added_on', None):
-                raise ValueError('上传保护条目已失效')
-            merged = sorted(set(entry.get('stale_skipped', [])) | set(stale_indexes))
-            if merged != entry.get('stale_skipped', []):
+            elif merged != prev_stale:
                 entry['stale_skipped'] = merged
                 self._save_guard_ownership(key)
             return True
@@ -9849,6 +11278,12 @@ class QbOptimizerPlus(_PluginBase):
             self._occupied_cache.pop(key, None)
 
     def _recheck_upload_guard_paused(self, downloader_obj, torrents):
+        if not getattr(self, '_in_optimize_run', False):
+            cur_seq = getattr(self, '_wal_run_seq', 0)
+            if getattr(self, '_wal_last_recheck_run_seq', None) == cur_seq:
+                self._wal_run_seq = cur_seq + 1
+                self._wal_clear_counted = set()
+            self._wal_last_recheck_run_seq = getattr(self, '_wal_run_seq', 0)
         entries = self._schedule_entries('file_upload_guard')
         pending = self._pending_hashes()
         tp_paused = set(self._threshold_paused_hashes() or ()) if self._enable_download_threshold else set()
@@ -9879,6 +11314,7 @@ class QbOptimizerPlus(_PluginBase):
             if (not was_guard_paused and not unfinished_unresolved) or key in pending:
                 continue
             if torrent.state.lower().startswith('checking') or torrent.state.lower() == 'allocating':
+                self._reset_wal_clear_reads(key, getattr(torrent, 'added_on', None))
                 self._protected_hashes.add(key)
                 continue
             try:
@@ -9902,18 +11338,19 @@ class QbOptimizerPlus(_PluginBase):
                         temp_bundle = None
                         if tmdb and tmdb not in self._content_targets_ids and time.monotonic() < self._round_deadline:
                             extra = self.__dict__.setdefault('_guard_extra_targets', {})
-                            temp_bundle = extra.get(tmdb)
-                            if temp_bundle is None:
+                            temp_bundle = None
+                            if tmdb not in extra:
                                 res = self._content_transfer_targets({tmdb}, min(self._round_deadline, time.monotonic() + 3.0))
                                 if res is not None:
                                     temp_bundle = (
                                         res[0],
                                         dict(getattr(self, '_last_transfer_target_ts', {})),
                                         dict(getattr(self, '_last_transfer_imported_seasons', {})),
+                                        dict(getattr(self, '_last_transfer_own_targets', {})),
+                                        dict(getattr(self, '_last_transfer_own_evidence', {})),
                                     )
                                     extra[tmdb] = temp_bundle
-                            if temp_bundle is not None:
-                                loaded = True
+                                    loaded = True
                         if loaded:
                             self._protected_hashes.discard(key)
                             self._guard_temp_targets = temp_bundle
@@ -9943,14 +11380,23 @@ class QbOptimizerPlus(_PluginBase):
                              and self._valid_file_evidence(f) and f.progress < 1.0}
                             if status_f == 'READY' and files_f else set()
                         )
+                        lib_skipped_set = (
+                            {int(k) for k in (latest.get('library_skipped') or {}) if str(k).isdigit()}
+                            | {int(k) for k in (latest.get('library_skipped_pending') or {}) if str(k).isdigit()}
+                            | {int(i) for i in (latest.get('legacy_skipped_unmigrated') or ())
+                               if isinstance(i, int) and not isinstance(i, bool)}
+                        )
                         healthy_rem = active_selected_media - moved_cur - prior_stale - prior_skipped - unresolved_set
                         if (not self._is_progress_complete(torrent)
                                 and not guard_cur.get('backlog') and not guard_cur.get('side_blocked')
+                                and not guard_cur.get('identity_mismatch')
+                                and not guard_cur.get('d1_incomplete')
                                 and not latest.get('receipt_errors')
                                 and unresolved_set and unresolved_set <= media_cur and len(healthy_rem) >= 1
                                 and all(states_cur.get(str(idx)) == 'UNKNOWN'
                                         and reasons_cur.get(str(idx)) == 'progress'
                                         and idx not in ev_transfer
+                                        and idx not in lib_skipped_set
                                         and idx in missing_cur and idx not in partial_cur
                                         and self._valid_epoch(u_since.get(str(idx)))
                                         and now - float(u_since[str(idx)]) >= self.UPLOAD_GUARD_STALE_SKIP_SECONDS
@@ -9973,10 +11419,12 @@ class QbOptimizerPlus(_PluginBase):
                         continue
                     guard = self._evidence_cache[key]
                     if guard['media'] and guard['moved'] >= guard['media']:
-                        self._queue_moved_shell(torrent, 'guard')
+                        if not (guard.get('library_guard', set()) & guard['media']):
+                            self._queue_moved_shell(torrent, 'guard')
                     elif was_guard_paused:
                         self._recovering_hashes.add(key)
-                        if guard['moved'] and not self._skip_moved_files_verified(downloader_obj, torrent, guard['moved'], fresh=True):
+                        if guard['moved'] and not self._skip_moved_files_verified(
+                                downloader_obj, torrent, guard['moved'], fresh=True, deadline=self._round_deadline):
                             continue
                         if self._enable_download_threshold:
                             paused = set(self._threshold_paused_hashes() or ())
@@ -9985,27 +11433,65 @@ class QbOptimizerPlus(_PluginBase):
                             if (owners.get(self._current_downloader, {}).get(key) != torrent.added_on
                                     or key not in self._threshold_paused_hashes()):
                                 raise RuntimeError('阈值暂停归属未保存')
-                        elif not self._start_guarded(downloader_obj, torrent):
+                        elif not self._start_guarded(downloader_obj, torrent, deadline=self._round_deadline):
                             self._protected_hashes.add(key)
                             continue
                     else:
                         # 原先非 guard_paused 的未完成任务解除未确认阻塞后，跳过已确认移走文件但不擅自接管人工暂停归属。
-                        if guard['moved'] and not self._skip_moved_files_verified(downloader_obj, torrent, guard['moved'], fresh=True):
+                        if guard['moved'] and not self._skip_moved_files_verified(
+                                downloader_obj, torrent, guard['moved'], fresh=True, deadline=self._round_deadline):
                             continue
+                elif was_guard_paused and (
+                    torrent.state.lower() in ('stoppedup', 'pausedup')
+                    or (torrent.state.lower() in ('stoppeddl', 'pauseddl') and self._is_progress_complete(torrent))
+                ):
+                    blocked_now = self._upload_blocked(downloader_obj, torrent, refresh=True)
+                    if blocked_now:
+                        if pending_pause:
+                            latest = entries.get(key, {})
+                            if latest.get('guard_pause_added_on') == torrent.added_on:
+                                latest.pop('guard_pause_pending', None)
+                                latest['guard_paused'] = True
+                                self._save_guard_ownership(key)
+                        self._protected_hashes.add(key)
+                        continue
+                    guard = self._evidence_cache[key]
+                    if (guard['media'] and guard['moved'] >= guard['media']
+                            and not (guard.get('library_guard', set()) & guard['media'])):
+                        self._queue_moved_shell(torrent, 'guard')
                 # 重新取出刚核验的状态。用户已自行启动时也要释放旧归属。
                 latest = entries.get(key, {})
                 if was_guard_paused and latest.get('guard_pause_added_on') == torrent.added_on:
                     self._clear_guard_pause(latest)
                     self._save_guard_ownership(key)
             except Exception as error:
+                self._reset_wal_clear_reads(key, getattr(torrent, 'added_on', None))
                 self._protected_hashes.add(key)
                 logger.warning(f'上传保护复核失败 {torrent.name}: {error}')
 
-    def _remember_skipped(self, torrent_hash, indexes):
+    def _remember_skipped(self, torrent_hash, indexes, library_skipped=None):
         entry = self._schedule_entries('file_upload_guard')[torrent_hash]
         skipped = sorted(set(entry['skipped']) | set(indexes))
-        if skipped != entry['skipped']:
+        dirty = skipped != entry['skipped']
+        if dirty:
             entry['skipped'] = skipped
+        if library_skipped:
+            existing = dict(entry.get('library_skipped') or {}) if isinstance(entry.get('library_skipped'), Mapping) else {}
+            merged = dict(existing)
+            merged.update(library_skipped)
+            if merged != existing or 'library_skipped' not in entry:
+                entry['library_skipped'] = merged
+                dirty = True
+            pending_lib = entry.get('library_skipped_pending')
+            if isinstance(pending_lib, Mapping):
+                cleaned_pending = {k: v for k, v in pending_lib.items() if k not in library_skipped}
+                if cleaned_pending != dict(pending_lib):
+                    if cleaned_pending:
+                        entry['library_skipped_pending'] = cleaned_pending
+                    else:
+                        entry.pop('library_skipped_pending', None)
+                    dirty = True
+        if dirty:
             self._save_guard_ownership(torrent_hash)
 
     RECENT_LIBRARY_DEDUPE_SECONDS = 14 * 24 * 3600
@@ -10021,10 +11507,12 @@ class QbOptimizerPlus(_PluginBase):
                     or self._is_paused_state(torrent) or self._upload_blocked(downloader_obj, torrent)):
                 continue
             guard = self._evidence_cache[torrent.hash]
-            if (guard['media'] and guard['library'] == guard['media'] and not guard['backlog']
+            if (guard['media'] and guard['library'] == guard['media']
+                    and not (guard.get('library_guard', set()) & guard['media'])
+                    and not guard['backlog']
                     and not guard['partial'] and not guard['side_blocked'] and self._automatic_media(torrent)
                     and self._delete_torrent(downloader_obj, torrent, torrents, '【前置防重】', record_only=True,
-                                             deadline=self._cleanup_deadline)):
+                                             require_library_evidence=True, deadline=self._cleanup_deadline)):
                 removed += 1
         return removed
 
@@ -10115,6 +11603,7 @@ class QbOptimizerPlus(_PluginBase):
         evidence = self._evidence_cache.get(key, {})
         media = evidence.get('media')
         if (not media or not media <= evidence.get('moved', set()) or not media <= evidence.get('missing', set())
+                or (evidence.get('library_guard', set()) & media)
                 or evidence.get('blocked') or evidence.get('backlog') or evidence.get('side_blocked')
                 or evidence.get('partial') or not self._unfinished_pause(torrent)):
             return False
@@ -10155,6 +11644,7 @@ class QbOptimizerPlus(_PluginBase):
         entry = self._read_upload_guards().get(torrent.hash, {})
         pending = self._schedule_entries('moved_shells_pending').get(torrent.hash)
         if (not guard or not media or not guard['library'] == guard['moved'] == guard['media'] == media
+                or (guard.get('library_guard', set()) & media)
                 or any(guard[k] for k in ('blocked', 'partial', 'side_blocked', 'backlog'))
                 or entry.get('added_on') != torrent.added_on or entry.get('guard_pause_pending')
                 or entry.get('receipt_errors') or entry.get('unresolved') or not self._unfinished_pause(torrent)
@@ -10217,6 +11707,7 @@ class QbOptimizerPlus(_PluginBase):
             return False
 
         key = torrent.hash
+        guard_lib = set(self._evidence_cache.get(key, {}).get('library_guard', ()))
         try:
             if expired():
                 return False
@@ -10236,34 +11727,108 @@ class QbOptimizerPlus(_PluginBase):
                 if not fresh and (self._upload_blocked(downloader_obj, torrent, refresh=True, files=files)
                                   or moved_indexes != self._evidence_cache[key]['moved']):
                     raise ValueError('整理证据已变化')
+                if not fresh:
+                    guard_lib = set(self._evidence_cache.get(key, {}).get('library_guard', ()))
                 if expired():
                     return False
                 live = self._session(downloader_obj.qbc, key)
                 if expired():
                     return False
+                refreshed_pre = self._get_torrent_files(downloader_obj, key, force_refresh=True)
                 if (not live or not live.added_on or live.added_on != getattr(torrent, 'added_on', None)
                         or self._session_paths(live) != self._session_paths(torrent) or live.name != torrent.name
                         or self._quick_mode and not self._unfinished_pause(live)
-                        or self._file_identity(self._get_torrent_files(downloader_obj, key, force_refresh=True)) != original):
+                        or self._paused_files_evidence_invalid(key)
+                        or not refreshed_pre
+                        or any(not getattr(f, 'identity_known', True) or type(getattr(f, 'priority', None)) is not int
+                               for f in refreshed_pre)
+                        or self._file_identity(refreshed_pre) != original):
                     raise ValueError('跳过前会话或文件选择已变化')
                 if expired():
                     return False
+                lib_to_skip_info = {
+                    str(f.index): {'name': f.name, 'size': int(f.size), 'ts': time.time(), 'clear_reads': 0}
+                    for f in refreshed_pre
+                    if f.index in to_skip and f.index in guard_lib and f.size > 0
+                }
+                g_entry = None
+                prev_lib_pending = None
+                if lib_to_skip_info:
+                    g_entries = self._schedule_entries('file_upload_guard')
+                    g_entry = g_entries.get(key)
+                    if not isinstance(g_entry, dict) or g_entry.get('added_on') != getattr(torrent, 'added_on', None):
+                        raise ValueError('在库跳过预写时上传保护条目已失效')
+                    prev_lib_pending = (
+                        dict(g_entry.get('library_skipped_pending') or {})
+                        if isinstance(g_entry.get('library_skipped_pending'), Mapping) else {}
+                    )
+                    merged_pending = dict(prev_lib_pending)
+                    merged_pending.update(lib_to_skip_info)
+                    if merged_pending != prev_lib_pending:
+                        g_entry['library_skipped_pending'] = merged_pending
+                        self._save_guard_ownership(key)
+                    if expired():
+                        # 仅在尚未发出优先级写 RPC 前超时才回滚预写。
+                        if prev_lib_pending:
+                            g_entry['library_skipped_pending'] = prev_lib_pending
+                        else:
+                            g_entry.pop('library_skipped_pending', None)
+                        self._save_guard_ownership(key)
+                        return False
+
+                def _refresh_lib_pending_ts():
+                    if g_entry is None or not lib_to_skip_info:
+                        return
+                    cur_pending = (
+                        dict(g_entry.get('library_skipped_pending') or {})
+                        if isinstance(g_entry.get('library_skipped_pending'), Mapping) else {}
+                    )
+                    done_ts = time.time()
+                    for idx_s, info_d in lib_to_skip_info.items():
+                        cur_pending[idx_s] = {
+                            'name': info_d['name'],
+                            'size': info_d['size'],
+                            'ts': done_ts,
+                            'clear_reads': 0,
+                        }
+                    g_entry['library_skipped_pending'] = cur_pending
+                    self._save_guard_ownership(key)
+
                 self._invalidate_transfer_records(key)
-                if downloader_obj.qbc.torrents_file_priority(torrent_hash=key, file_ids=to_skip, priority=0) is False:
+                # 一旦下发优先级写 RPC，超时/异常/回读异常均从 RPC 结束时刻起重新计时宽限期，交由后续独立轮次连续确认。
+                try:
+                    rpc_ok = downloader_obj.qbc.torrents_file_priority(torrent_hash=key, file_ids=to_skip, priority=0)
+                except Exception:
+                    _refresh_lib_pending_ts()
+                    raise
+                if rpc_ok is False:
+                    _refresh_lib_pending_ts()
                     raise RuntimeError('qB 未接受优先级调整')
                 if expired():
+                    _refresh_lib_pending_ts()
                     return False
                 for index in to_skip:
                     name, size, _ = original[index]
                     original[index] = (name, size, False)
                 if expired():
+                    _refresh_lib_pending_ts()
                     return False
                 files = self._get_torrent_files(downloader_obj, key, force_refresh=True)
-                if self._file_identity(files) != original:
+                if (expired() or self._paused_files_evidence_invalid(key)
+                        or not files
+                        or any(not getattr(f, 'identity_known', True) or type(getattr(f, 'priority', None)) is not int
+                               for f in files)
+                        or self._file_identity(files) != original):
+                    _refresh_lib_pending_ts()
                     raise ValueError('文件跳过回读不一致')
             if expired():
                 return False
-            self._remember_skipped(key, moved_indexes)
+            lib_skip_info = {
+                str(f.index): {'name': f.name, 'size': int(f.size)}
+                for f in files
+                if f.index in moved_indexes and f.index in guard_lib and f.size > 0
+            }
+            self._remember_skipped(key, moved_indexes, library_skipped=lib_skip_info or None)
             if expired():
                 return False
             if self._is_paused_state(torrent) and self._unfinished_pause(torrent):
@@ -10358,6 +11923,16 @@ class QbOptimizerPlus(_PluginBase):
                 return None, None
             if not pairs or seasons and any(season not in seasons for season, _ in pairs):
                 return True, None
+            file_seasons = {season for season, _ in pairs}
+            if len(file_seasons) != 1:
+                return True, None
+            file_season = next(iter(file_seasons))
+            file_eps = {ep for _, ep in pairs}
+            file_dir = posixpath.dirname(str(file.name or '').replace('\\', '/'))
+            if (not self._text_seasons_consistent(file.name, {file_season})
+                    or not self._dir_episodes_consistent(file_dir, file_season, file_eps)
+                    or not self._stem_episodes_consistent(file.name, file_season, file_eps)):
+                return True, None
             remaining.update(pairs)
         return bool(guard['moved']), remaining
 
@@ -10413,9 +11988,12 @@ class QbOptimizerPlus(_PluginBase):
                 continue
             guard = self._evidence_cache[torrent.hash]
             files = self._get_torrent_files(downloader_obj, torrent.hash)
-            if (not guard['media'] or guard['media'] != guard['moved'] or guard['partial']
+            if (not guard['media'] or guard['media'] != guard['moved']
+                    or (guard.get('library_guard', set()) & guard['media'])
+                    or guard['partial']
                     or guard['side_blocked'] or not self._only_sidecars(torrent, files)):
-                if guard['media'] and guard['media'] == guard['moved'] and not guard['partial']:
+                if (guard['media'] and guard['media'] == guard['moved']
+                        and not (guard.get('library_guard', set()) & guard['media']) and not guard['partial']):
                     self._completed_diagnostic(torrent, 'sidecar_blocked')
                 continue
             if self._delete_torrent(downloader_obj, torrent, torrents, '【已整理移走】', record_only=True,
@@ -10721,8 +12299,14 @@ class QbOptimizerPlus(_PluginBase):
     def _move_owner(cls, row):
         return str(cls._field(row, 'download_hash') or '').strip().lower()
 
-    def _shared_move(self, duplicate, keeper, file, row, saved, prior, selection_changed, unstarted_owners=()):
+    def _shared_move(self, duplicate, keeper, file, row, saved, prior, selection_changed, unstarted_owners=(), *,
+                     deadline=None):
         """回执只能确认目标写入成功，下载归属以最新精确源路径的实际记录为准。"""
+        eff_dl = (min(getattr(self, '_round_deadline', math.inf), getattr(self, '_cleanup_deadline', math.inf))
+                  if deadline is None else deadline)
+        rcpt_dl = min(eff_dl, time.monotonic() + 2.0)
+        if time.monotonic() >= rcpt_dl:
+            return False
         source = self._field(row, 'src')
         owner = self._move_owner(row)
         stamp = self._record_ts(row)
@@ -10743,14 +12327,18 @@ class QbOptimizerPlus(_PluginBase):
         misbound = selection_changed and owner in unstarted_owners
         if owner == keeper.hash.lower() or misbound:
             if (stamp < keeper.added_on or prior and stamp >= duplicate.added_on or not account
-                    or self._receipt_state(row, file.size, details) != 'CONFIRMED'):
+                    or self._receipt_state(row, file.size, details, deadline=rcpt_dl) != 'CONFIRMED'
+                    or time.monotonic() >= rcpt_dl or time.monotonic() >= eff_dl):
                 return False
         elif prior and owner != duplicate.hash.lower():
             # 既往在库记录必须对两个会话各自成立，不能借用一方的识别结果。
             for task in (duplicate, keeper):
-                if self._classify_prior_library_evidence(task, file, [row], details) != 'CONFIRMED':
+                if (self._classify_prior_library_evidence(task, file, [row], details, deadline=rcpt_dl) != 'CONFIRMED'
+                        or time.monotonic() >= rcpt_dl or time.monotonic() >= eff_dl):
                     return False
-            if selection_changed and self._receipt_state(row, file.size, details) != 'CONFIRMED':
+            if (selection_changed
+                    and (self._receipt_state(row, file.size, details, deadline=rcpt_dl) != 'CONFIRMED'
+                         or time.monotonic() >= rcpt_dl or time.monotonic() >= eff_dl)):
                 return False
         else:
             return False
@@ -12734,14 +14322,17 @@ class QbOptimizerPlus(_PluginBase):
             if recovering and (guard['side_blocked'] or not self._quick_guard_checks[key] <= guard['moved']):
                 return False
             if guard['media'] and guard['moved'] >= guard['media']:
-                self._moved_shells[key] = torrent
+                has_lib_guard = bool(guard.get('library_guard', set()) & guard['media'])
+                if not has_lib_guard:
+                    self._moved_shells[key] = torrent
                 self._last_start_reason = 'all_moved'
                 if self._quick_mode:
                     if time.monotonic() >= deadline:
                         return False
                     if not sunk_recovery:
                         self._defer_new(torrent, 'all_moved')
-                    self._queue_moved_shell(torrent, 'quick')
+                    if not has_lib_guard:
+                        self._queue_moved_shell(torrent, 'quick')
                 return False
             if self._quick_mode and guard['moved']:
                 if time.monotonic() >= deadline:
@@ -13192,7 +14783,8 @@ class QbOptimizerPlus(_PluginBase):
                 if not self._is_paused_state(item):
                     tracked.discard(item.hash)
                     paused.discard(item.hash)
-                elif not self._enable_download_threshold and self._start_guarded(downloader_obj, item):
+                elif not self._enable_download_threshold and self._start_guarded(
+                        downloader_obj, item, deadline=self._round_deadline):
                     tracked.discard(item.hash)
                     paused.discard(item.hash)
         self._advance_spool_thaw(tracked)
@@ -13495,7 +15087,8 @@ class QbOptimizerPlus(_PluginBase):
                         paused.add(key)
                         if not self._is_zero_payload_start(torrent):
                             self._confirm_escaped_pause(torrent, marked=True)
-                elif low_disk or frozen or not self._start_guarded(downloader_obj, torrent, paused_by_plugin=paused):
+                elif low_disk or frozen or not self._start_guarded(
+                        downloader_obj, torrent, paused_by_plugin=paused, deadline=self._round_deadline):
                     continue
                 else:
                     paused.discard(key)
@@ -13855,6 +15448,164 @@ class QbOptimizerPlus(_PluginBase):
         season = next(iter(season_ids))
         return {(season, episode) for episode in ids}
 
+    _TECH_LEXER_ATOM_RE = re.compile(
+        r'(?i)(?:'
+        r'(?P<px>(?:[1-9]\d{3}|[3-9]\d{2})x(?:[1-9]\d{3}|[2-9]\d{2})(?:[pi])?)|'
+        r'(?P<res_pi>(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi])|'
+        r'(?P<res_k>[48]k)|'
+        r'(?P<dv>dolbyvision|dovi|dv(?!drip))|'
+        r'(?P<hdr>hdr10\+|hdr10plus|hdr10(?!bit)|hdr|hlg|edr)|'
+        r'(?P<sdr>sdr\d*)|'
+        r'(?P<other>'
+        r'uhd|fhd|qhd|hd|sd|2k|dvdrip|bdrip|bluray|webdl|webrip|web|hdtv|remux|bd|'
+        r'hevc|avc|av1|xvid|divx|vc1|mpeg[24]|h26[45]|x26[45]|avs[23]|'
+        r'(?:8|10|12|16|24)bit|atmos|truehd|dtshdma|dtshdhr|dtshd|dtsx|dts|'
+        r'eac3|ac3|ddplus|dd\+|ddp|dd|aac|flac|lpcm|pcm|opus|mp[23]|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|[1257]\.[01]|\d+(?:\.\d+)?(?:kbps|mbps)'
+        r')'
+        r')'
+    )
+
+    @classmethod
+    def _is_pure_tech_chunk(cls, chunk: str) -> bool:
+        """判断不含分隔符的片段（或按 + 分段后的子串）是否可被合法技术原子完整消费。"""
+        if not chunk:
+            return True
+        s = re.sub(r'(?i)hdr10\+(?![a-z0-9])', 'hdr10plus', str(chunk))
+        s = re.sub(r'(?i)(?<![a-z0-9])dd\+(?![a-z0-9])', 'ddplus', s)
+        parts = [p for p in s.split('+') if p]
+        if not parts:
+            return False
+        for part in parts:
+            pos = 0
+            n = len(part)
+            atoms = 0
+            saw_res = False
+            while pos < n:
+                m = cls._TECH_LEXER_ATOM_RE.match(part, pos)
+                if m:
+                    atoms += 1
+                    if m.lastgroup in ('px', 'res_pi', 'res_k'):
+                        saw_res = True
+                    pos = m.end()
+                    continue
+                if saw_res:
+                    fps_m = re.match(r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])', part[pos:])
+                    if fps_m:
+                        atoms += 1
+                        pos += fps_m.end()
+                        continue
+                return False
+            if not atoms:
+                return False
+        return True
+
+    @classmethod
+    def _normalize_media_tech_text(cls, text: str) -> str:
+        """无死锁归一多词/带分隔符的技术标记（含 WEB-DLDVH.265 / DVHDR10-bitHEVC / HDR10bitDV / DVWEB-DL 等）。"""
+        pre = cls._normalize_pack_name(str(text or ''))
+        pre = re.sub(r'(?i)dolby[ ._-]+vision', ' dolbyvision ', pre)
+        pre = re.sub(r'(?i)([1-9]\d{3}|[3-9]\d{2})\s*[x×]\s*([1-9]\d{3}|[2-9]\d{2})', r'\1x\2', pre)
+        pre = re.sub(r'(?i)(?<![0-9])(?:23\.976|29\.97|59\.94)[ ._-]*(?:fps|hz)', ' 24fps ', pre)
+        pre = re.sub(r'(?i)(?<![0-9])(?:23\.976|29\.97|59\.94)(?![a-z0-9])', ' 24fps ', pre)
+        # 在工作副本上直接无条件归一确定性复合技术标记，后续由全消费词法器统一过滤非技术串，彻底避免前后缀互相阻塞。
+        pre = re.sub(r'(?i)(?<![0-9])([hx])[ ._-]+(26[45])', r'\1\2', pre)
+        pre = re.sub(
+            r'(?i)(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4))'
+            r'(10|12|8)[ ._-]+bit',
+            r'\1bit',
+            pre,
+        )
+        pre = re.sub(r'(?i)web[ ._-]+(dl|rip)', r'web\1', pre)
+        pre = re.sub(r'(?i)blu[ ._-]+ray', 'bluray', pre)
+        pre = re.sub(r'(?i)dts[ ._-]*hd[ ._-]*(ma|hr)', r'dtshd\1', pre)
+        pre = re.sub(r'(?i)dts[ ._-]*(hd|x)', r'dts\1', pre)
+        pre = re.sub(r'(?i)(e?ac)[ ._-]+3(?![0-9])', r'\g<1>3', pre)
+        pre = re.sub(r'(?i)(?<![a-z0-9])vc[ ._-]+1(?![0-9])', 'vc1', pre)
+        pre = re.sub(r'(?i)mpeg[ ._-]+([24])(?![0-9])', r'mpeg\1', pre)
+        pre = re.sub(
+            r'(?i)(ddp?|dd\+|e?ac3|aac|flac|lpcm|pcm|opus|dts(?:hd(?:ma|hr)?|x)?|truehd|atmos)[ ._-]*[1257]\.[01](?![0-9])',
+            r'\1',
+            pre,
+        )
+        pre = re.sub(r'(?i)dd\+(?![a-z0-9])', 'ddplus', pre)
+        pre = re.sub(r'(?i)hdr10\+(?![a-z0-9])', 'hdr10plus', pre)
+        return pre
+
+    @classmethod
+    def _extract_media_tech_flags(cls, text: str, *, include_pixel_dims: bool = False):
+        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），提取分辨率、画质及未解析画质线索。"""
+        pre = cls._normalize_media_tech_text(text)
+        resolutions = set()
+        unknown_pixel = False
+        has_dv = has_hdr = has_sdr = False
+        ambiguous_effect = False
+        for chunk in re.findall(r'[A-Za-z0-9]+', pre):
+            pos = 0
+            n = len(chunk)
+            atoms = []
+            saw_res = False
+            ok = True
+            while pos < n:
+                m = cls._TECH_LEXER_ATOM_RE.match(chunk, pos)
+                if m:
+                    kind = m.lastgroup
+                    val = m.group(0)
+                    atoms.append((kind, val))
+                    if kind in ('px', 'res_pi', 'res_k'):
+                        saw_res = True
+                    pos = m.end()
+                    continue
+                if saw_res:
+                    fps_m = re.match(r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])', chunk[pos:])
+                    if fps_m:
+                        atoms.append(('other', fps_m.group(0)))
+                        pos += fps_m.end()
+                        continue
+                ok = False
+                break
+            if not ok or not atoms:
+                if re.search(
+                    r'(?i)dolbyvision|dovi|hdr10(?:\+|plus)?|'
+                    r'(?<![a-z])(?:hdr(?!ip)|hlg|edr(?![a-z]))|'
+                    r'(?<![a-z])dv(?!d)|'
+                    r'(?-i:(?:HDR(?!ip|IP|Ip)|DV(?!D|d)|HLG|EDR)(?=$|[0-9]|[^A-Za-z]|[A-Z][a-z]))',
+                    chunk,
+                ):
+                    ambiguous_effect = True
+                continue
+            for kind, val in atoms:
+                if kind == 'res_pi':
+                    resolutions.add(val.lower())
+                elif kind == 'res_k':
+                    resolutions.add('2160p' if val.lower() == '4k' else '4320p')
+                elif kind == 'px' and include_pixel_dims:
+                    pm = re.fullmatch(r'(?i)(\d+)x(\d+)([pi])?', val)
+                    if pm:
+                        mapped = cls._PIXEL_DIM_TO_RES.get((pm.group(1), pm.group(2)))
+                        if not mapped:
+                            unknown_pixel = True
+                        else:
+                            if pm.group(3) and pm.group(3).lower() == 'i' and mapped.endswith('p'):
+                                mapped = mapped[:-1] + 'i'
+                            resolutions.add(mapped)
+                elif kind == 'dv':
+                    has_dv = True
+                elif kind == 'hdr':
+                    has_hdr = True
+                elif kind == 'sdr':
+                    has_sdr = True
+        return resolutions, has_dv, has_hdr, has_sdr, unknown_pixel, ambiguous_effect
+
+    @classmethod
+    def _strip_chained_tech_tokens(cls, text: str) -> str:
+        """与 _extract_media_tech_flags 共用归一化规则，按 + 分段剥离由合法技术原子完整组成的片段。"""
+        prepared = cls._normalize_media_tech_text(text)
+        def _repl(match):
+            chunk = match.group(0)
+            return ' ' if cls._is_pure_tech_chunk(chunk) else chunk
+        return re.sub(r'[A-Za-z0-9]+', _repl, prepared)
+
     def _content_version_keys(self, row, name, *, allow_metainfo=True):
         try:
             tmdb = self._strict_nonneg_int(self._field(row, 'tmdbid'))
@@ -13863,13 +15614,15 @@ class QbOptimizerPlus(_PluginBase):
                 return set()
             text = ' '.join([name] + [str(self._field(row, field) or '') for field in (
                 'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality')])
-            resolutions = {token.lower().replace('4k', '2160p') for token in
-                           re.findall(r'(?i)(?<![a-z0-9])(?:4k|(?:4320|2160|1080|720|576|480)[pi])(?![a-z0-9])', text)}
+            resolutions, has_dv, has_hdr, _, _, ambiguous_effect = self._extract_media_tech_flags(
+                text, include_pixel_dims=False)
             if len(resolutions) != 1:
                 return set()
-            if re.search(r'(?i)(?<![a-z0-9])(?:DV|DoVi|Dolby[ ._-]*Vision)(?![a-z0-9])', text):
+            if ambiguous_effect and not has_dv:
+                return set()
+            if has_dv:
                 effect = 'DV'
-            elif re.search(r'(?i)(?<![a-z0-9])(?:HDR(?:10(?:\+|plus)?)?|HLG|EDR)(?![a-z0-9])', text):
+            elif has_hdr:
                 effect = 'HDR'
             else:
                 effect = 'SDR'
@@ -13942,7 +15695,10 @@ class QbOptimizerPlus(_PluginBase):
     _LEGACY_CLOUDDRIVE_GD_PREFIX = re.compile(r'^/mnt/CloudDrive/(?:gd\d+|GoogleDrive\d*)/(.+)$')
     _PACK_PART = re.compile(r'(?i)(?<![a-z0-9])(?:part|cd|pt)[ ._-]*(\d{1,4})(?![a-z0-9])')
     _PACK_TECH = re.compile(
-        r'(?i)(?<![a-z0-9])(?:4k|(?:4320|2160|1080|720|576|480)[pi]|(?:h[ ._-]?|x)26[45]|'
+        r'(?i)(?<![a-z0-9])(?:(?:uhd|fhd|qhd|hd|sd|8k|4k|2k))?(?:[48]k(?:' + _TECH_GLUED_TAIL_PAT + r')*|'
+        r'(?:4320|2160|1080|720|576|480)[pi](?:' + _TECH_GLUED_TAIL_PAT + r')*|'
+        + _PIXEL_DIM_PAT + r'|'
+        r'(?:h[ ._-]?|x)26[45]|avs[23]|'
         r'av1|hevc|avc|mpeg[ ._-]?[24]|vc[ ._-]?1|xvid|divx|'
         r'(?:10|12|8)[ .-]?bit|(?:23\.976|24|25|29\.97|30|50|59\.94|60|120)[ ._-]?fps|[234][ ._-]?audios?|'
         r'web[ ._-]?(?:dl|rip)|blu[ ._-]?ray|bdrip|dvdrip|hdtv|uhd|remux|'
@@ -13951,15 +15707,280 @@ class QbOptimizerPlus(_PluginBase):
         r'dts(?:[ ._-]?hd)?(?:[ ._-]?ma|[ ._-]?hr|[ ._-]?x)?)'
         r'(?:[ ._-]*atmos)?(?:[ ._-]?[1257]\.[01])?(?:[ ._-]*atmos)?|'
         r'atmos(?:[ ._-]?[1257]\.[01])?)(?![a-z0-9])')
+    _EP_KW_SEP_PAT = r'[^a-zA-Z0-9]{0,8}(?:(?i:no)\.?[^a-zA-Z0-9]{0,8})?'
+    _E_SINGLE_SEP_PAT = r'[^a-zA-Z0-9]{0,8}(?:(?:(?<![a-zA-Z])no|(?-i:No))\.?[^a-zA-Z0-9]{0,8})?'
     _PACK_RESIDUAL = re.compile(
         r'(?i)(?<![a-z0-9])S0*\d+(?=E|[^a-z0-9]|$)|'
-        r'(?<![a-z0-9])(?:E|EP|Eps|Episode|Episodes)[^a-z0-9]{0,8}\d+|'
-        r'(?<![a-z0-9])\d{1,3}\s*x\s*\d{1,4}(?![a-z0-9])|'
-        r'(?:第\s*)?(?:\d+|[零〇一二两三四五六七八九十百千]+)\s*[集话話期回]')
+        r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + _EP_KW_SEP_PAT + r'|e' + _E_SINGLE_SEP_PAT + r')\d+|'
+        r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + _EP_KW_SEP_PAT + r'|e' + _E_SINGLE_SEP_PAT + r')'
+        + _ROMAN_RANGE_PAT + _ROMAN_SEASON_TAIL_PAT + r'|'
+        r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + _EP_KW_SEP_PAT + r'|E' + _E_SINGLE_SEP_PAT + r')\d+|'
+        r'(?<![a-z0-9])e(?:' + _ROMAN_EP_NOSEP_PAT + r'|'
+        r'[\s._\-:#\(\[\{【「『<]+no\.?[\s._\-:#\(\[\{【「『<]*' + _ROMAN_RANGE_PAT + r'|'
+        r'[\s._\-:#\(\[\{【「『<]+(?:' + _ROMAN_RANGE_MULTI_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
+        r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + _ROMAN_RANGE_PAT + r')' + _ROMAN_SEASON_TAIL_PAT + r'|'
+        r'(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*\d{1,4}(?:v\d{1,2})?' + _GLUED_SEASON_TAIL_PAT + r'|'
+        r'(?<![a-z0-9])\d{1,3}\s*[x×]\s*\d{1,4}(?:v\d{1,2})?' + _GLUED_SEASON_TAIL_PAT + r'|'
+        r'第[^/\\季]{1,16}?[集话話期回]|(?:\d+|[零〇一二两兩三四五六七八九十百千]+)\s*[集话話期回]|'
+        r'(?<![a-z0-9])' + _ROMAN_RANGE_PAT + r'\s*[集话話期回]')
+
+    @classmethod
+    def _dir_has_residual_episode(cls, directory: str) -> bool:
+        """逐目录组件检查残留集号（含 S01EⅡ/KnotEⅡ、EpisodeNo.、[v2]02、NNofNN、粘连季+括号集、NxM、中文/罗马集话期回）。"""
+        if not directory:
+            return False
+        raw = str(directory).replace('\\', '/')
+        if re.search(
+            r'(?i)(?:e|ep|eps|episodes?)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*[集话話期回]',
+            raw,
+        ):
+            return True
+        norm = cls._normalize_pack_name(raw)
+        for comp in norm.split('/'):
+            if not comp:
+                continue
+            if re.search(
+                r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}'
+                r'(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')'
+                + cls._ROMAN_RANGE_PAT + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + cls._EP_KW_SEP_PAT + r'|E' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                r'(?<=[a-z])(?:episodes?|eps)' + cls._EP_KW_SEP_PAT + r'\d+|'
+                r'(?<![a-z0-9])(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'(?:'
+                + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                r'(?<![a-z0-9])e(?:' + cls._ROMAN_EP_NOSEP_PAT + r'|'
+                r'[\s._\-:#\(\[\{【「『<]+no\.?[\s._\-:#\(\[\{【「『<]*' + cls._ROMAN_RANGE_PAT + r'|'
+                r'[\s._\-:#\(\[\{【「『<]+(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
+                r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + cls._ROMAN_RANGE_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                r'(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT,
+                comp,
+            ) or re.search(
+                r'(?<=[a-zA-Z])E(?:'
+                + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'|'
+                r'[\s._\-:#\(\[\{【「『<]+(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?i:' + cls._ROMAN_RANGE_PAT + r')|'
+                r'[\s._\-:#\(\[\{【「『<]+(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x)|'
+                r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r')'
+                r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                r'(?<=[a-z])E[\s._\-:#\(\[\{【「『<]+(?:I|V|X|L(?!\.[a-z](?:\.|$)))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
+                r'(?<=[a-zA-Z])E[pP]s?(?:'
+                r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r')|'
+                + cls._ROMAN_RANGE_MULTI_PAT.upper()
+                + r')' + cls._ROMAN_SEASON_TAIL_PAT,
+                comp,
+            ):
+                return True
+            stripped = cls._PACK_TECH.sub(' ', cls._SEASON_TECH_STRIP_RE.sub(' ', comp))
+            stripped_no_year = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' ', stripped)
+            if re.search(
+                r'(?<=[a-z])E[pP]s?' + cls._EP_KW_SEP_PAT + r'\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT + r'|(?i:(?<=[a-z])ep0\d+)',
+                stripped_no_year,
+            ):
+                return True
+            for m_ep in re.finditer(r'(?<=[A-Z])E[pP]s?(?:' + cls._EP_KW_SEP_PAT + r')(\d{1,4})' + cls._GLUED_SEASON_TAIL_PAT, stripped_no_year):
+                prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ep.start() + 2])
+                if not (prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS):
+                    return True
+            if re.search(
+                r'(?<=[a-z])E(?:\d{1,4}|'
+                r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?\d{1,4})'
+                + cls._GLUED_SEASON_TAIL_PAT,
+                stripped_no_year,
+            ):
+                return True
+            for m_ue in re.finditer(
+                r'(?<=[A-Z])E(?:[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})|(\d{1,4}))'
+                + cls._GLUED_SEASON_TAIL_PAT,
+                stripped_no_year,
+            ):
+                prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ue.start() + 1])
+                if prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS:
+                    continue
+                return True
+            if re.search(r'(?i)(?<![0-9])\d{1,3}\s*[x×]\s*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT, stripped):
+                return True
+            if re.search(
+                r'(?i)(?<![a-z0-9])\d{1,4}v\d{1,2}(?![a-z0-9])|'
+                r'[\(\[\{【「『<]\s*v\d{1,2}\s*[\)\]\}\}】」』>][\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
+                r'(?<![a-z0-9])v\d{1,2}[\s._\-:#\(\[\{【「『<]+\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
+                r'(?:(?<![a-z0-9])(?:seasons?|series|s)|(?<=[a-zA-Z])(?-i:S)|(?<=[a-z])s)[\s._\-:#\(\[\{【「『<]*\d{1,3}[\s._\)\]\}\}】」』>]*'
+                r'[\(\[\{【「『<#]+\s*(?:no\.?[\s._\-:#]*)?\d{1,4}(?:v\d{1,2})?(?![a-z0-9])',
+                stripped_no_year,
+            ):
+                return True
+            no_season_no = re.sub(
+                r'(?i)(?<![a-z0-9])(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}',
+                ' ',
+                stripped_no_year,
+            )
+            if re.search(r'(?i)(?<![a-z0-9])no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])', no_season_no):
+                return True
+            if re.search(
+                r'(?i)第[^/\\季]{1,16}?[集话話期回]|(?:\d+|[零〇一二两兩三四五六七八九十百千]+)\s*[集话話期回]|'
+                r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*[集话話期回]',
+                comp,
+            ) or re.search(
+                r'(?<=[a-z])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*[集话話期回]',
+                comp,
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _stem_episodes_consistent(cls, file_name: str, file_season: int, file_eps) -> bool:
+        """新旧种、整季包与整理源共用的文件名集号一致性校验：消费规范季集后禁止残留第二个矛盾集号或裸/连接集号。"""
+        target_eps = set(file_eps or ())
+        if not target_eps:
+            return False
+        base = posixpath.basename(str(file_name or '').replace('\\', '/'))
+        raw_stem = os.path.splitext(base)[0]
+        if not raw_stem:
+            return False
+        if re.search(
+            r'(?i)(?:e|ep|eps|episodes?)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*[集话話期回]',
+            raw_stem,
+        ):
+            return False
+        stem = cls._normalize_pack_name(raw_stem)
+        if not stem:
+            return False
+
+        def _expand_ep(expr: str):
+            eps = set()
+            prev = 0
+            for sep, number in re.findall(r'(?i)([-~](?:EP?)?|EP?)(\d{1,4})', re.sub(r'\s+', '', expr)):
+                end = int(number)
+                start = prev + 1 if sep[0] in '-~' else end
+                if not 1 <= start <= end or end - start >= 200 or len(eps) + end - start + 1 > 200:
+                    return None
+                eps.update(range(start, end + 1))
+                prev = end
+            return eps
+
+        def _rest_clean(head: str, tail: str) -> bool:
+            if (cls._dir_has_residual_episode(head)
+                    or cls._dir_has_residual_episode(tail)
+                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head))
+                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail))):
+                return False
+            if tail:
+                # 禁止主集号后直接粘连非分隔字符或连接符+数字/集号（含 .+02 / .[v2]02 / .[02v2] / .0002 / .02of12 / .to.02）
+                if re.match(r'^(?![ ._\-\(\[\{【「『]|v\d{1,2}(?:[^a-zA-Z0-9]|$))', tail, re.I):
+                    return False
+                tail_no_tech = cls._PACK_TECH.sub(' ', cls._SEASON_TECH_STRIP_RE.sub(' ', tail))
+                tail_no_tech = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' ', tail_no_tech)
+                ver_tag = r'[\s._\-]*[\(\[\{【「『<]?\s*v\d{1,2}\s*[\)\]\}\}】」』>]?'
+                if re.match(
+                    r'(?i)^(?:' + ver_tag + r')?[\s._\)\]\}\}】」』>]*'
+                    r'(?:[-~～—–&+,、;；至到/#]+|[\s._\-:#\(\[\{【「『<]*(?:to|thru|through|and|&|至|到|和|与)(?![a-z]))'
+                    r'[\s._\-:#\(\[\{【「『<]*(?:(?:ep?|eps|episodes?|no\.?)[\s._\-:#\(\[\{【「『<]*)?\d',
+                    tail_no_tech,
+                ):
+                    return False
+                if re.match(
+                    r'(?i)^(?:' + ver_tag + r'[\s._\(\[\{【「『<#]*|[\s._\(\[\{【「『<#]+)'
+                    r'(?:(?:no\.?[\s._\-:#\(\[\{【「『<]*)?\d{1,4})(?:v\d{1,2}|[\s._\-]*of[\s._\-]*\d{1,4})?(?![a-zA-Z0-9])',
+                    tail_no_tech,
+                ):
+                    return False
+                if re.search(
+                    r'(?i)(?:^|[^a-z])(?:to|thru|through|and)(?:ep?|eps|episodes?|no\.?)?[\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])',
+                    tail_no_tech,
+                ):
+                    return False
+                if re.search(
+                    r'(?i)(?:至|到|和|与)[\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![0-9])|'
+                    r'[+&~～]\s*[\(\[\{【「『<#]*(?:(?:ep?|eps|episodes?|no\.?)[\s._\-:#\(\[\{【「『<]*)?\d{1,4}(?:v\d{1,2})?(?![a-z0-9])',
+                    tail_no_tech,
+                ):
+                    return False
+            return True
+
+        matches = list(cls._PACK_EPISODE.finditer(stem))
+        if len(matches) > 1:
+            return False
+        if len(matches) == 1:
+            m = matches[0]
+            if int(m.group(1)) != file_season:
+                return False
+            parsed_eps = _expand_ep(m.group(2))
+            if parsed_eps != target_eps:
+                return False
+            return _rest_clean(stem[:m.start()], stem[m.end():])
+        ep_matches = list(cls._PACK_EPISODE_ONLY.finditer(stem))
+        if len(ep_matches) > 1:
+            return False
+        if len(ep_matches) == 1:
+            m = ep_matches[0]
+            parsed_eps = _expand_ep(m.group(1))
+            if parsed_eps != target_eps:
+                return False
+            return _rest_clean(stem[:m.start()], stem[m.end():])
+        stripped = cls._SEASON_TECH_STRIP_RE.sub(' ', stem)
+        nxm = list(re.finditer(r'(?i)(?<![0-9])(\d{1,2})\s*[x×]\s*(\d{1,4})(?:v\d{1,2})?(?![a-z0-9])', stripped))
+        if len(nxm) > 1:
+            return False
+        if len(nxm) == 1:
+            m = nxm[0]
+            if int(m.group(1)) != file_season or {int(m.group(2))} != target_eps:
+                return False
+            return _rest_clean(stripped[:m.start()], stripped[m.end():])
+        zh = list(re.finditer(r'第\s*0*(\d{1,4})\s*[集话話期回]', stem))
+        if len(zh) > 1:
+            return False
+        if len(zh) == 1:
+            m = zh[0]
+            if {int(m.group(1))} != target_eps:
+                return False
+            return _rest_clean(stem[:m.start()], stem[m.end():])
+        return not cls._dir_has_residual_episode(stem) and not cls._PACK_RESIDUAL.search(stripped)
+
+    @classmethod
+    def _dir_episodes_consistent(cls, directory: str, file_season: int, file_eps) -> bool:
+        """换种核验目录集号一致性：无残留集号直接放行；存在目录集号时仅允许与文件季集完全一致的规范单集/同集目录。"""
+        if not directory or not cls._dir_has_residual_episode(directory):
+            return True
+        target_pairs = {(file_season, ep) for ep in (file_eps or ())}
+        if not target_pairs:
+            return False
+        raw_dir = str(directory).replace('\\', '/')
+        if not cls._text_seasons_consistent(raw_dir, {file_season}):
+            return False
+        for raw_comp in raw_dir.split('/'):
+            if not raw_comp or not cls._dir_has_residual_episode(raw_comp):
+                continue
+            comp = cls._normalize_pack_name(raw_comp)
+            matches = list(cls._PACK_EPISODE.finditer(comp))
+            if len(matches) != 1:
+                return False
+            m = matches[0]
+            if int(m.group(1)) != file_season:
+                return False
+            head, tail = comp[:m.start()], comp[m.end():]
+            if (cls._dir_has_residual_episode(head) or cls._dir_has_residual_episode(tail)
+                    or cls._PACK_RESIDUAL.search(head) or cls._PACK_RESIDUAL.search(tail)
+                    or not cls._text_seasons_consistent(head, {file_season})
+                    or not cls._text_seasons_consistent(tail, {file_season})
+                    or not cls._stem_episodes_consistent(raw_comp + '.mkv', file_season, file_eps)):
+                return False
+            dir_eps = set()
+            prev = 0
+            for sep, number in re.findall(r'(?i)([-~](?:EP?)?|EP?)(\d{1,4})', re.sub(r'\s+', '', m.group(2))):
+                end = int(number)
+                start = prev + 1 if sep[0] in '-~' else end
+                if not 1 <= start <= end or end - start >= 200:
+                    return False
+                dir_eps.update(range(start, end + 1))
+                prev = end
+            if {(file_season, ep) for ep in dir_eps} != target_pairs:
+                return False
+        return True
 
     @classmethod
     def _parse_season_pack_media_file(cls, path, version):
-        path = cls._normalize_pack_name(path.replace('\\', '/'))
+        raw_path = str(path or '').replace('\\', '/')
+        raw_dir, raw_base = posixpath.split(raw_path)
+        raw_stem = os.path.splitext(raw_base)[0]
+        path = cls._normalize_pack_name(raw_path)
         if re.search(r'(?i)(?<![a-z0-9])(?:specials?|extras?|samples?|bonus|trailers?|featurettes?|'
                      r'behind[ ._-]*the[ ._-]*scenes|ova|oad|sp|ncop|nced)(?![a-z])|特典|花絮|样片|預告|预告|番外|幕后', path):
             return None
@@ -13984,19 +16005,13 @@ class QbOptimizerPlus(_PluginBase):
             match = ep_matches[0]
             ep_expr = match[1]
             episode_only = True
-        for token in re.findall(r'(?i)(?<![a-z0-9])(?:s|season[ ._-]*)(\d+)|第\s*(\d+)\s*季', directory):
-            number = token[0] or token[1]
-            if len(number) > 4 or int(number) != season:
-                return None
-        if re.search(r'(?i)S\d+[ ._-]*EP?\d+|(?<![a-z0-9])(?:EP?|Episode)[ ._-]*\d+', directory):
+        if not cls._text_seasons_consistent(raw_dir, {season}) or not cls._text_seasons_consistent(raw_stem, {season}):
             return None
-        pixels = {r.lower().replace('4k', '2160p') for r in
-                  re.findall(r'(?i)(?<![a-z0-9])(?:4k|(?:4320|2160|1080|720|576|480)[pi])(?![a-z0-9])', path)}
-        if pixels - {resolution}:
+        if cls._dir_has_residual_episode(raw_dir):
             return None
-        dv = re.search(r'(?i)(?<![a-z0-9])(?:dv|dovi|dolby[ ._-]*vision)(?![a-z0-9])', path)
-        hdr = re.search(r'(?i)(?<![a-z0-9])(?:hdr(?:10(?:\+|plus)?)?|hlg|edr)(?![a-z0-9])', path)
-        sdr = re.search(r'(?i)(?<![a-z0-9])sdr(?![a-z0-9])', path)
+        pixels, dv, hdr, sdr, unknown_px, ambiguous_effect = cls._extract_media_tech_flags(path, include_pixel_dims=True)
+        if unknown_px or pixels - {resolution} or ambiguous_effect:
+            return None
         if (sdr and effect != 'SDR' or dv and effect != 'DV' or hdr and not dv and effect != 'HDR'):
             return None
         parts = cls._PACK_PART.findall(path)
@@ -14005,17 +16020,11 @@ class QbOptimizerPlus(_PluginBase):
             return None
         effective_part = str(int(parts[0])) if parts else part
         head, tail = stem[:match.start()], stem[match.end():]
-        if episode_only:
-            if head.endswith('-') and cls._PACK_TECH.search(head):
-                return None
-            if re.search(r'第\s*[零〇一二两三四五六七八九十百千]+\s*季', f'{directory}\n{head}\n{tail}'):
-                return None
-            for part_text in (head, tail):
-                for token in re.findall(r'(?i)(?<![a-z0-9])(?:s|season[ ._-]*)(\d+)|第\s*(\d+)\s*季', part_text):
-                    number = token[0] or token[1]
-                    if len(number) > 4 or int(number) != season:
-                        return None
-        if cls._PACK_RESIDUAL.search(head) or cls._PACK_RESIDUAL.search(tail):
+        if episode_only and head.endswith('-') and cls._PACK_TECH.search(head):
+            return None
+        if not cls._text_seasons_consistent(head, {season}) or not cls._text_seasons_consistent(tail, {season}):
+            return None
+        if cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head)) or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail)):
             return None
         if tail and not re.match(r'^(?: - |[ ._])', tail):
             return None
@@ -14024,6 +16033,7 @@ class QbOptimizerPlus(_PluginBase):
             if re.fullmatch(r'[A-Za-z@]+', group[1]) or group[1].casefold() in cls.TRUSTED_DIGIT_RELEASE_GROUPS:
                 tail = tail[:group.start()]
         clean = cls._PACK_TECH.sub(' ', cls._PACK_PART.sub(' ', tail))
+        clean = cls._strip_chained_tech_tokens(clean)
         clean = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' ', clean)
         if re.search(r'\d', clean):
             return None
@@ -14039,6 +16049,8 @@ class QbOptimizerPlus(_PluginBase):
                     return None
                 episodes.add(episode)
             previous = end
+        if not cls._stem_episodes_consistent(raw_base, season, episodes):
+            return None
         return {('tv', tmdb, resolution, effect, effective_part, season, ep) for ep in episodes}
 
     def _expand_season_pack(self, version, files, *, expected=None):
@@ -14169,7 +16181,7 @@ class QbOptimizerPlus(_PluginBase):
             return remaining, seasons
 
         def covered(episode):
-            for lkey in self._lookup_target_keys(torrent, episode):
+            for lkey in self._lookup_target_keys(torrent, episode, verify_alias_dest=True):
                 for dest, owner in self._content_targets.get(lkey, ()):
                     if (owner != key.lower() or owner in self._other_verified_released.get(lkey, ())
                             or self._same_hash_target_prior(torrent, dest, owner)) and (
@@ -14264,17 +16276,26 @@ class QbOptimizerPlus(_PluginBase):
                 and not self._in_flight_partial(torrent)
                 and torrent.state.lower() not in self.CONTENT_ACTIVE_STATES):
             best_map = getattr(self, '_movie_best_queued', None) or {}
+            now_cand = time.time()
+            dead_cand = self._schedule_entries('recent_dead')
+            guards_cand = self._schedule_entries('file_upload_guard')
+            pending_cand = self._pending_hashes()
+            moved_cand = self._schedule_entries('moved_shells_pending')
+            tp_paused_cand = set(self._threshold_paused_hashes() or ()) if self._enable_download_threshold else set()
+            tp_owners_cand = ((self.get_data('threshold_paused_owners') or {}).get(self._current_downloader, {})
+                              if self._enable_download_threshold else {})
             for ck in keys:
                 if isinstance(ck, tuple) and len(ck) == 5 and ck[0] == 'movie':
                     my_eff = self._MOVIE_EFFECT_RANK.get(ck[3], 0)
                     for cand_eff, cand_key in best_map.get((ck[1], ck[2], ck[4]), ()):
-                        if (cand_key != key and cand_eff > my_eff
-                                and cand_key not in self._protected_hashes
-                                and cand_key not in self._confirmed_dead
-                                and cand_key not in self._removed_hashes
-                                and cand_key not in self._external_gone_hashes
-                                and cand_key not in self._content_dup_unknown
-                                and cand_key not in self._library_dup_confirmed):
+                        if cand_key == key or cand_eff <= my_eff:
+                            continue
+                        cand_task = self._content_tasks.get(cand_key)
+                        if (cand_task is not None
+                                and self._movie_queued_candidate_eligible(
+                                    cand_key, cand_task, now=now_cand, dead=dead_cand,
+                                    guards=guards_cand, pending=pending_cand, moved_pending=moved_cand,
+                                    tp_paused=tp_paused_cand, tp_owners=tp_owners_cand)):
                             return True
         lower_blockers = set()
         for owners in self._content_conflicts(keys, seasons):
@@ -14655,14 +16676,22 @@ class QbOptimizerPlus(_PluginBase):
                 if time.monotonic() >= deadline:
                     return verified
                 if successes:
-                    hit = self._content_library_hit(tasks[key], targets, deadline, fresh=True,
-                                                    keys={version}, include_self=True)
+                    raw_paths = {self._validated_managed_dest(row) for row in successes}
+                    valid_paths = ({p for p in raw_paths if p}
+                                   | {self._remap_legacy_media_dest(p) for p in raw_paths if p})
+                    if valid_paths:
+                        hit = self._content_library_hit(
+                            tasks[key], targets, deadline, fresh=True,
+                            keys={version}, include_self=True,
+                            exact_keys=True, allowed_dests=valid_paths,
+                        )
+                    else:
+                        hit = False
                     if hit is True:
                         verified[version, key.lower()] = time.time()
                     elif hit is False:
-                        paths = {self._validated_managed_dest(row) for row in successes}
-                        if None in paths or not all(self._content_dest_exists(path, deadline, fresh=True) is False
-                                                    for path in paths):
+                        if None in raw_paths or not all(self._content_dest_exists(path, deadline, fresh=True) is False
+                                                        for path in raw_paths):
                             continue
                     else:
                         continue
@@ -14680,9 +16709,72 @@ class QbOptimizerPlus(_PluginBase):
             return path
         return posixpath.normpath(f'{target_root}/{match.group(1)}')
 
+    @classmethod
+    def _parse_transfer_src_se(cls, src_path):
+        """从整理记录源路径精确解析单集 (src_season, src_ep)；存在残留季集或多集线索返回 (None, None)。"""
+        if not src_path or not isinstance(src_path, str):
+            return None, None
+        raw_path = src_path.replace('\\', '/')
+        raw_dir, raw_base = posixpath.split(raw_path)
+        raw_stem = os.path.splitext(raw_base)[0]
+        norm = cls._normalize_pack_name(raw_path)
+        directory, base = posixpath.split(norm)
+        stem = os.path.splitext(base)[0]
+        if not stem:
+            return None, None
+        if cls._dir_has_residual_episode(raw_dir):
+            return None, None
+        matches = list(cls._PACK_EPISODE.finditer(stem))
+        if len(matches) == 1:
+            m = matches[0]
+            ep_m = re.fullmatch(r'(?i)EP?0*(\d{1,4})', m.group(2).strip())
+            if ep_m:
+                s_val, e_val = int(m.group(1)), int(ep_m.group(1))
+                head, tail = stem[:m.start()], stem[m.end():]
+                if (e_val >= 1
+                        and (not tail or re.match(r'^(?: - |[ ._])', tail))
+                        and cls._text_seasons_consistent(raw_dir, {s_val})
+                        and cls._text_seasons_consistent(raw_stem, {s_val})
+                        and cls._text_seasons_consistent(head, {s_val})
+                        and cls._text_seasons_consistent(tail, {s_val})
+                        and cls._stem_episodes_consistent(raw_base, s_val, {e_val})
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head))
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail))):
+                    return s_val, e_val
+            return None, None
+        if len(matches) > 1:
+            return None, None
+        ep_matches = list(cls._PACK_EPISODE_ONLY.finditer(stem))
+        if len(ep_matches) == 1:
+            m = ep_matches[0]
+            ep_m = re.fullmatch(r'(?i)EP?0*(\d{1,4})', m.group(1).strip())
+            if ep_m:
+                e_val = int(ep_m.group(1))
+                head, tail = stem[:m.start()], stem[m.end():]
+                if head.endswith('-') and cls._PACK_TECH.search(head):
+                    return None, None
+                dir_seasons = {
+                    int(tok[0] or tok[1])
+                    for tok in re.findall(r'(?i)(?<![a-z0-9])(?:s|season[ ._-]*)(\d{1,3})(?![0-9])|第\s*(\d{1,3})\s*季', directory)
+                }
+                if (e_val >= 1 and len(dir_seasons) == 1
+                        and (not tail or re.match(r'^(?: - |[ ._])', tail))
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', head))
+                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' ', tail))):
+                    s_val = next(iter(dir_seasons))
+                    if (cls._text_seasons_consistent(raw_dir, {s_val})
+                            and cls._text_seasons_consistent(raw_stem, {s_val})
+                            and cls._text_seasons_consistent(head, {s_val})
+                            and cls._text_seasons_consistent(tail, {s_val})
+                            and cls._stem_episodes_consistent(raw_base, s_val, {e_val})):
+                        return s_val, e_val
+        return None, None
+
     def _content_transfer_targets(self, ids, deadline):
         self._last_transfer_target_ts = {}
         self._last_transfer_imported_seasons = {}
+        self._last_transfer_own_targets = {}
+        self._last_transfer_own_evidence = {}
         if not ids:
             return {}, set()
         ids = sorted(ids)
@@ -14704,6 +16796,8 @@ class QbOptimizerPlus(_PluginBase):
                         return None
                     rows.extend(batch)
             seen_identity, order_seen, latest_success = {}, {}, {}
+            all_success_rows = []
+            all_own_rows = []
             conflicts, seen_dests = set(), set()
             for row in sorted(rows, key=self._history_order, reverse=True):
                 if time.monotonic() >= deadline:
@@ -14730,6 +16824,21 @@ class QbOptimizerPlus(_PluginBase):
                 if actual != raw_dest or paths != {raw_dest} or (raw_fi or {}).get('path') not in (None, '', raw_dest):
                     conflicts.update(paths)
                     conflicts.update(mapped_paths)
+                    # 冲突或 dest 为空仅 dest_fileitem.path 有效时仍独立保留本会话负向证据，防止吞掉失败/待传回执。
+                    media_mapped = sorted(p for p in mapped_paths if not p.lower().endswith(self.SIDE_EXTS + self.SUB_EXTS))
+                    has_multi_conflict = len(mapped_paths) > 1 or bool(raw_dest and actual and actual != raw_dest)
+                    if media_mapped:
+                        for cand_d in media_mapped:
+                            c_keys = self._content_version_keys(row, Path(cand_d).name, allow_metainfo=False)
+                            if not c_keys:
+                                c_src_name = Path(str(self._field(row, 'src') or '')).name
+                                if c_src_name:
+                                    c_keys = self._content_version_keys(row, c_src_name, allow_metainfo=False)
+                            all_own_rows.append((cand_d, row, c_keys, has_multi_conflict))
+                    elif self._field(row, 'status') not in (True, 1):
+                        c_src_name = Path(str(self._field(row, 'src') or '')).name
+                        c_keys = self._content_version_keys(row, c_src_name, allow_metainfo=False) if c_src_name else set()
+                        all_own_rows.append(('', row, c_keys, has_multi_conflict))
                     continue
                 if raw_dest.lower().endswith(self.SIDE_EXTS + self.SUB_EXTS):
                     continue
@@ -14747,9 +16856,13 @@ class QbOptimizerPlus(_PluginBase):
                     conflicts.add(canonical_dest)
                 if self._field(row, 'status') in (True, 1):
                     latest_success.setdefault(canonical_dest, (row, keys))
+                    all_success_rows.append((canonical_dest, row, keys))
+                all_own_rows.append((canonical_dest, row, keys, False))
             targets = defaultdict(list)
             ts_updates = {}
             imported_seasons = defaultdict(set)
+            own_targets = defaultdict(set)
+            own_evidence = defaultdict(set)
             for dest, (row, keys) in latest_success.items():
                 if dest in conflicts:
                     continue
@@ -14757,13 +16870,65 @@ class QbOptimizerPlus(_PluginBase):
                 row_ts = self._record_ts(row)
                 if self._valid_epoch(row_ts):
                     ts_updates[(dest, owner)] = row_ts
+                tv_keys = []
                 for key in keys:
                     targets[key].append((dest, owner))
-                    if owner and key[0] == 'tv' and self._valid_epoch(row_ts):
-                        imported_seasons[(owner, key[1])].add((key[5], row_ts))
+                    if key[0] == 'tv':
+                        tv_keys.append(key)
+                if owner and self._valid_epoch(row_ts) and tv_keys:
+                    if len(tv_keys) == 1:
+                        tk = tv_keys[0]
+                        src_s, src_e = self._parse_transfer_src_se(self._field(row, 'src'))
+                        imported_seasons[(owner, tk[1])].add((src_s, tk[5], src_e, tk[6], row_ts, dest))
+                    else:
+                        for tk in tv_keys:
+                            imported_seasons[(owner, tk[1])].add((None, tk[5], None, tk[6], row_ts, dest))
+            for dest, row, keys in all_success_rows:
+                owner = str(self._field(row, 'download_hash') or '').lower()
+                row_ts = self._record_ts(row)
+                if not owner or not self._valid_epoch(row_ts):
+                    continue
+                tv_keys = []
+                for key in keys:
+                    own_targets[(owner, key)].add((dest, row_ts))
+                    if key[0] == 'tv':
+                        tv_keys.append(key)
+                if len(tv_keys) == 1:
+                    tk = tv_keys[0]
+                    src_s, src_e = self._parse_transfer_src_se(self._field(row, 'src'))
+                    if src_s is not None and src_e is not None:
+                        src_key = ('tv', tk[1], tk[2], tk[3], tk[4], src_s, src_e)
+                        own_targets[(owner, src_key)].add((dest, row_ts))
+            for dest, row, keys, path_conflict in all_own_rows:
+                owner = str(self._field(row, 'download_hash') or '').lower()
+                row_ts = self._record_ts(row)
+                if not owner or not self._valid_epoch(row_ts):
+                    continue
+                row_tmdbs = {k[1] for k in keys if isinstance(k, tuple) and len(k) > 1 and k[1]}
+                raw_tmdb = self._strict_nonneg_int(self._field(row, 'tmdbid'))
+                if raw_tmdb:
+                    row_tmdbs.add(raw_tmdb)
+                if not row_tmdbs:
+                    continue
+                src_raw = str(self._field(row, 'src') or '').replace('\\', '/')
+                src_norm = self._norm_receipt_path(src_raw) if src_raw else ''
+                src_base = posixpath.basename(src_raw).lower() if src_raw else ''
+                src_s, src_e = self._parse_transfer_src_se(src_raw)
+                tv_se = frozenset((k[5], k[6]) for k in keys if isinstance(k, tuple) and len(k) >= 7 and k[0] == 'tv')
+                is_movie = (any(isinstance(k, tuple) and len(k) >= 2 and k[0] == 'movie' for k in keys)
+                            or self._audit_media_type(self._field(row, 'type')) == MediaType.MOVIE.value)
+                status_ok = self._field(row, 'status') in (True, 1)
+                row_size = self._record_size(row)
+                order = self._history_order(row)
+                ev_tuple = (dest, row_ts, order, bool(status_ok), int(row_size or 0),
+                            src_norm, src_base, src_s, src_e, tv_se, bool(is_movie), bool(path_conflict))
+                for t_id in row_tmdbs:
+                    own_evidence[(owner, t_id)].add(ev_tuple)
             if time.monotonic() < deadline:
                 self._last_transfer_target_ts = ts_updates
                 self._last_transfer_imported_seasons = dict(imported_seasons)
+                self._last_transfer_own_targets = dict(own_targets)
+                self._last_transfer_own_evidence = dict(own_evidence)
                 return targets, seen_dests
             return None
         except Exception as error:
@@ -14811,6 +16976,7 @@ class QbOptimizerPlus(_PluginBase):
                     ts_map.pop(pair, None)
         last_ts = getattr(self, '_last_transfer_target_ts', None) or {}
         valid_pairs = {(dest, owner) for rows in targets.values() for dest, owner in rows}
+        valid_triples = {(dest, owner, key[1]) for key, rows in targets.items() for dest, owner in rows}
         for pair in list(ts_map):
             if pair not in valid_pairs:
                 ts_map.pop(pair, None)
@@ -14824,10 +16990,106 @@ class QbOptimizerPlus(_PluginBase):
             for pair in list(imp_map):
                 if pair[1] in refresh_ids:
                     imp_map.pop(pair, None)
+                    continue
+                kept = {e for e in imp_map[pair]
+                        if len(e) == 6 and e[5] not in affected and (e[5], pair[0], pair[1]) in valid_triples}
+                if kept:
+                    imp_map[pair] = kept
+                else:
+                    imp_map.pop(pair, None)
         for pair, seasons_set in (getattr(self, '_last_transfer_imported_seasons', None) or {}).items():
-            if pair[1] in refresh_ids or (not incremental and pair[1] in self._content_targets_ids):
-                imp_map[pair] = set(seasons_set)
+            if pair[1] in refresh_ids or pair[1] in self._content_targets_ids:
+                filtered = {e for e in seasons_set if len(e) == 6 and (e[5], pair[0], pair[1]) in valid_triples}
+                if filtered:
+                    if pair[1] in refresh_ids or not incremental:
+                        imp_map[pair] = filtered
+                    else:
+                        imp_map.setdefault(pair, set()).update(filtered)
+        own_map = self.__dict__.setdefault('_content_own_targets', {})
+        if not incremental:
+            own_map.clear()
+        else:
+            for ok_pair in list(own_map):
+                if ok_pair[1][1] in refresh_ids:
+                    own_map.pop(ok_pair, None)
+                    continue
+                kept_o = {pair for pair in own_map[ok_pair] if pair[0] not in affected}
+                if kept_o:
+                    own_map[ok_pair] = kept_o
+                else:
+                    own_map.pop(ok_pair, None)
+        for ok_pair, dests_set in (getattr(self, '_last_transfer_own_targets', None) or {}).items():
+            if ok_pair[1][1] in refresh_ids or ok_pair[1][1] in self._content_targets_ids:
+                if ok_pair[1][1] in refresh_ids or not incremental:
+                    own_map[ok_pair] = set(dests_set)
+                else:
+                    own_map.setdefault(ok_pair, set()).update(dests_set)
+        own_ev_map = self.__dict__.setdefault('_content_own_evidence', {})
+        if not incremental:
+            own_ev_map.clear()
+        else:
+            for ev_pair in list(own_ev_map):
+                if ev_pair[1] in refresh_ids:
+                    own_ev_map.pop(ev_pair, None)
+                    continue
+                kept_ev = {item for item in own_ev_map[ev_pair] if item[0] not in affected}
+                if kept_ev:
+                    own_ev_map[ev_pair] = kept_ev
+                else:
+                    own_ev_map.pop(ev_pair, None)
+        for ev_pair, items_set in (getattr(self, '_last_transfer_own_evidence', None) or {}).items():
+            if ev_pair[1] in refresh_ids or ev_pair[1] in self._content_targets_ids:
+                if ev_pair[1] in refresh_ids or not incremental:
+                    own_ev_map[ev_pair] = set(items_set)
+                else:
+                    own_ev_map.setdefault(ev_pair, set()).update(items_set)
+        if affected_ids or affected:
+            self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
+        self._evict_guard_extra_targets(affected_ids, affected)
         return affected_ids
+
+    def _evict_guard_extra_targets(self, affected_ids, affected_dests):
+        """按受影响 TMDB 及冲突目标路径双维驱逐 D1 额外缓存，并推进目标索引版本以失效旧放行缓存。"""
+        extra_guard = getattr(self, '_guard_extra_targets', None)
+        if not isinstance(extra_guard, dict) or not extra_guard:
+            return
+        ids_set = set(affected_ids or ())
+        dests_set = set(affected_dests or ())
+        evicted = False
+        for t_id, bundle in list(extra_guard.items()):
+            if t_id in ids_set:
+                extra_guard.pop(t_id, None)
+                evicted = True
+                continue
+            if not dests_set or not isinstance(bundle, tuple) or not bundle:
+                continue
+            hit = False
+            b_targets = bundle[0]
+            if isinstance(b_targets, Mapping):
+                for rows in b_targets.values():
+                    if any(d in dests_set for d, _ in rows):
+                        hit = True
+                        break
+            if not hit and len(bundle) > 2 and isinstance(bundle[2], Mapping):
+                for entries in bundle[2].values():
+                    if any(isinstance(e, tuple) and len(e) == 6 and e[5] in dests_set for e in entries):
+                        hit = True
+                        break
+            if not hit and len(bundle) > 3 and isinstance(bundle[3], Mapping):
+                for entries in bundle[3].values():
+                    if any(isinstance(e, tuple) and len(e) >= 1 and e[0] in dests_set for e in entries):
+                        hit = True
+                        break
+            if not hit and len(bundle) > 4 and isinstance(bundle[4], Mapping):
+                for entries in bundle[4].values():
+                    if any(isinstance(e, tuple) and len(e) >= 1 and e[0] in dests_set for e in entries):
+                        hit = True
+                        break
+            if hit:
+                extra_guard.pop(t_id, None)
+                evicted = True
+        if evicted:
+            self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
 
     def _evict_dest_exists_cache(self, dest):
         self._dest_exists_cache.pop(dest, None)
@@ -14853,55 +17115,178 @@ class QbOptimizerPlus(_PluginBase):
             soft_grace.add(dest)
         self._dest_exists_soft_grace = soft_grace
 
+    def _resolve_tv_alias_info(self, torrent, tmdb, req_season, req_ep=None, *, imported_seasons=None):
+        """解析同会话 TV 季号别名：仅当源→目标集号零偏移时允许整季映射，存在偏移时仅允许已证实的精确逐集映射。"""
+        if not self._valid_epoch(getattr(torrent, 'added_on', None)):
+            return None
+        imp_map = self.__dict__.get('_content_imported_seasons') if imported_seasons is None else imported_seasons
+        if not imp_map:
+            return None
+        owner = str(getattr(torrent, 'hash', '') or '').lower()
+        if not owner:
+            return None
+        entries = imp_map.get((owner, tmdb))
+        if not entries:
+            return None
+        cutoff = self._transfer_cutoff(torrent)
+        cur = [e for e in entries if isinstance(e, tuple) and len(e) == 6 and self._valid_epoch(e[4]) and e[4] >= cutoff]
+        if not cur or len({e[1] for e in cur}) != 1:
+            return None
+        # 1. 存在精确单集源→目标映射时（即便有集号偏移，如 S02E01 -> S01E11），仅对该集做可证实映射。
+        if req_ep is not None:
+            ep_rows = [e for e in cur if e[0] == req_season and e[2] == req_ep]
+            if ep_rows:
+                targets_se = {(e[1], e[3]) for e in ep_rows}
+                if len(targets_se) == 1:
+                    dest_s, dest_e = next(iter(targets_se))
+                    if dest_s != req_season or dest_e != req_ep:
+                        return dest_s, dest_e, {(e[5], e[4]) for e in ep_rows if e[5]}
+                return None
+        # 2. 整季映射：要求本会话所有有效整理行均可解析源季集、源季一致且集号严格零偏移（src_e == dest_e），并收敛到唯一目标季。
+        if any(e[0] != req_season or e[2] is None or e[3] is None or e[2] != e[3] for e in cur):
+            return None
+        dest_seasons = {e[1] for e in cur}
+        if len(dest_seasons) == 1:
+            dest_s = next(iter(dest_seasons))
+            if dest_s != req_season:
+                return dest_s, req_ep, {(e[5], e[4]) for e in cur if e[5]}
+        return None
+
+    def _alias_dest_evidence_valid(self, torrent, tmdb, dest, row_ts, deadline, *, fresh=False, out_probe_error=None):
+        """核验整季/逐集别名依据目标文件真实存在、体积有效且无本会话失败/待传回执。"""
+        def _mark_err():
+            if isinstance(out_probe_error, dict):
+                out_probe_error['probe_error'] = True
+
+        if not dest:
+            return False
+        if deadline is not None:
+            if time.monotonic() >= deadline:
+                _mark_err()
+                return False
+            try:
+                dest_exists = self._content_dest_exists(dest, deadline, fresh=fresh)
+            except Exception:
+                dest_exists = None
+            if dest_exists is None or time.monotonic() >= deadline:
+                _mark_err()
+                return False
+            if dest_exists is not True:
+                return False
+            try:
+                dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
+            except FileNotFoundError:
+                return False
+            except Exception:
+                _mark_err()
+                return False
+            if dest_size is None or time.monotonic() >= deadline:
+                _mark_err()
+                return False
+            if not isinstance(dest_size, int) or dest_size <= 0:
+                return False
+            if self._enable_spool_guard and self._valid_epoch(row_ts):
+                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                r_det = {}
+                r_state = self._receipt_state(rec, dest_size, r_det, deadline=deadline)
+                if (time.monotonic() >= deadline
+                        or r_state == 'UNKNOWN'
+                        or r_det.get('receipt_error')
+                        or (r_state != 'CONFIRMED' and not r_det.get('receipt_missing'))):
+                    _mark_err()
+                    return False
+        else:
+            if self._dest_exists_cache.get(dest) is not True:
+                return False
+            dest_size = None
+            try:
+                if os.path.isabs(dest):
+                    if not os.path.isfile(dest):
+                        return False
+                    dest_size = os.path.getsize(dest)
+                    if dest_size <= 0:
+                        return False
+            except (FileNotFoundError, NotADirectoryError):
+                return False
+            except OSError:
+                _mark_err()
+                return False
+            if self._enable_spool_guard and self._valid_epoch(row_ts) and dest_size and dest_size > 0:
+                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                r_det = {}
+                r_state = self._receipt_state(rec, dest_size, r_det, deadline=time.monotonic() + 1.0)
+                if (r_state == 'UNKNOWN'
+                        or r_det.get('receipt_error')
+                        or (r_state != 'CONFIRMED' and not r_det.get('receipt_missing'))):
+                    _mark_err()
+                    return False
+        # 若本会话独立负向索引中该目标最新记录为失败或路径冲突，禁止作为整季外推依据。
+        self_hash = str(getattr(torrent, 'hash', '') or '').lower()
+        own_ev_map = self.__dict__.get('_content_own_evidence')
+        if self_hash and own_ev_map and self._valid_epoch(getattr(torrent, 'added_on', None)):
+            cutoff = self._transfer_cutoff(torrent)
+            norm_d = self._norm_receipt_path(dest)
+            rel = [it for it in own_ev_map.get((self_hash, tmdb), ())
+                   if isinstance(it, tuple) and len(it) == 12 and self._valid_epoch(it[1]) and it[1] >= cutoff
+                   and it[0] and self._norm_receipt_path(it[0]) == norm_d]
+            if rel:
+                max_ord = max(it[2] for it in rel)
+                if any((not it[3]) or it[11] for it in rel if it[2] == max_ord):
+                    return False
+        return True
+
     def _aliased_tv_seasons(self, torrent, season, *, imported_seasons=None):
         if not isinstance(season, tuple) or len(season) != 4:
             return (season,)
-        if not self._valid_epoch(getattr(torrent, 'added_on', None)):
-            return (season,)
-        imp_map = self.__dict__.get('_content_imported_seasons') if imported_seasons is None else imported_seasons
-        if not imp_map:
-            return (season,)
-        owner = str(getattr(torrent, 'hash', '') or '').lower()
-        if not owner:
-            return (season,)
-        entries = imp_map.get((owner, season[0]))
-        if not entries:
-            return (season,)
-        cutoff = self._transfer_cutoff(torrent)
-        seasons = {s for s, ts in entries if self._valid_epoch(ts) and ts >= cutoff}
-        if len(seasons) == 1:
-            s_imp = next(iter(seasons))
-            if s_imp != season[3]:
-                return (season, (season[0], season[1], season[2], s_imp))
+        info = self._resolve_tv_alias_info(torrent, season[0], season[3], None, imported_seasons=imported_seasons)
+        if info is not None:
+            return (season, (season[0], season[1], season[2], info[0]))
         return (season,)
 
-    def _aliased_tv_keys(self, torrent, key, *, imported_seasons=None):
+    def _aliased_tv_keys(self, torrent, key, *, imported_seasons=None, deadline=None,
+                         verify_alias_dest=False, fresh_alias=False, out_probe_error=None):
         if not isinstance(key, tuple) or len(key) != 7 or key[0] != 'tv':
             return (key,)
-        if not self._valid_epoch(getattr(torrent, 'added_on', None)):
+        info = self._resolve_tv_alias_info(torrent, key[1], key[5], key[6], imported_seasons=imported_seasons)
+        if info is None:
             return (key,)
-        imp_map = self.__dict__.get('_content_imported_seasons') if imported_seasons is None else imported_seasons
-        if not imp_map:
+        dest_s, dest_e, ev_dests = info
+        if dest_e is None or dest_e < 1:
             return (key,)
-        owner = str(getattr(torrent, 'hash', '') or '').lower()
-        if not owner:
-            return (key,)
-        entries = imp_map.get((owner, key[1]))
-        if not entries:
-            return (key,)
-        cutoff = self._transfer_cutoff(torrent)
-        seasons = {s for s, ts in entries if self._valid_epoch(ts) and ts >= cutoff}
-        if len(seasons) == 1:
-            s_imp = next(iter(seasons))
-            if s_imp != key[5]:
-                return (key, ('tv', key[1], key[2], key[3], key[4], s_imp, key[6]))
-        return (key,)
+        if verify_alias_dest:
+            if not ev_dests:
+                return (key,)
+            alias_ok = False
+            alias_err = False
+            for d, r_ts in ev_dests:
+                probe_err = {}
+                if self._alias_dest_evidence_valid(
+                    torrent, key[1], d, r_ts, deadline, fresh=fresh_alias, out_probe_error=probe_err,
+                ):
+                    alias_ok = True
+                    break
+                if probe_err.get('probe_error'):
+                    alias_err = True
+            if not alias_ok:
+                if alias_err and isinstance(out_probe_error, dict):
+                    out_probe_error['probe_error'] = True
+                return (key,)
+        return (key, ('tv', key[1], key[2], key[3], key[4], dest_s, dest_e))
 
-    def _lookup_target_keys(self, torrent, key, *, imported_seasons=None):
+    def _lookup_target_keys(self, torrent, key, *, imported_seasons=None, deadline=None,
+                            verify_alias_dest=False, fresh_alias=False, out_probe_error=None):
         if isinstance(key, tuple) and len(key) == 5 and key[0] == 'movie' and getattr(self, '_dedupe_movie_by_resolution', False):
-            return (key, *(('movie', key[1], key[2], eff, key[4]) for eff in ('DV', 'HDR', 'SDR') if eff != key[3]))
+            # 查库防重仅向上匹配同级或更高画质（DV > HDR > SDR），禁止低画质反向淘汰高画质候选。
+            cand_rank = self._MOVIE_EFFECT_RANK.get(key[3], 0)
+            return (key, *(('movie', key[1], key[2], eff, key[4])
+                           for eff in ('DV', 'HDR', 'SDR')
+                           if eff != key[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank))
         if isinstance(key, tuple) and len(key) == 7 and key[0] == 'tv':
-            return self._aliased_tv_keys(torrent, key, imported_seasons=imported_seasons)
+            return self._aliased_tv_keys(
+                torrent, key, imported_seasons=imported_seasons,
+                deadline=deadline, verify_alias_dest=verify_alias_dest, fresh_alias=fresh_alias,
+                out_probe_error=out_probe_error,
+            )
         return (key,)
 
     @staticmethod
@@ -14992,7 +17377,8 @@ class QbOptimizerPlus(_PluginBase):
         return row_ts < self._transfer_cutoff(torrent)
 
     def _content_library_hit(self, torrent, targets, deadline, *, fresh=False, keys=None,
-                             include_self=False, target_ts=None, imported_seasons=None):
+                             include_self=False, target_ts=None, imported_seasons=None,
+                             exact_keys=False, allowed_dests=None):
         if keys is None:
             keys = self._content_keys.get(torrent.hash)
         if not keys:
@@ -15002,8 +17388,18 @@ class QbOptimizerPlus(_PluginBase):
         for key in keys:
             missing = True
             matched = False
-            for lkey in self._lookup_target_keys(torrent, key, imported_seasons=imported_seasons):
+            alias_probe_err = {}
+            lookup_keys = ((key,) if exact_keys else self._lookup_target_keys(
+                torrent, key, imported_seasons=imported_seasons,
+                deadline=deadline, verify_alias_dest=True, fresh_alias=effective_fresh,
+                out_probe_error=alias_probe_err,
+            ))
+            if alias_probe_err.get('probe_error'):
+                missing = False
+            for lkey in lookup_keys:
                 for dest, owner in targets.get(lkey, ()):
+                    if allowed_dests is not None and dest not in allowed_dests:
+                        continue
                     if (not include_self and owner == torrent.hash.lower()
                             and owner not in self._other_verified_released.get(lkey, ())
                             and not self._same_hash_target_prior(torrent, dest, owner, target_ts=target_ts)):
@@ -15774,6 +18170,7 @@ class QbOptimizerPlus(_PluginBase):
                            | {s[0] for s in self._content_unexpanded_seasons.get(k, ())})
                 if k_tmdbs & dirty_tmdbs:
                     dirty_keys.add(k)
+        pos_cache = self.__dict__.setdefault('_dest_exists_positive_cache', {})
         cache[name] = {
             'ts': time.monotonic(),
             'targets': {k: list(v) for k, v in self._content_targets.items() if k[1] not in dirty_tmdbs},
@@ -15783,9 +18180,18 @@ class QbOptimizerPlus(_PluginBase):
                 pair: set(vals) for pair, vals in getattr(self, '_content_imported_seasons', {}).items()
                 if pair[1] not in dirty_tmdbs
             },
+            'own_targets': {
+                pair: set(vals) for pair, vals in getattr(self, '_content_own_targets', {}).items()
+                if pair[1][1] not in dirty_tmdbs
+            },
+            'own_evidence': {
+                pair: set(vals) for pair, vals in getattr(self, '_content_own_evidence', {}).items()
+                if pair[1] not in dirty_tmdbs
+            },
             'by_tmdb': {k: set(v) for k, v in self._content_targets_by_tmdb.items() if k not in dirty_tmdbs},
             'by_dest': {k: set(v) for k, v in self._content_targets_by_dest.items()},
             'dest_exists': dict(self._dest_exists_cache),
+            'dest_exists_pos_ts': {d: pos_cache[d] for d in self._dest_exists_cache if d in pos_cache},
             'dup_checked': {k: v for k, v in self._content_dup_checked.items() if k not in dirty_keys},
             'keys': {k: set(v) for k, v in self._content_keys.items() if k not in dirty_keys},
             'selected': {k: set(v) for k, v in self._content_selected_keys.items() if k not in dirty_keys},
@@ -15799,18 +18205,52 @@ class QbOptimizerPlus(_PluginBase):
         warm = getattr(self, '_quick_content_warm_cache', {}).get(name)
         if not warm or not (0 <= time.monotonic() - warm['ts'] <= self.QUICK_CONTENT_WARM_TTL):
             return
+        now_mono = time.monotonic()
+        pos_ts = warm.get('dest_exists_pos_ts') or {}
+        pos_cache = self.__dict__.setdefault('_dest_exists_positive_cache', {})
+        restored_dest_exists = {}
+        expired_dests = set()
+        for d, val in warm['dest_exists'].items():
+            if val is True:
+                if d not in pos_ts:
+                    expired_dests.add(d)
+                    continue
+                age = now_mono - pos_ts[d]
+                if age < 0 or age >= self.DEST_EXISTS_POSITIVE_HARD_TTL:
+                    expired_dests.add(d)
+                    continue
+                prev_ts = pos_cache.get(d)
+                pos_cache[d] = min(prev_ts, pos_ts[d]) if prev_ts is not None else pos_ts[d]
+            restored_dest_exists[d] = val
+        expired_keys = set()
+        if expired_dests:
+            expired_tmdbs = set()
+            by_dest_w = warm.get('by_dest') or {}
+            for d in expired_dests:
+                expired_tmdbs.update(by_dest_w.get(d, ()))
+            for tkey, trows in warm['targets'].items():
+                if any(d in expired_dests for d, _ in trows):
+                    expired_tmdbs.add(tkey[1])
+            if expired_tmdbs:
+                for k in warm['dup_checked'].keys() | warm['confirmed']:
+                    k_tmdbs = ({v[1] for v in warm['keys'].get(k, ())}
+                               | {s[0] for s in warm['unexpanded'].get(k, ())})
+                    if k_tmdbs & expired_tmdbs:
+                        expired_keys.add(k)
         self._content_targets = {k: list(v) for k, v in warm['targets'].items()}
         self._content_targets_ids = set(warm['targets_ids'])
         self._content_target_ts = dict(warm['target_ts'])
         self._content_imported_seasons = {pair: set(vals) for pair, vals in (warm.get('imported_seasons') or {}).items()}
+        self._content_own_targets = {pair: set(vals) for pair, vals in (warm.get('own_targets') or {}).items()}
+        self._content_own_evidence = {pair: set(vals) for pair, vals in (warm.get('own_evidence') or {}).items()}
         self._content_targets_by_tmdb = defaultdict(set, {k: set(v) for k, v in warm['by_tmdb'].items()})
         self._content_targets_by_dest = defaultdict(set, {k: set(v) for k, v in warm['by_dest'].items()})
-        self._dest_exists_cache = dict(warm['dest_exists'])
-        self._content_dup_checked = dict(warm['dup_checked'])
+        self._dest_exists_cache = restored_dest_exists
+        self._content_dup_checked = {k: v for k, v in warm['dup_checked'].items() if k not in expired_keys}
         self._content_keys = {k: set(v) for k, v in warm['keys'].items()}
         self._content_selected_keys = {k: set(v) for k, v in warm['selected'].items()}
         self._content_unexpanded_seasons = {k: set(v) for k, v in warm['unexpanded'].items()}
-        self._library_dup_confirmed = set(warm['confirmed'])
+        self._library_dup_confirmed = set(warm['confirmed']) - expired_keys
 
     def _prepare_content_dup_guard(self, downloader_obj, torrents, *, incremental=False, deadline=math.inf):
         self._guard_invalid_progress(torrents)
@@ -15972,6 +18412,33 @@ class QbOptimizerPlus(_PluginBase):
                 and task.hash not in self._removed_hashes and task.hash not in self._external_gone_hashes
                 and task.hash not in self._library_dup_confirmed and task.hash not in self._moved_shells)
 
+    def _movie_queued_candidate_eligible(self, key, task, *, now, dead, guards, pending, moved_pending,
+                                         tp_paused, tp_owners) -> bool:
+        """建表与消费共用的电影排队高画质候选资格核验，避免轮内失效候选继续阻挡降级画质。"""
+        if (task is None or key not in self._content_auto or key in self._content_dup_unknown
+                or key in self._protected_hashes or not self._content_holder_eligible(task)
+                or key in self._content_holder_ranks or key in pending or key in moved_pending
+                or key in self._confirmed_dead or self._deferred(task)
+                or self._hard_cooling(task) or self._trial_cooling(task)
+                or not (self._unfinished_pause(task) or task.state.lower() == 'queueddl')):
+            return False
+        if dead.get(key, {}).get('added_on') == getattr(task, 'added_on', None) and dead[key].get('until', 0) > now:
+            return False
+        tracker = self._probe_sample('probed_seeders', task)
+        if (tracker.get('source') == 'tracker' and tracker.get('seeders') == 0
+                and self._get_seeder_count(task) == 0):
+            return False
+        guard = guards.get(key, {})
+        if (guard.get('added_on') == getattr(task, 'added_on', None)
+                and (guard.get('unresolved') or guard.get('side_blocked') or guard.get('receipt_errors')
+                     or guard.get('guard_paused') or guard.get('guard_pause_pending'))):
+            return False
+        if (self._enable_download_threshold and self._unfinished_pause(task)
+                and not self._probe_owned(task) and not self._add_stopped_candidate(task)
+                and not (tp_owners.get(key) == getattr(task, 'added_on', None) and key in tp_paused)):
+            return False
+        return True
+
     def _build_content_owners(self, tasks, completed_active_holders=None):
         self._local_content_owners.clear()
         self._local_season_owners.clear()
@@ -16012,31 +18479,14 @@ class QbOptimizerPlus(_PluginBase):
             dead = self._schedule_entries('recent_dead')
             guards = self._schedule_entries('file_upload_guard')
             pending = self._pending_hashes()
+            moved_pending = self._schedule_entries('moved_shells_pending')
             tp_paused = set(self._threshold_paused_hashes() or ()) if self._enable_download_threshold else set()
             tp_owners = ((self.get_data('threshold_paused_owners') or {}).get(self._current_downloader, {})
                          if self._enable_download_threshold else {})
             for key, task in tasks.items():
-                if (key not in self._content_auto or key in self._content_dup_unknown
-                        or key in self._protected_hashes or not self._content_holder_eligible(task)
-                        or key in self._content_holder_ranks or key in pending
-                        or key in self._confirmed_dead or self._deferred(task)
-                        or self._hard_cooling(task) or self._trial_cooling(task)
-                        or not (self._unfinished_pause(task) or task.state.lower() == 'queueddl')):
-                    continue
-                if dead.get(key, {}).get('added_on') == getattr(task, 'added_on', None) and dead[key].get('until', 0) > now:
-                    continue
-                tracker = self._probe_sample('probed_seeders', task)
-                if (tracker.get('source') == 'tracker' and tracker.get('seeders') == 0
-                        and self._get_seeder_count(task) == 0):
-                    continue
-                guard = guards.get(key, {})
-                if (guard.get('added_on') == getattr(task, 'added_on', None)
-                        and (guard.get('unresolved') or guard.get('side_blocked') or guard.get('receipt_errors')
-                             or guard.get('guard_paused') or guard.get('guard_pause_pending'))):
-                    continue
-                if (self._enable_download_threshold and self._unfinished_pause(task)
-                        and not self._probe_owned(task) and not self._add_stopped_candidate(task)
-                        and not (tp_owners.get(key) == getattr(task, 'added_on', None) and key in tp_paused)):
+                if not self._movie_queued_candidate_eligible(
+                        key, task, now=now, dead=dead, guards=guards, pending=pending,
+                        moved_pending=moved_pending, tp_paused=tp_paused, tp_owners=tp_owners):
                     continue
                 for ver in self._content_selected_keys.get(key, ()):
                     if isinstance(ver, tuple) and len(ver) == 5 and ver[0] == 'movie':
@@ -17391,15 +19841,38 @@ class QbOptimizerPlus(_PluginBase):
             if result is None:
                 query_failed = True
             elif single:
-                targets = result[0]
-                self._content_targets = {k: rows for k, rows in self._content_targets.items()
-                                         if k[1] not in refresh_ids}
-                self._content_targets.update({k: rows for k, rows in targets.items() if k[1] in refresh_ids})
+                updates, seen_dests_single = result
+                affected_dests = set(seen_dests_single)
+                for tmdb in refresh_ids:
+                    affected_dests.update(self._content_targets_by_tmdb.get(tmdb, ()))
+                stale_ids = set(refresh_ids)
+                for dest in affected_dests:
+                    stale_ids.update(self._content_targets_by_dest.get(dest, ()))
+                    self._evict_dest_exists_cache(dest)
+                merged_targets = {}
+                for k, rows in self._content_targets.items():
+                    if k[1] not in refresh_ids:
+                        remaining_rows = [pair for pair in rows if pair[0] not in affected_dests]
+                        if remaining_rows:
+                            merged_targets[k] = remaining_rows
+                for k, rows in updates.items():
+                    if k[1] in refresh_ids or k[1] in self._content_targets_ids:
+                        merged_targets.setdefault(k, []).extend(rows)
+                        stale_ids.add(k[1])
+                by_tmdb_s, by_dest_s = defaultdict(set), defaultdict(set)
+                for k, rows in merged_targets.items():
+                    for dest, _ in rows:
+                        by_tmdb_s[k[1]].add(dest)
+                        by_dest_s[dest].add(k[1])
+                self._content_targets = merged_targets
+                self._content_targets_by_tmdb = by_tmdb_s
+                self._content_targets_by_dest = by_dest_s
+                targets = merged_targets
                 ts_map = self.__dict__.setdefault('_content_target_ts', {})
-                seen_dests_single = set(result[1])
-                valid_pairs = {(d, o) for rows in self._content_targets.values() for d, o in rows}
+                valid_pairs = {(d, o) for rows in merged_targets.values() for d, o in rows}
+                valid_triples = {(d, o, k[1]) for k, rows in merged_targets.items() for d, o in rows}
                 for pair in list(ts_map):
-                    if pair[0] in seen_dests_single or pair not in valid_pairs:
+                    if pair[0] in affected_dests or pair not in valid_pairs:
                         ts_map.pop(pair, None)
                 for pair, row_ts in (getattr(self, '_last_transfer_target_ts', None) or {}).items():
                     if pair in valid_pairs and self._valid_epoch(row_ts):
@@ -17408,13 +19881,56 @@ class QbOptimizerPlus(_PluginBase):
                 for pair in list(imp_map):
                     if pair[1] in refresh_ids:
                         imp_map.pop(pair, None)
+                        continue
+                    kept = {e for e in imp_map[pair]
+                            if len(e) == 6 and e[5] not in affected_dests and (e[5], pair[0], pair[1]) in valid_triples}
+                    if kept:
+                        imp_map[pair] = kept
+                    else:
+                        imp_map.pop(pair, None)
                 for pair, seasons_set in (getattr(self, '_last_transfer_imported_seasons', None) or {}).items():
-                    if pair[1] in refresh_ids:
-                        imp_map[pair] = set(seasons_set)
-                stale_ids = set(refresh_ids)
-                for dest in result[1]:
-                    self._evict_dest_exists_cache(dest)
-                    stale_ids.update(self._content_targets_by_dest.get(dest, ()))
+                    if pair[1] in refresh_ids or pair[1] in self._content_targets_ids:
+                        filtered = {e for e in seasons_set if len(e) == 6 and (e[5], pair[0], pair[1]) in valid_triples}
+                        if filtered:
+                            if pair[1] in refresh_ids:
+                                imp_map[pair] = filtered
+                            else:
+                                imp_map.setdefault(pair, set()).update(filtered)
+                own_map = self.__dict__.setdefault('_content_own_targets', {})
+                for ok_pair in list(own_map):
+                    if ok_pair[1][1] in refresh_ids:
+                        own_map.pop(ok_pair, None)
+                        continue
+                    kept_o = {pair for pair in own_map[ok_pair] if pair[0] not in affected_dests}
+                    if kept_o:
+                        own_map[ok_pair] = kept_o
+                    else:
+                        own_map.pop(ok_pair, None)
+                for ok_pair, dests_set in (getattr(self, '_last_transfer_own_targets', None) or {}).items():
+                    if ok_pair[1][1] in refresh_ids or ok_pair[1][1] in self._content_targets_ids:
+                        if ok_pair[1][1] in refresh_ids:
+                            own_map[ok_pair] = set(dests_set)
+                        else:
+                            own_map.setdefault(ok_pair, set()).update(dests_set)
+                own_ev_map = self.__dict__.setdefault('_content_own_evidence', {})
+                for ev_pair in list(own_ev_map):
+                    if ev_pair[1] in refresh_ids:
+                        own_ev_map.pop(ev_pair, None)
+                        continue
+                    kept_ev = {item for item in own_ev_map[ev_pair] if item[0] not in affected_dests}
+                    if kept_ev:
+                        own_ev_map[ev_pair] = kept_ev
+                    else:
+                        own_ev_map.pop(ev_pair, None)
+                for ev_pair, items_set in (getattr(self, '_last_transfer_own_evidence', None) or {}).items():
+                    if ev_pair[1] in refresh_ids or ev_pair[1] in self._content_targets_ids:
+                        if ev_pair[1] in refresh_ids:
+                            own_ev_map[ev_pair] = set(items_set)
+                        else:
+                            own_ev_map.setdefault(ev_pair, set()).update(items_set)
+                if stale_ids or affected_dests:
+                    self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
+                self._evict_guard_extra_targets(stale_ids, affected_dests)
                 for other_key, other_versions in self._content_keys.items():
                     if other_key not in tasks and any(v[1] in stale_ids for v in other_versions):
                         self._content_dup_checked.pop(other_key, None)
@@ -19662,9 +22178,11 @@ class QbOptimizerPlus(_PluginBase):
                         continue
                     guard = self._evidence_cache[key]
                     if guard['media'] and guard['moved'] >= guard['media']:
-                        self._moved_shells[key] = torrent
+                        if not (guard.get('library_guard', set()) & guard['media']):
+                            self._moved_shells[key] = torrent
                         continue
-                    if guard['moved'] and not self._skip_moved_files_verified(downloader_obj, torrent, guard['moved'], fresh=True):
+                    if guard['moved'] and not self._skip_moved_files_verified(
+                            downloader_obj, torrent, guard['moved'], fresh=True, deadline=self._round_deadline):
                         if self._paused_files_evidence_invalid(key):
                             cur_files = self._files_cache.get(key, (None, ()))[1]
                             if self._has_selected_corrupted_progress(cur_files):
@@ -22923,7 +25441,12 @@ class QbOptimizerPlus(_PluginBase):
                  'candidate_type': media.type.value,
                  'source': torrent_info.get('source', 'error'), 'episode_pairs': torrent_info.get('episode_pairs', []),
                  'episodes': torrent_info.get('episodes') or list(getattr(meta, 'episode_list', None) or []),
-                 'seasons': list(getattr(meta, 'season_list', None) or []), 'submitted_at': time.time(), 'new_hash': None}
+                 'seasons': sorted(
+                     set(getattr(meta, 'season_list', None) or ())
+                     | {int(p[0]) for p in (torrent_info.get('episode_pairs') or ())
+                        if isinstance(p, (list, tuple)) and len(p) == 2
+                        and isinstance(p[0], int) and not isinstance(p[0], bool)}
+                 ), 'submitted_at': time.time(), 'new_hash': None}
         if zombie:
             entry.update(zombie_baseline=torrent_info['zombie_baseline'], history_stamp=torrent_info['history_stamp'],
                          media_id=self._media_fingerprint(media))
@@ -23795,7 +26318,10 @@ class QbOptimizerPlus(_PluginBase):
             season_pack = bool(not cand_episodes and re.search(
                 r'(?i)(?:\bcomplete\b|全\s*\d*\s*集|整季|全集|全季|season[\s._-]*pack)', title))
             if zombie and (target_seasons or target_episodes):
-                if (cand_seasons != target_seasons or not target_seasons
+                text_season_ok = not target_seasons or self._text_seasons_consistent(title, target_seasons)
+                single_missing_s = (not cand_seasons and len(target_seasons) == 1 and season_pack and text_season_ok)
+                if ((cand_seasons != target_seasons and not single_missing_s) or not target_seasons
+                        or not text_season_ok
                         or not season_pack and (len(target_seasons) != 1 or not cand_episodes
                                                 or not target_episodes <= cand_episodes)):
                     missing_season = cand_seasons and target_seasons and not target_seasons <= cand_seasons
@@ -23807,11 +26333,20 @@ class QbOptimizerPlus(_PluginBase):
                         zombie_audit['had_unparsed_season'] = True
                     continue
             elif requested:
-                season_pack = bool(orig_seasons and cand_seasons == orig_seasons and season_pack)
+                if orig_seasons and not self._text_seasons_consistent(title, orig_seasons):
+                    stats['season'] += 1
+                    continue
+                single_missing_s = (not cand_seasons and len(orig_seasons) == 1 and season_pack)
+                season_pack = bool(orig_seasons and (cand_seasons == orig_seasons or single_missing_s) and season_pack)
                 episodes_match = requested <= cand_episodes or season_pack
             else:
-                episodes_match = cand_episodes == orig_episodes
-            if not zombie and (orig_seasons or orig_episodes or requested) and (cand_seasons != orig_seasons or not episodes_match):
+                if orig_seasons and not self._text_seasons_consistent(title, orig_seasons):
+                    stats['season'] += 1
+                    continue
+                single_missing_s = (not cand_seasons and len(orig_seasons) == 1 and season_pack)
+                episodes_match = cand_episodes == orig_episodes or single_missing_s
+            if not zombie and (orig_seasons or orig_episodes or requested) and (
+                    (cand_seasons != orig_seasons and not single_missing_s) or not episodes_match):
                 stats['season'] += 1
                 continue
             cand_res = self._parse_resolution_rank(title)

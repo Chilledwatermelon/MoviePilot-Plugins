@@ -143,7 +143,17 @@ class ReplacementSeasonMismatchRecheckTests(GuardCase):
 
         class FakeDhOper:
             def get_by_hashes(self, hashes):
-                return {'243b92a8': Obj(download_hash='243b92a8', seasons='S01', tmdbid=99477)}
+                return {
+                    'old_h': Obj(download_hash='old_h', seasons='S01', tmdbid=99477),
+                    '243b92a8': Obj(download_hash='243b92a8', seasons='S01', tmdbid=99477),
+                }
+
+        self.files['old_h'] = [
+            self.file(f'old/Find.Me.in.Your.Memory.S01E{ep:02d}.2020.1080p.mkv',
+                      index=ep - 1, priority=1, size=1000)
+            for ep in range(1, 5)
+        ]
+        self.p._evidence_cache['old_h'] = {'blocked': False, 'moved': set(), 'media': {0, 1, 2, 3}}
 
         # Even with _enable_library_dup_guard=False, direct DownloadHistoryOper lookup unlocks it!
         self.p._enable_library_dup_guard = False
@@ -163,7 +173,8 @@ class ReplacementSeasonMismatchRecheckTests(GuardCase):
             'app.schemas.types': SimpleNamespace(MediaType=FakeMediaType),
             'app.db.downloadhistory_oper': SimpleNamespace(DownloadHistoryOper=FakeDhOper),
         }), patch.object(self.p, '_original_identity', return_value=fake_media), \
-                patch.object(self.p, '_same_media', return_value=True):
+                patch.object(self.p, '_same_media', return_value=True), \
+                patch.object(self.p, '_remaining_episodes', return_value=(False, {(1, ep) for ep in range(1, 5)})):
             # Subcase A: old is actively downloading -> stays blocked and sets rechecked_at
             old.state = 'downloading'
             self.p._recheck_replacement_blocked(self.downloader, [old, task, other_media])
@@ -211,6 +222,7 @@ class ReplacementSeasonMismatchRecheckTests(GuardCase):
         class FakeDhOper:
             def get_by_hashes(self, hashes):
                 return {
+                    'gone_old': Obj(download_hash='gone_old', seasons='S01', episodes='E01', tmdbid=99477),
                     'wrong_s02': Obj(download_hash='wrong_s02', seasons='S02', tmdbid=99477),
                     'bad_dir': Obj(download_hash='bad_dir', seasons='S01', tmdbid=99477),
                     'good_rb': Obj(download_hash='good_rb', seasons='S01', tmdbid=99477),
@@ -376,9 +388,11 @@ class SeasonAliasLookupTests(GuardCase):
 
         from datetime import datetime
         cur_date = datetime.fromtimestamp(self.clock.now - 600).strftime('%Y-%m-%d %H:%M:%S')
-        # Current session imported E01 as S01E01; other torrents already imported S01E02 & S01E03; E04 missing
+        # Current session imported S02E01 as S01E01 (zero offset); other torrents already imported S01E02 & S01E03; E04 missing
         self.library_file('Beyond.Time.S01E01.2160p.HDR.mkv', type='tv', tmdbid=244555,
-                          seasons='S01', episodes='E01', download_hash='16c0929d', date=cur_date)
+                          seasons='S01', episodes='E01', download_hash='16c0929d', date=cur_date,
+                          src='/media/downloads/Beyond.Time.S02/Beyond.Time.S02E01.2160p.HDR.mkv')
+        (self.library / 'Beyond.Time.S01E01.2160p.HDR.mkv').write_bytes(b'x' * 2000)
         self.library_file('Beyond.Time.S01E02.2160p.HDR.mkv', type='tv', tmdbid=244555,
                           seasons='S01', episodes='E02', download_hash='other1', date=cur_date)
         self.library_file('Beyond.Time.S01E03.2160p.HDR.mkv', type='tv', tmdbid=244555,
@@ -409,15 +423,20 @@ class SeasonAliasLookupTests(GuardCase):
         key = ('tv', 244556, '1080p', 'SDR', '', 2, 1)
 
         # Ambiguous: imported both S01 and S03 -> no alias
-        self.p._content_imported_seasons = {('ambig', 244556): {(1, self.clock.now - 100), (3, self.clock.now - 50)}}
+        self.p._content_imported_seasons = {
+            ('ambig', 244556): {
+                (2, 1, 1, 1, self.clock.now - 100, '/lib/s1.mkv'),
+                (2, 3, 2, 2, self.clock.now - 50, '/lib/s3.mkv'),
+            }
+        }
         self.assertEqual(self.p._aliased_tv_keys(task, key), (key,))
 
         # Pre-session old row (ts < cutoff) -> no alias
-        self.p._content_imported_seasons = {('ambig', 244556): {(1, self.clock.now - 86400)}}
+        self.p._content_imported_seasons = {('ambig', 244556): {(2, 1, 1, 1, self.clock.now - 86400, '/lib/s1.mkv')}}
         self.assertEqual(self.p._aliased_tv_keys(task, key), (key,))
 
-        # Unambiguous current-session single season S01 -> aliases S02 to S01
-        self.p._content_imported_seasons = {('ambig', 244556): {(1, self.clock.now - 100)}}
+        # Unambiguous current-session single season S01 with zero offset -> aliases S02 to S01
+        self.p._content_imported_seasons = {('ambig', 244556): {(2, 1, 1, 1, self.clock.now - 100, '/lib/s1.mkv')}}
         self.assertEqual(
             self.p._aliased_tv_keys(task, key),
             (key, ('tv', 244556, '1080p', 'SDR', '', 1, 1)),
