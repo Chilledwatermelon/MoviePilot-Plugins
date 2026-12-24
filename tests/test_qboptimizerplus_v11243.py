@@ -17,11 +17,11 @@ class V11243CodexClosureTests(_v11242._TvMockMixin, GuardCase):
     _setup_r10_wal_timeout_task = _v11242.V11242CodexRound10ClosureTests._setup_r10_wal_timeout_task
 
     def test_v11243_version_and_package_manifest(self):
-        self.assertEqual(self.p.plugin_version, '1.12.43')
+        self.assertTrue(tuple(map(int, self.p.plugin_version.split('.'))) >= (1, 12, 43))
         pkg = json.loads((ROOT / 'package.v2.json').read_text(encoding='utf-8'))
         plugin = pkg['QbOptimizerPlus']
-        self.assertEqual(plugin['version'], '1.12.43')
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.43')
+        self.assertEqual(plugin['version'], self.p.plugin_version)
+        self.assertIn('v1.12.43', plugin['history'])
         self.assertIn('v1.12.42', plugin['history'])
 
     def test_p0_1_p0_2_p0_3_season_range_size_upper_roman_and_platform_glued_never_delete_old(self):

@@ -3,11 +3,12 @@
         "name": "QB种子优化Plus",
         "description": "基于 leG09 的QB种子优化改进：做种数多重复核防误删、按关键字/分类/标签排除、排队种子探测做种数、按TMDB精确重新下载、下载阈值控制只恢复本插件暂停的种子",
         "labels": "下载管理,Qbittorrent",
-        "version": "1.12.43",
+        "version": "1.12.44",
         "icon": "Qbittorrent_A.png",
         "author": "Chilledwatermelon",
         "level": 1,
         "history": {
+            "v1.12.44": "修复大队列（500+ 种子）下主轮防重因 _parse_transfer_src_se 重复无缓存解析与巨型嵌套正则冷编译导致 _content_transfer_targets 超时、冷 FUSE 串行阻塞及最新 add_stopped 新种长期饿死在 unknown 的问题：引入纯解析组件级/路径级有界缓存与 ASCII 快路径、补全后处理循环 deadline 校验、独立 8 路并发冷 FUSE 预热（严守 fresh 轮内隔离与 fail-closed），并优先核验最新 add_stopped 新种与提速 B3 分块；拆分嵌套正则并消除 _MA_MOD_TAIL_PAT/size_rate_re 指数回溯（ReDoS），同步修复换种季号尾部容量单位、平台二级后缀/tv+DV 跨季漏检、4K 平台误判与 NFHD-Camdv/MAdve01/MAedrWEB/MAdvddv 降级 SDR 等边界。",
             "v1.12.43": "修复换种季号范围被小数容量/码率吞掉（如 S01-02.10GB/10Mbps）、全大写标题粘连中文罗马季集号（KNOTXXI季/集）与平台+技术标签连续粘连（2x02NFWEB-DL/02of12NFWEB-DL）漏检；修复平台前缀粘连 DV/HDR（NFDVWEB-DL/AMZNHDRWEB-DL）降级 SDR 及未全消费分辨率/像素尺寸串（2160pNF/3840x2160NF）丢失导致的跨分辨率误跳集；修复本会话 RUNNING 回执、跨哈希缺失/零字节目标 FAILED/RUNNING 回执及结构损坏回执清单（[null]/字符串）绕过 WAL 保护的问题。",
             "v1.12.42": "修复换种目录/文件名多形态季号（标题粘连/范围/空格/中文）与 EP 季号一致性校验，冻结记录持久化原季集并补齐集覆盖与截止校验；修复完成态及活跃任务上传保护复核（独立查库/FUSE 预算与受限重试、持久化 library_skipped、强回执失败防 24h 误跳过）；季号别名引入源→目标集号偏移校验与依据实盘核验；电影同分辨率防重改向上匹配画质且隔离前置清理/完成态发布，并修复快轮硬 TTL、动态候选资格与搜索单季缺 Sxx 放行。",
             "v1.12.41": "换种核验支持单季候选缺 Sxx 转逐文件核对，并每 6 小时自动重核 season_mismatch 冻结；上传保护复核覆盖所有未完成且有未确认文件的暂停任务并放开工单/换种任务的在库强回执核销；防重与上传保护同步识别同种子实际入库季号（如 S02 实际入库为 S01）；整季包正则支持 EP01 命名；40 分钟正缓存改为每轮平滑重查最旧 100 条避免集中过期尖峰；新增可选开关「电影同分辨率合并画质防重」（4K/1080p 各留最佳一版，优先 DV > HDR > SDR）。",

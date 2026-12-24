@@ -19,6 +19,7 @@ from copy import copy, deepcopy
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Tuple, Dict, Any, Optional
@@ -51,9 +52,19 @@ _SPOOL_STATE_LOCK = threading.RLock()
 _CONTENT_LOCK = threading.RLock()
 _SEARCH_LOCK = threading.Lock()
 _TRACKER_RPC_SEM = threading.BoundedSemaphore(2)
+_FUSE_PREWARM_SEM = threading.BoundedSemaphore(8)
+_REAL_MONOTONIC = time.monotonic
+_REAL_OS_ISFILE = os.path.isfile
 _TRANSFER_COLUMN_TYPES = {}
 _TRANSFER_COLUMN_LOCK = threading.Lock()
 _UNSET = object()
+
+
+@lru_cache(maxsize=4096)
+def _normalize_pack_name_non_ascii(name: str) -> str:
+    text = unicodedata.normalize('NFKC', name)
+    return ''.join('-' if unicodedata.category(c) == 'Pd' or c == '−' else
+                   '~' if c in '〜～∼⁓' else 'x' if c in '×✕✖⨉⨯' else c for c in text)
 
 
 class _PathIndex(Set):
@@ -120,7 +131,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.43"
+    plugin_version = "1.12.44"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -7422,43 +7433,100 @@ class QbOptimizerPlus(_PluginBase):
         'bytes', 'kbs', 'mbs', 'gbs', 'tbs',
         'dts', 'avs', 'ps', 'ios', 'macos', 'tvos', 'ipados', 'watchos', 'os', 'vs', 'es', 'eos',
     })
-    _KNOWN_PLATFORM_PAT = (
-        r'(?:nf|netflix|amzn|amazon|dsnp|disney|atvp|apple|hmax|max|hbo|hulu|pcok|peacock|'
-        r'pmtp|paramount|stan|crav|bili|bilibili|iq|iqiyi|viki|viu|kktv|tving|wavve|abema|'
-        r'funi|hidive|mubi|sho|starz|amc|bbc|tvb|itvx|mytv|friday|hami|linetv|youku|wetv|tx|mgtv|'
-        r'nhk|wowow|dmm|unext|fod|tver|cr|yt)'
+    _KNOWN_PLATFORM_LONG_PAT = (
+        r'(?:netflix|amzn|amazon|dsnp|disney|atvp|apple|itunes|hmax|max|hbo|hulu|pcok|peacock|'
+        r'pmtp|paramount|stan|crav|bili|bilibili|iqiyi|viki|viu|kktv|tving|wavve|abema|'
+        r'funi|hidive|mubi|sho|starz|amc|bbc|tvb|itvx|mytv|friday|hami|linetv|youku|wetv|mgtv|'
+        r'nhk|wowow|dmm|unext|fod|tver)'
     )
+    _KNOWN_PLATFORM_BASE_PAT = (
+        r'(?:' + _KNOWN_PLATFORM_LONG_PAT + r'|nf|iq|tx|cr|yt(?!es?(?![a-z])))'
+    )
+    _KNOWN_PLATFORM_SHORT_PAT = (
+        r'(?:nf|iq|tx|cr|yt(?!es?(?![a-z]))|'
+        r'ma(?=$|[^a-zA-Z0-9]|[0-9]|(?i:web|blu|bd|br[ ._-]?rip|dvd|tv[ ._-]?rip|[ufq]?hd|sd(?:h|tv)?|remux|hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
+        r'dv(?!d)(?=$|[^a-zA-Z]|(?-i:[A-Z])|p\d|web|hevc|hdr)|hdr|hlg|edr|dovi|dolby|sdr|atmos|true[ ._-]?hd|dts|dd|digital|aac|(?:e[ ._-]?)?ac[ ._-]?3|flac|lpcm|pcm|opus|mp[23]|'
+        r'dual|multi|audio|(?:hard|soft|[emhc])?subs?|forced|imax|hybrid|complete|full|pack|repack|proper|dub|raw|big[ ._-]?5|'
+        r'hindi|english|chinese|japanese|korean|french|german|spanish|italian|russian|dutch|thai|'
+        r'(?:sc|tc|gb|srt|ass|ssa|sup|vtt|idx|chs|cht|chi|jpn|eng|hin|kor|fre|fra|ger|deu|spa|ita|rus|tha|vie|ara|por|ind|dut|pol|swe|tur|tam|tel|mal|ben|ukr|heb|per|fas|fin|nor|dan|cze|ces|hun|gre|ell|rum|ron|zho|yue|cmn)+'
+        r'(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|dv|hdr|web|hevc|pack|digital)|'
+        r'(?:v|ver|rev)\d|e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*\d)))'
+    )
+    _KNOWN_PLATFORM_PAT = r'(?:' + _KNOWN_PLATFORM_LONG_PAT + r'|' + _KNOWN_PLATFORM_SHORT_PAT + r')'
     _GLUED_AFTER_CH_NUM_PAT = (
-        r'(?!(?i:\.\d+[ ._-]?[km]bps|[ ._-]?[km]bps|0\d*(?:\.\d+)?[ ._-]?[km]bps|(?:fps|hz|bit|gib|mib|tb|gb|mb)(?=$|[^a-zA-Z0-9])))'
+        r'(?!(?i:\.\d+[ ._-]?(?:[km]bps|[gmkt]i?b)|[ ._-]?(?:[km]bps|[gmkt]i?b)|'
+        r'(?<!\.[01])0\d*(?:\.\d+)?[ ._-]?(?:[km]bps|[gmkt]i?b)|(?:fps|hz|bit)(?=$|[^a-zA-Z0-9])))'
         r'(?=$|[^0-9]|(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
         r'[248]k|3d|(?:8|10|12|16|24)[ ._-]?bit|'
         r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|'
-        r'[1-9]\d*(?:\.\d+)?[ ._-]?[km]bps|'
-        r'[2-9][ ._-]?audios?|' + _PIXEL_DIM_GENERAL_PAT + r')'
+        r'(?:[1-9]\d*(?:\.\d+)?|0\.\d+)[ ._-]?(?:[km]bps|[gmkt]i?b)|'
+        r'[2-9][ ._-]?audios?|(?:19|20)\d{2}(?![0-9])|' + _PIXEL_DIM_GENERAL_PAT + r')'
+    )
+    _LANG_FULL_PAT = (
+        r'cantonese|indonesian|portuguese|vietnamese|ukrainian|malayalam|hungarian|norwegian|'
+        r'japanese|mandarin|romanian|chinese|english|spanish|italian|russian|bengali|persian|'
+        r'finnish|swedish|turkish|french|german|korean|arabic|polish|hebrew|telugu|danish|'
+        r'hindi(?!gital|vx|rector|sc\d*)|dutch|tamil|czech|greek|thai(?!tunes|max|nternal|q(?:iyi)?|tvx)'
+    )
+    _LANG_ISO3_CORE_PAT = (
+        r'chs|cht|chi|jpn|eng|hin|kor|fre|fra|ger|deu|spa|esp|ita|rus|tha|vie|'
+        r'ara|por|ind|dut|nld|pol|swe|tur|tam|tel|mal|ben|ukr|heb|per|fas|fin|nor|dan|cze|ces|hun|gre|ell|rum|ron|zho|yue|cmn'
+    )
+    _LANG_CORE5_PAT = r'(?:(?!english|chinese)(?:chs|cht|chi|jpn|eng))'
+    _EP_REF_PAT = r'e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*\d'
+    _SUB_EXT_CORE_PAT = r'(?:srt|ass|ssa|sup|vtt|idx)'
+    _LANG_ISO3_NEXT_PAT = (
+        r'(?i:web|blu|bd|br[ ._-]?rip|dvd|tv[ ._-]?rip|[ufq]?hd|sd(?:h|tv)?|remux|hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
+        r'dv|hdr|dovi|dolby|hlg|edr|sdr|aac|(?:e[ ._-]?)?ac[ ._-]?3|atmos|true[ ._-]?hd|dts|dd|digital(?:[ ._-]?plus)?|flac|lpcm|pcm|opus|mp[23]|'
+        r'imax|hybrid|repack|proper|complete|full|final|end|fin|real|rerip|limited|uncut|extended|unrated|directors?|theatrical|internal|remastered|restored|forced|'
+        r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
+        r'dual|multi|audio|(?:hard|soft|[emhc])?subs?|dub|raw|big[ ._-]?5|sc|tc|gb|'
+        r'tv(?=dv|hdr|hlg|edr|dovi|dolby)|'
+        r'(?:v|ver|rev)\d|' + _EP_REF_PAT + r'|'
+        + _KNOWN_PLATFORM_PAT + r'|' + _LANG_FULL_PAT + r'|' + _LANG_CORE5_PAT + r')'
+    )
+    _LANG_ISO3_PAT = (
+        r'(?:(?!' + _LANG_FULL_PAT + r')(?:' + _LANG_ISO3_CORE_PAT + r'|' + _SUB_EXT_CORE_PAT + r'))+'
+        r'(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z])|' + _LANG_ISO3_NEXT_PAT + r')'
+    )
+    _LANG_ISO3_STRICT_SPLIT_PAT = (
+        r'(?:' + _LANG_ISO3_CORE_PAT + r')(?=' + _LANG_FULL_PAT
+        + r'|(?:(?!' + _LANG_FULL_PAT + r')(?:' + _LANG_ISO3_CORE_PAT + r'|' + _SUB_EXT_CORE_PAT + r'))+'
+        r'(?=$|[^a-zA-Z0-9]|[0-9]|' + _LANG_ISO3_NEXT_PAT + r'))'
     )
     _CH_NEXT_COMMON_PAT = (
-        r'aac|(?:e[ ._-]?)?ac[ ._-]?3|atmos|true[ ._-]?hd|dts|dd(?:\+|p|[ ._-]?plus)?|flac|lpcm|pcm|opus|mp[23]|'
+        r'aac|(?:e[ ._-]?)?ac[ ._-]?3|atmos|true[ ._-]?hd|dts|dd(?:\+|p|[ ._-]?plus)?|digital(?:[ ._-]?plus)?|flac|lpcm|pcm|opus|mp[23]|'
         r'hdr|dovi|dolby|dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
-        r'web|blu|bd|dvd|tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
-        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hd|imax|hybrid|repack|proper|complete|full|end|fin|final|real|rerip|limited|uncut|extended|unrated|'
-        r'directors?|theatrical|internal|remastered|restored|'
+        r'web|blu|bd|br[ ._-]?rip|dvd|tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
+        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hd|imax|hybrid|repack|proper|complete|full|' + _LANG_FULL_PAT + r'|final|end|fin|real|rerip|limited|uncut|extended|unrated|'
+        r'directors?|theatrical|internal|remastered|restored|forced|'
         r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
-        r'dual|multi|audio|subs?|dub|raw|chs|cht|chi|big[ ._-]?5|jpn|eng|v\d|'
+        r'dual|multi|audio|(?:hard|soft|[emhc])?subs?|dub|raw|big[ ._-]?5|'
+        r'tv(?=dv|hdr|hlg|edr|dovi|dolby)|'
+        + _LANG_ISO3_PAT + r'|' + _LANG_CORE5_PAT + r'|(?:v|ver|rev)\d|' + _EP_REF_PAT + r'|'
         + _KNOWN_PLATFORM_PAT
     )
-    _SD_CONTROLLED_PAT = r'sd(?=$|[^a-zA-Z]|(?i:' + _CH_NEXT_COMMON_PAT + r'))'
+    _SD_CONTROLLED_PAT = r'sd(?:h|tv)?(?=(?i:(?:sd(?:h|tv)?){0,2}(?:(?:sc|tc|gb)+)?)(?:$|[^a-zA-Z]|(?i:' + _CH_NEXT_COMMON_PAT + r')))'
     _SHORT_SUB_TAIL_PAT = (
-        r'(?:sc|tc|gb)+(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|'
-        r'(?i:(?:v|ver|rev)\d|ep?\d|' + _CH_NEXT_COMMON_PAT + r'|' + _SD_CONTROLLED_PAT + r'))'
+        r'(?:sc|tc|gb)+(?=(?i:(?:sd(?:h|tv)?){0,2})(?i:(?:sc|tc|gb)+)?'
+        r'(?:$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|'
+        r'(?i:' + _CH_NEXT_COMMON_PAT + r')))'
+    )
+    _FILE_SIZE_TAIL_PAT = (
+        r'(?:[1-9]\d*(?:\.\d+)?|0\.\d+)[ ._-]?(?:[gmkt]i?b)'
+        r'(?=(?i:(?:sc|tc|gb)+)?(?i:(?:sd(?:h|tv)?){0,2})(?i:(?:sc|tc|gb)+)?'
+        r'(?:$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z])|'
+        r'(?i:' + _CH_NEXT_COMMON_PAT + r')))'
     )
     _3D_NEXT_PAT = (
-        r'(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|'
-        r'(?i:(?:v|ver|rev)\d|ep?\d|' + _SHORT_SUB_TAIL_PAT + r'|'
-        + _CH_NEXT_COMMON_PAT + r'|' + _SD_CONTROLLED_PAT + r'))'
+        r'(?=(?i:(?:sc|tc|gb)+)?(?i:(?:sd(?:h|tv)?){0,2})(?i:(?:sc|tc|gb)+)?'
+        r'(?:$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z]))|'
+        r'(?i:' + _CH_NEXT_COMMON_PAT + r')))'
     )
     _CH_UNIT_PAT = (
         r'ch(?:'
-        r'(?=(?i:' + _CH_NEXT_COMMON_PAT + r'|' + _SD_CONTROLLED_PAT + r'|' + _SHORT_SUB_TAIL_PAT + r'))|'
+        r'(?=(?i:(?:(?:sc|tc|gb)+(?:sd(?:h|tv)?){0,2}(?:(?:sc|tc|gb)+)?|(?:sd(?:h|tv)?){1,2}(?:(?:sc|tc|gb)+)?)(?:$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z])))|'
+        r'(?:(?:sc|tc|gb)+)?(?:sd(?:h|tv)?){0,2}(?:(?:sc|tc|gb)+)?(?:' + _CH_NEXT_COMMON_PAT + r')))|'
         r'(?!(?:s|t|i)(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z][a-z])))(?=$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z]))'
         r')'
     )
@@ -7469,83 +7537,33 @@ class QbOptimizerPlus(_PluginBase):
     _AUDIO_CODEC_WITH_CH_PAT = (
         r'(?:(?:dolby[ ._-]?)?(?:atmos|true[ ._-]?hd|digital(?:[ ._-]?plus)?)|dts(?:[ ._-]?(?:hd(?!r)(?:[ ._-]?(?:ma|hr))?|x))?|'
         r'dd(?:\+|p|[ ._-]?plus)|(?:e[ ._-]?)?ac[ ._-]?3|aac|flac|lpcm|pcm|opus|mp[23])(?:[ ._-]*' + _AUDIO_CH_PAT + r')?|'
-        r'dd(?:[ ._-]*' + _AUDIO_CH_PAT + r'|(?=$|[^a-zA-Z0-9]|(?i:[1-9]\d*(?:\.\d+)?[ ._-]?[km]bps)))|'
+        r'dd(?:[ ._-]*' + _AUDIO_CH_PAT + r'|(?=$|[^a-zA-Z0-9]|(?i:(?:[1-9]\d*(?:\.\d+)?|0\.\d+)[ ._-]?[km]bps|' + _FILE_SIZE_TAIL_PAT
+        + r'|(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|'
+        r'(?:8|10|12|16|24)[ ._-]?bit|(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|'
+        r'[2-9][ ._-]?audios?|' + _PIXEL_DIM_GENERAL_PAT + r'|(?:19|20)\d{2}(?![0-9])|'
+        r'(?:3d(?:(?:sc|tc|gb)+)?(?:sd(?:h|tv)?){0,2}(?:(?:sc|tc|gb)+)?|(?:sc|tc|gb)+(?:sd(?:h|tv)?){0,2}(?:(?:sc|tc|gb)+)?|(?:sd(?:h|tv)?){1,2}(?:(?:sc|tc|gb)+)?)(?:$|[^a-zA-Z0-9]|[0-9]|(?-i:[A-Z](?![a-z])))|'
+        r'(?:3d)?(?:(?:sc|tc|gb)+)?(?:sd(?:h|tv)?){0,2}(?:(?:sc|tc|gb)+)?(?:' + _CH_NEXT_COMMON_PAT + r'))))|'
         r'(?:(?:[12567]\.[01]|20|21|51|61|71|[1-8])[ ._-]?' + _CH_UNIT_PAT
         + r'|[12567]\.[01]' + _GLUED_AFTER_CH_NUM_PAT + r')'
     )
     _CORE_TECH_NEXT_PAT = (
-        r'web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:[ ._-]?(?:rip|remux))?|dvd(?:[ ._-]?(?:rip|remux))?|'
+        r'web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:[ ._-]?(?:rip|remux))?|br[ ._-]?rip|dvd(?:[ ._-]?(?:rip|remux))?|'
         r'tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|'
-        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hd|sd|'
+        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hd|' + _SD_CONTROLLED_PAT + r'|'
         r'hdr(?:10(?:\+|[ ._-]?plus)?)?|dovi|dolby(?:[ ._-]?(?:vision|atmos|digital(?:[ ._-]?plus)?|true[ ._-]?hd))?|'
         r'dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
         r'hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
         + _AUDIO_CODEC_WITH_CH_PAT + r'|'
-        r'complete|full|end|fin|final|repack\d*|proper\d*|real|rerip|internal|limited|'
-        r'uncut|extended|unrated|directors?|theatrical|imax|hybrid|remastered|restored|'
+        r'complete|full|' + _LANG_FULL_PAT + r'|final|end|fin|repack\d*|proper\d*|real|rerip|internal|limited|'
+        r'uncut|extended|unrated|directors?|theatrical|imax|hybrid|remastered|restored|forced|'
         r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
-        r'(?:multi|dual|[2-9])[ ._-]?audios?|multi|dual|audios?|subs?|dub|raw|'
-        r'chs|cht|big[ ._-]?5|jpn|eng|chi'
-    )
-    _TECH_AFTER_PLATFORM_PAT = (
-        r'(?i:\x01tech|(?:v|ver|rev)\d{1,2}(?![0-9])|e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*\d|'
-        + _SHORT_SUB_TAIL_PAT + r'|'
-        r'web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:[ ._-]?(?:rip|remux))?|dvd(?:[ ._-]?(?:rip|remux))?|tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|'
-        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|3d' + _3D_NEXT_PAT + r'|' + _PIXEL_DIM_GENERAL_PAT + r'|'
-        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|\d+(?:\.\d+)?[ ._-]?[km]bps|'
-        r'(?:19|20)\d{2}(?![0-9])|'
-        r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hdr(?:10(?:\+|[ ._-]?plus)?)?|dovi|dolby(?:[ ._-]?(?:vision|atmos|digital(?:[ ._-]?plus)?|true[ ._-]?hd))?|'
-        r'dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
-        r'hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|(?:8|10|12|16|24)[ ._-]?bit|'
-        r'(?:' + _AUDIO_CODEC_WITH_CH_PAT + r')|'
-        r'(?:hd|sd|complete|full|end|fin|final|repack\d*|proper\d*|real|rerip|internal|limited|'
-        r'uncut|extended|unrated|directors?|theatrical|imax|hybrid|remastered|restored|'
-        r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
-        r'(?:multi|dual|[2-9])[ ._-]?audios?|multi|dual|audios?|subs?|dub|raw|chs|cht|big[ ._-]?5|jpn|eng|chi)'
-        r'(?=$|[^a-zA-Z0-9]|(?-i:[A-Z])|[0-9]|(?i:' + _CORE_TECH_NEXT_PAT + r')))'
-    )
-    _PLATFORM_RELEASE_PAT = (
-        r'(?:' + _KNOWN_PLATFORM_PAT + r'(?=$|[^a-zA-Z0-9]|' + _TECH_AFTER_PLATFORM_PAT + r')|'
-        r'(?-i:[A-Z]{2,8})(?=(?:[ ._-]+)?' + _TECH_AFTER_PLATFORM_PAT + r'))'
+        r'(?:multi|dual|[2-9])[ ._-]?audios?|multi|dual|audios?|(?:hard|soft|[emhc])?subs?|dub|raw|'
+        r'big[ ._-]?5|' + _LANG_ISO3_PAT + r'|' + _LANG_CORE5_PAT + r'|'
+        r'tv(?=(?i:dv(?!d)|hdr(?!ip)|hlg|edr|dovi|dolby))'
     )
     _CN_ROMAN_SINGLE_EXCLUSIONS = frozenset({
         'tv', 'mv', 'pv', 'av', 'ov', 'dl', 'bl', 'gl', 'ai', 'ex', 'fx', 'mx', 'tx',
     })
-    _MEDIA_TAIL_NEXT_PAT = (
-        r'(?=$|[^a-zA-Z0-9]|(?i:\x01tech|(?:v|ver|rev)\d|ep?\d|'
-        + _SHORT_SUB_TAIL_PAT + r'|'
-        + _CORE_TECH_NEXT_PAT + r'|'
-        + _PLATFORM_RELEASE_PAT + r'|'
-        r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|3d' + _3D_NEXT_PAT + r'|(?:8|10|12|16|24)[ ._-]?bit|'
-        + _PIXEL_DIM_GENERAL_PAT + r'|'
-        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])?|\d+(?:\.\d+)?[ ._-]?[km]bps|(?:19|20)\d{2}))'
-    )
-    _MEDIA_TAG_WORD_PAT = (
-        r'(?i:(?:e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*(?:\d|' + _ROMAN_RANGE_PAT + r'(?![a-zA-Z0-9]))|'
-        r'(?:v|ver|rev)\d{1,2}(?![0-9])|'
-        r'(?:19|20)\d{2}(?![0-9])|'
-        + _PLATFORM_RELEASE_PAT + r'|'
-        r'(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k|3d|'
-        + _PIXEL_DIM_GENERAL_PAT + r'|'
-        r'(?:8|10|12|16|24)[ ._-]?bit|'
-        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|\d+(?:\.\d+)?[ ._-]?[km]bps|'
-        + _CORE_TECH_NEXT_PAT + r'|sc|tc|gb)'
-        + _MEDIA_TAIL_NEXT_PAT + r'))'
-    )
-    _GLUED_TECH_START_PAT = (
-        r'(?=(?i:(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
-        + _PIXEL_DIM_GENERAL_PAT + r'|[248]k|3d|(?:8|10|12|16|24)[ ._-]?bit)' + _MEDIA_TAIL_NEXT_PAT
-        + r'|(?:19|20)\d{2}(?![0-9])))'
-    )
-    _SEASON_NUM_END_PAT = r'(?:(?![0-9])|' + _GLUED_TECH_START_PAT + r')'
-    _GLUED_SEASON_TAIL_PAT = (
-        r'(?:(?=$|[^a-zA-Z0-9])|(?=' + _MEDIA_TAG_WORD_PAT + r'))'
-    )
-    _ROMAN_SEASON_TAIL_PAT = (
-        r'(?=$|[^A-Za-z0-9]|[0-9]|'
-        r'(?-i:(?<=[IVXLC])(?=[A-Z][a-z]))|'
-        + _MEDIA_TAG_WORD_PAT + r')'
-    )
     _GLUED_EP_UPPER_EXCLUSIONS = frozenset({
         'the', 'one', 'movie', 'anime', 'serie', 'time', 'file', 'line', 'mode', 'zone',
         'code', 'type', 'core', 'live', 'love', 'life', 'game', 'home', 'name', 'note',
@@ -7556,16 +7574,6 @@ class QbOptimizerPlus(_PluginBase):
         'volume', 'sample', 'finale', 'remake', 'update', 'encode', 'deluxe',
         'deep', 'keep', 'step', 'sleep', 'prep',
     })
-    _SEASON_RANGE_STEP_RE = re.compile(
-        r'(?i)^(?:'
-        r'[\s._\-:\)\]\}\}】」』>]*(?P<sep_w>(?<![a-z])(?:to|thru|through|and)(?:(?![a-z])|(?=\d|seasons?|series|s[\s._\-:#\(\[\{【「『<]*\d)))|'
-        r'[\s._\)\]\}\}】」』>]*(?P<sep_s>[-~～—–至到&+,、;；和与])'
-        r')'
-        r'[\s._\-:#\(\[\{【「『<]*'
-        r'(?:(?P<kw>seasons?|series)[\s._\-:#\(\[\{【「『<]*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|'
-        r'(?P<kw_s>s)[\s._\-:#\(\[\{【「『<]*(?:(?:(?<![a-z])no|(?-i:No))\.?[\s._\-:#\(\[\{【「『<]*)?)?'
-        r'(?:(?P<num_glued>\d{1,2})' + _GLUED_TECH_START_PAT + r'|(?P<num>\d{1,4})(?![0-9])|(?P<roman>' + _ROMAN_RANGE_PAT + r')' + _ROMAN_SEASON_TAIL_PAT + r')'
-    )
     _SEASON_RANGE_TRAILING_BAD_RE = re.compile(
         r'(?i)^(?:'
         r'[\s._\-:\)\]\}\}】」』>]*(?:(?<![a-z])(?:to|thru|through|and)(?:(?![a-z])|(?=\d|seasons?|series|s[\s._\-:#\(\[\{【「『<]*\d)))|'
@@ -7575,6 +7583,345 @@ class QbOptimizerPlus(_PluginBase):
         r'(?:(?:seasons?|series)(?![a-z])|[零〇一二两兩三四五六七八九十百千]|'
         + _EN_CARDINAL_PAT + r'(?![a-z0-9]))'
     )
+
+    @classmethod
+    def _get_media_tail_helpers(cls):
+        helpers = getattr(cls, '_MEDIA_TAIL_HELPERS', None)
+        if helpers is not None:
+            return helpers
+        core_tech_next_re = re.compile(r'(?i)' + cls._CORE_TECH_NEXT_PAT)
+        known_platform_re = re.compile(r'(?i)' + cls._KNOWN_PLATFORM_PAT)
+        short_sub_tail_re = re.compile(r'(?i)' + cls._SHORT_SUB_TAIL_PAT)
+        # 平台词后的紧跟技术标记：拆分为自定界组与需边界词组，彻底避免嵌套宏展开。
+        tap_self_re = re.compile(
+            r'(?i)(?:\x01tech|(?:v|ver|rev)\d{1,2}(?![0-9])|' + cls._EP_REF_PAT + r'|'
+            + cls._SHORT_SUB_TAIL_PAT + r'|' + cls._LANG_ISO3_PAT + r'|'
+            r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|'
+            r'3d' + cls._3D_NEXT_PAT + r'|' + cls._PIXEL_DIM_GENERAL_PAT + r'|'
+            r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|'
+            r'\d+(?:\.\d+)?[ ._-]?[km]bps|' + cls._FILE_SIZE_TAIL_PAT + r'|'
+            r'(?:19|20)\d{2}(?![0-9])|(?:8|10|12|16|24)[ ._-]?bit|'
+            + cls._AUDIO_CODEC_WITH_CH_PAT + r')'
+        )
+        tap_word_re = re.compile(
+            r'(?i)(?:web(?:[ ._-]?(?:dl|rip))?|blu(?:[ ._-]?ray)?|bd(?:[ ._-]?(?:rip|remux))?|br[ ._-]?rip|'
+            r'dvd(?:[ ._-]?(?:rip|remux))?|tv[ ._-]?rip|hd[ ._-]?(?:tv|rip|cam|ts)|remux|'
+            r'[ufq]hd(?:[ ._-]?(?:rip|tv))?|hdr(?:10(?:\+|[ ._-]?plus)?)?|dovi|'
+            r'dolby(?:[ ._-]?(?:vision|atmos|digital(?:[ ._-]?plus)?|true[ ._-]?hd))?|'
+            r'dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx)))|hlg|edr|sdr\d*|'
+            r'hevc|avc|av1|avs[23]|vc[ ._-]?1|mpeg[ ._-]?[24]|xvid|divx|[hx][ ._-]?26[45]|'
+            r'hd|sd(?:h|tv)?|complete|full|' + cls._LANG_FULL_PAT + r'|final|end|fin|'
+            r'repack\d*|proper\d*|real|rerip|internal|limited|uncut|extended|unrated|'
+            r'directors?|theatrical|imax|hybrid|remastered|restored|forced|'
+            r'pack|batch|boxset|collection|specials?|part\d*|pt\d*|cd\d*|disc\d*|vol(?:ume)?\d*|'
+            r'(?:multi|dual|[2-9])[ ._-]?audios?|multi|dual|audios?|(?:hard|soft|[emhc])?subs?|dub|raw|'
+            r'big[ ._-]?5|' + cls._LANG_CORE5_PAT + r'|'
+            r'tv(?=(?i:dv(?!d)|hdr(?!ip)|hlg|edr|dovi|dolby)))'
+        )
+        tap_tail_extra_re = re.compile(
+            r'(?i)(?:(?:v|ver|rev)\d|p(?:rofile)?\d|' + cls._EP_REF_PAT + r'|'
+            + cls._SHORT_SUB_TAIL_PAT + r'|tv(?=(?i:dv(?!d)|hdr(?!ip)|hlg|edr|dovi|dolby)))'
+        )
+        plat_base_end_re = re.compile(r'(?i)(?:' + cls._KNOWN_PLATFORM_BASE_PAT + r'|ma)(?=$|[^a-zA-Z0-9])')
+        plat_long_re = re.compile(r'(?i)' + cls._KNOWN_PLATFORM_LONG_PAT)
+        plat_short_re = re.compile(r'(?i)(?:nf|iq|tx|cr|yt(?!es?(?![a-z])))')
+        plat_ma_re = re.compile(
+            r'(?i)ma(?!(?i:dv(?![^a-z]|p(?:rofile)?\d|web|blu|bd|br|dvd|remux|hevc|avc|av1|[hx]26|uhd|fhd|qhd|hd|sd|hdr|hlg|edr|dovi|dolby|sdr|atmos|true|dts|dd|digital|aac|ac3|eac3|flac|opus|pcm|lpcm|dual|multi|audio|sub|forced|imax|hybrid|complete|full|pack|repack|proper|dub|raw|big5|sc|tc|gb)))'
+        )
+        plat_base_res = (plat_long_re, plat_short_re, plat_ma_re)
+        plat_upper_re = re.compile(r'(?!MA(?![A-Z]))[A-Z]{2,8}')
+        plat_sep_re = re.compile(r'[ ._-]+')
+        tail_next_simple_re = re.compile(
+            r'(?i)(?:\x01tech|(?:v|ver|rev)\d|' + cls._EP_REF_PAT + r'|'
+            + cls._SHORT_SUB_TAIL_PAT + r'|'
+            r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k(?!id(?:s|z|do)?(?![a-z]))|'
+            r'3d' + cls._3D_NEXT_PAT + r'|(?:8|10|12|16|24)[ ._-]?bit|'
+            + cls._PIXEL_DIM_GENERAL_PAT + r'|'
+            r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])?|'
+            r'\d+(?:\.\d+)?[ ._-]?[km]bps|' + cls._FILE_SIZE_TAIL_PAT + r'|(?:19|20)\d{2})'
+        )
+        tag_direct_re = re.compile(
+            r'(?i)(?:e(?:p(?:s|isodes?)?)?[\s._\-:#\(\[\{【「『<]*(?:\d|' + cls._ROMAN_RANGE_PAT + r'(?![a-zA-Z0-9]))|'
+            r'(?:v|ver|rev)\d{1,2}(?![0-9])|(?:19|20)\d{2}(?![0-9]))'
+        )
+        tag_num_head_re = re.compile(
+            r'(?i)(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+            + cls._PIXEL_DIM_GENERAL_PAT + r'|(?:8|10|12|16|24)[ ._-]?bit|'
+            r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)[ ._-]?(?:fps|hz|[pi])|'
+            r'\d+(?:\.\d+)?[ ._-]?[km]bps|' + cls._FILE_SIZE_TAIL_PAT + r'|[248]k|3d|sc|tc|gb)'
+        )
+        glued_tech_year_re = re.compile(r'(?:19|20)\d{2}(?![0-9])')
+        glued_tech_head_re = re.compile(
+            r'(?i)(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+            + cls._PIXEL_DIM_GENERAL_PAT + r'|[248]k|3d|(?:8|10|12|16|24)[ ._-]?bit)'
+        )
+        dv_bad_next_re = re.compile(r'(?i)d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx))')
+        season_range_prefix_re = re.compile(
+            r'(?i)^(?:'
+            r'[\s._\-:\)\]\}\}】」』>]*(?P<sep_w>(?<![a-z])(?:to|thru|through|and)(?:(?![a-z])|(?=\d|seasons?|series|s[\s._\-:#\(\[\{【「『<]*\d)))|'
+            r'[\s._\)\]\}\}】」』>]*(?P<sep_s>[-~～—–至到&+,、;；和与])'
+            r')'
+            r'[\s._\-:#\(\[\{【「『<]*'
+            r'(?:(?P<kw>seasons?|series)[\s._\-:#\(\[\{【「『<]*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|'
+            r'(?P<kw_s>s)[\s._\-:#\(\[\{【「『<]*(?:(?:(?<![a-z])no|(?-i:No))\.?[\s._\-:#\(\[\{【「『<]*)?)?'
+        )
+        roman_range_re = re.compile(r'(?i)' + cls._ROMAN_RANGE_PAT)
+        digits_re = re.compile(r'\d+')
+        tail_unit_res = (
+            re.compile(r'(?i)[pi]'),
+            re.compile(r'(?i)k'),
+            re.compile(r'(?i)d'),
+            re.compile(r'(?i)-?bits?'),
+            re.compile(r'(?i)(?:fps|hz)'),
+            re.compile(r'(?i)(?:kbps|mbps|mb|gb|tb|gib|mib)'),
+        )
+        helpers = (
+            core_tech_next_re, known_platform_re, short_sub_tail_re,
+            tap_self_re, tap_word_re, tap_tail_extra_re,
+            plat_base_end_re, plat_base_res, plat_upper_re, plat_sep_re,
+            tail_next_simple_re, tag_direct_re, tag_num_head_re,
+            glued_tech_year_re, glued_tech_head_re, dv_bad_next_re,
+            season_range_prefix_re, roman_range_re, digits_re, tail_unit_res,
+        )
+        cls._MEDIA_TAIL_HELPERS = helpers
+        return helpers
+
+    @classmethod
+    def _is_ascii_alnum(cls, ch: str) -> bool:
+        return ('a' <= ch <= 'z') or ('A' <= ch <= 'Z') or ('0' <= ch <= '9')
+
+    @classmethod
+    def _at_tap_word_tail(cls, text: str, pos: int) -> bool:
+        if pos >= len(text):
+            return True
+        ch = text[pos]
+        if not cls._is_ascii_alnum(ch) or ('A' <= ch <= 'Z') or ('0' <= ch <= '9'):
+            return True
+        h = cls._get_media_tail_helpers()
+        return bool(h[5].match(text, pos) or h[0].match(text, pos) or h[1].match(text, pos))
+
+    @classmethod
+    def _at_tech_after_platform(cls, text: str, pos: int) -> bool:
+        h = cls._get_media_tail_helpers()
+        tap_self_re, tap_word_re, dv_bad_next_re = h[3], h[4], h[15]
+        if tap_self_re.match(text, pos):
+            return True
+        m = tap_word_re.match(text, pos)
+        if not m:
+            return False
+        if cls._at_tap_word_tail(text, m.end()):
+            return True
+        for e in range(m.end() - 1, pos + 1, -1):
+            if not cls._at_tap_word_tail(text, e):
+                continue
+            sub = text[pos:e]
+            sub_l = sub.lower()
+            if sub_l == 'dv' and dv_bad_next_re.match(text, e):
+                continue
+            if sub_l == 'tv' and not re.match(r'(?i)(?:dv(?!d)|hdr(?!ip)|hlg|edr|dovi|dolby)', text[e:]):
+                continue
+            if tap_word_re.fullmatch(sub):
+                return True
+        return False
+
+    @classmethod
+    def _match_platform_release(cls, text: str, pos: int) -> int:
+        h = cls._get_media_tail_helpers()
+        plat_base_end_re, plat_base_res, plat_upper_re, plat_sep_re = h[6], h[7], h[8], h[9]
+        m = plat_base_end_re.match(text, pos)
+        if m:
+            return m.end()
+        tried = set()
+        for pre_re in plat_base_res:
+            m = pre_re.match(text, pos)
+            if not m or m.end() in tried:
+                continue
+            end = m.end()
+            tried.add(end)
+            sm = plat_sep_re.match(text, end)
+            after_sep = sm.end() if sm else end
+            if cls._at_tech_after_platform(text, after_sep) or (sm and cls._at_tech_after_platform(text, end)):
+                return end
+        um = plat_upper_re.match(text, pos)
+        if um:
+            # 模拟 [A-Z]{2,8} 贪婪回溯（最多 7 步），同时排除孤立大写 MA 绕过 ma 守卫。
+            for end in range(um.end(), pos + 1, -1):
+                if end - pos == 2 and text[pos:end] == 'MA':
+                    continue
+                sm = plat_sep_re.match(text, end)
+                after_sep = sm.end() if sm else end
+                if cls._at_tech_after_platform(text, after_sep) or (sm and cls._at_tech_after_platform(text, end)):
+                    return end
+        return -1
+
+    @classmethod
+    def _at_media_tail_next(cls, text: str, pos: int) -> bool:
+        if pos >= len(text) or not cls._is_ascii_alnum(text[pos]):
+            return True
+        h = cls._get_media_tail_helpers()
+        if h[10].match(text, pos) or h[0].match(text, pos):
+            return True
+        return cls._match_platform_release(text, pos) >= 0
+
+    @classmethod
+    def _at_media_tag_word(cls, text: str, pos: int) -> bool:
+        h = cls._get_media_tail_helpers()
+        core_tech_next_re, tag_direct_re, tag_num_head_re, dv_bad_next_re = h[0], h[11], h[12], h[15]
+        if tag_direct_re.match(text, pos):
+            return True
+        if cls._match_platform_release(text, pos) >= 0:
+            return True
+        for head_re, is_core in ((tag_num_head_re, False), (core_tech_next_re, True)):
+            m = head_re.match(text, pos)
+            if not m:
+                continue
+            if cls._at_media_tail_next(text, m.end()):
+                return True
+            # 稀有回溯：仅在最长匹配末端未命中后续边界时，尝试合法更短前缀（如 subsc -> sub+sc / sdr2160p -> sdr+2160p / 4kbps -> 4k 等）。
+            for e in range(m.end() - 1, pos + 1, -1):
+                if not cls._at_media_tail_next(text, e):
+                    continue
+                sub = text[pos:e]
+                sub_l = sub.lower()
+                if is_core:
+                    if sub_l == 'dv' and dv_bad_next_re.match(text, e):
+                        continue
+                    if sub_l == 'tv' and not re.match(r'(?i)(?:dv(?!d)|hdr(?!ip)|hlg|edr|dovi|dolby)', text[e:]):
+                        continue
+                if head_re.fullmatch(sub):
+                    return True
+        return False
+
+    @classmethod
+    def _at_glued_tech_start(cls, text: str, pos: int) -> bool:
+        h = cls._get_media_tail_helpers()
+        glued_tech_year_re, glued_tech_head_re = h[13], h[14]
+        if glued_tech_year_re.match(text, pos):
+            return True
+        m = glued_tech_head_re.match(text, pos)
+        if not m:
+            return False
+        if cls._at_media_tail_next(text, m.end()):
+            return True
+        # 像素尺寸可选尾缀 [pi] 及帧率/位深回溯（如 1920x1080pack -> 1920x1080 + pack）
+        for e in range(m.end() - 1, pos + 1, -1):
+            if cls._at_media_tail_next(text, e) and glued_tech_head_re.fullmatch(text[pos:e]):
+                return True
+        return False
+
+    @classmethod
+    def _at_glued_season_tail(cls, text: str, pos: int) -> bool:
+        if pos >= len(text) or not cls._is_ascii_alnum(text[pos]):
+            return True
+        return cls._at_media_tag_word(text, pos)
+
+    @classmethod
+    def _at_roman_season_tail(cls, text: str, pos: int) -> bool:
+        if pos >= len(text):
+            return True
+        ch = text[pos]
+        if not (('a' <= ch <= 'z') or ('A' <= ch <= 'Z')):
+            return True
+        if (pos > 0 and text[pos - 1] in 'IVXLC'
+                and 'A' <= ch <= 'Z' and pos + 1 < len(text) and 'a' <= text[pos + 1] <= 'z'):
+            return True
+        return cls._at_media_tag_word(text, pos)
+
+    @classmethod
+    def _search_with_tail(cls, pat, text: str, tail_fn, *, tok_group=None, tok_re=None, single_dot_guard=False, min_tok_len=1):
+        """在零大正则展开下精确等价执行 pat + tail_fn 查找（含令牌前缀回溯与逐位扫描）。"""
+        scan = 0
+        n = len(text)
+        while scan <= n:
+            m = pat.search(text, scan)
+            if not m:
+                return None
+            if tail_fn(text, m.end()):
+                return m
+            if tok_group is not None and tok_re is not None:
+                ts, te = m.start(tok_group), m.end(tok_group)
+                if ts >= 0 and te - ts > min_tok_len:
+                    for e in range(te - 1, ts + min_tok_len - 1, -1):
+                        if not tail_fn(text, e):
+                            continue
+                        sub = text[ts:e]
+                        if single_dot_guard and len(sub) == 1 and sub.lower() in ('i', 'v', 'l'):
+                            if re.match(r'(?i)\.[a-z](?:\.|$)', text[e:]):
+                                continue
+                        if tok_re.fullmatch(sub):
+                            return m
+            scan = m.start() + 1
+        return None
+
+    @classmethod
+    def _finditer_digits_with_tail(cls, pat, text: str, *, mode: str):
+        """遍历 S/Season/NxM/NofM 等数字匹配并精确校验粘连技术后缀或媒体词尾。"""
+        scan = 0
+        n = len(text)
+        while scan <= n:
+            m = pat.search(text, scan)
+            if not m:
+                return
+            ds, de = m.start('d'), m.end('d')
+            digits = text[ds:de]
+            if mode == 'explicit':
+                matched_end = None
+                for d_len in (2, 1):
+                    if len(digits) >= d_len and cls._at_glued_tech_start(text, ds + d_len):
+                        matched_end = ds + d_len
+                        break
+                if matched_end is None and 1 <= len(digits) <= 4:
+                    matched_end = de
+                if matched_end is not None:
+                    yield m.start(), int(text[ds:matched_end]), matched_end
+                    scan = matched_end
+                    continue
+            elif mode == 'glued':
+                matched_end = None
+                for d_len in (2, 1):
+                    if len(digits) >= d_len and cls._at_glued_tech_start(text, ds + d_len):
+                        matched_end = ds + d_len
+                        break
+                if matched_end is None:
+                    for d_len in range(min(4, len(digits)), 0, -1):
+                        if cls._at_glued_season_tail(text, ds + d_len):
+                            matched_end = ds + d_len
+                            break
+                if matched_end is not None:
+                    yield m.start(), int(text[ds:matched_end]), matched_end
+                    scan = matched_end
+                    continue
+            elif mode == 'glued_zero':
+                matched_end = None
+                if len(digits) >= 2 and digits[0] == '0' and cls._at_glued_tech_start(text, ds + 2):
+                    matched_end = ds + 2
+                if matched_end is None and digits[0] == '0':
+                    for d_len in range(min(4, len(digits)), 1, -1):
+                        if cls._at_glued_season_tail(text, ds + d_len):
+                            matched_end = ds + d_len
+                            break
+                if matched_end is not None:
+                    yield m.start(), int(text[ds:matched_end]), matched_end
+                    scan = matched_end
+                    continue
+            elif mode == 'nxm':
+                # digits 为集号段（1..3 位），可选紧跟 v\d{1,2}
+                matched_end = None
+                max_d = min(3, len(digits))
+                for d_len in range(max_d, 0, -1):
+                    cand = ds + d_len
+                    vm = re.match(r'(?i)v\d{1,2}', text[cand:])
+                    if vm and cls._at_glued_season_tail(text, cand + vm.end()):
+                        matched_end = cand + vm.end()
+                        break
+                    if cls._at_glued_season_tail(text, cand):
+                        matched_end = cand
+                        break
+                if matched_end is not None:
+                    yield m.start(), int(m.group('s')), matched_end
+                    scan = matched_end
+                    continue
+            scan = m.start() + 1
 
     @classmethod
     def _expand_season_expr(cls, expr: str):
@@ -7612,41 +7959,69 @@ class QbOptimizerPlus(_PluginBase):
     @classmethod
     def _consume_season_tail(cls, first_val: int, tail: str):
         """逐段消费季号后的范围/列举尾部；保留有效范围并在年份/完整技术后缀前停止，无法消歧时返回 None。"""
+        h = cls._get_media_tail_helpers()
+        prefix_re, roman_range_re, digits_re, tail_unit_res = h[16], h[17], h[18], h[19]
+        u_pi, u_k, u_d, u_bit, u_fps, u_sz = tail_unit_res
         nums = {first_val}
         prev = first_val
         pos = 0
         while pos < len(tail):
-            rm = cls._SEASON_RANGE_STEP_RE.match(tail[pos:])
-            if not rm:
+            pm = prefix_re.match(tail[pos:])
+            if not pm:
+                if cls._SEASON_RANGE_TRAILING_BAD_RE.match(tail[pos:]):
+                    return None
+                break
+            sep = pm.group('sep_w') or pm.group('sep_s')
+            kw = pm.group('kw') or pm.group('kw_s')
+            num_pos = pos + pm.end()
+            num_glued = None
+            num_str = None
+            roman = None
+            step_end = None
+            dm = digits_re.match(tail, num_pos)
+            if dm:
+                digits = dm.group(0)
+                for d_len in (2, 1):
+                    if len(digits) >= d_len and cls._at_glued_tech_start(tail, num_pos + d_len):
+                        num_glued = digits[:d_len]
+                        step_end = num_pos + d_len
+                        break
+                if num_glued is None and 1 <= len(digits) <= 4:
+                    num_str = digits
+                    step_end = dm.end()
+            else:
+                rm = roman_range_re.match(tail, num_pos)
+                if rm:
+                    for e in range(rm.end(), num_pos, -1):
+                        if cls._at_roman_season_tail(tail, e) and (e == rm.end() or roman_range_re.fullmatch(tail[num_pos:e])):
+                            roman = tail[num_pos:e]
+                            step_end = e
+                            break
+            if step_end is None:
                 # 尾部紧跟分隔符 + 季号关键字或未消费的中文/英文数字（如 S01-SeasonX / S01-二 / S01-Two）一律拒绝。
                 if cls._SEASON_RANGE_TRAILING_BAD_RE.match(tail[pos:]):
                     return None
                 break
-            sep = rm.group('sep_w') or rm.group('sep_s')
-            kw = rm.group('kw') or rm.group('kw_s')
-            roman = rm.group('roman')
-            num_glued = rm.group('num_glued')
-            num_str = num_glued or rm.group('num')
-            after = tail[pos + rm.end():]
+            num_str = num_glued or num_str
+            after = tail[step_end:]
             if roman or not num_str:
                 return None
             val = int(num_str)
             is_range = sep in ('-', '~', '～', '—', '–', '至', '到') or sep.lower() in ('to', 'thru', 'through')
             if not kw:
+                def _unit_ok(u_re):
+                    um = u_re.match(after)
+                    return bool(um and cls._at_media_tail_next(after, um.end()))
+
                 if not num_glued and (
                     (len(num_str) == 4 and 1900 <= val <= 2099)
-                    or (num_str in ('480', '576', '720', '1080', '1440', '2160', '4320')
-                        and re.match(r'(?i)[pi]' + cls._MEDIA_TAIL_NEXT_PAT, after))
-                    or (num_str in ('2', '4', '8')
-                        and re.match(r'(?i)k' + cls._MEDIA_TAIL_NEXT_PAT, after))
-                    or (num_str == '3'
-                        and re.match(r'(?i)d' + cls._MEDIA_TAIL_NEXT_PAT, after))
-                    or (num_str in ('8', '10', '12')
-                        and re.match(r'(?i)-?bits?' + cls._MEDIA_TAIL_NEXT_PAT, after))
-                    or (num_str in ('24', '25', '30', '48', '50', '60', '120')
-                        and re.match(r'(?i)(?:fps|hz)' + cls._MEDIA_TAIL_NEXT_PAT, after))
+                    or (num_str in ('480', '576', '720', '1080', '1440', '2160', '4320') and _unit_ok(u_pi))
+                    or (num_str in ('2', '4', '8') and _unit_ok(u_k))
+                    or (num_str == '3' and _unit_ok(u_d))
+                    or (num_str in ('8', '10', '12') and _unit_ok(u_bit))
+                    or (num_str in ('24', '25', '30', '48', '50', '60', '120') and _unit_ok(u_fps))
                     or (not num_str.startswith('0')
-                        and re.match(r'(?i)(?:kbps|mbps|mb|gb|tb|gib|mib)' + cls._MEDIA_TAIL_NEXT_PAT, after)
+                        and _unit_ok(u_sz)
                         and not re.match(
                             r'(?i)gb(?:[^a-zA-Z0-9\u4e00-\u9fff]|和|与|及)*'
                             r'(?:big[ ._-]*5|b5(?![a-z0-9])|cht|chs|tc|sc|sub|jpn|eng|chi|kor|fre|ger|spa|'
@@ -7667,7 +8042,7 @@ class QbOptimizerPlus(_PluginBase):
             else:
                 nums.add(val)
             prev = val
-            pos += rm.end()
+            pos = step_end
         return nums
 
     @classmethod
@@ -7676,126 +8051,150 @@ class QbOptimizerPlus(_PluginBase):
         if not target_seasons:
             return True
         raw_text = str(text or '').replace('\\', '/')
-        # 0. NFKC 之前即拦截显式 Unicode 罗马数字季号（如 SⅡ、KnotSⅡ、SⅣ、SeasonⅡ、Ⅱ季 等），防止归一化后歧义。
-        if re.search(
-            r'(?i)(?:s|seasons?|series)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*季',
-            raw_text,
-        ):
-            return False
-        norm = cls._normalize_pack_name(raw_text)
-        if not norm:
+        if not raw_text:
             return True
+        target_key = frozenset(target_seasons)
+        comp_cache = getattr(cls, '_TEXT_SEASONS_COMP_CACHE', None)
+        if comp_cache is None:
+            comp_cache = {}
+            cls._TEXT_SEASONS_COMP_CACHE = comp_cache
+        elif len(comp_cache) >= 8192:
+            comp_cache.clear()
         compiled = getattr(cls, '_SEASON_CONSISTENT_COMPILED', None)
         if compiled is None:
-            s_tail = cls._GLUED_SEASON_TAIL_PAT
-            s_num_explicit = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}(?![0-9]))'
-            s_num_glued = r'(\d{1,2}' + cls._GLUED_TECH_START_PAT + r'|\d{1,4}' + s_tail + r')'
-            roman_tail = cls._ROMAN_SEASON_TAIL_PAT
-            compiled = (
-                (
-                    re.compile(r'(?i)(?<![a-z0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_explicit),
-                    re.compile(r'(?i)(?<=[0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
-                    re.compile(r'(?i)(?<![a-z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
-                    re.compile(r'(?<=[a-zA-Z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})(?![0-9])'),
-                    re.compile(r'(?<=[a-z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
-                    re.compile(r'(?i)(?<=[a-z])s(?:\s+|[\s._\-:]{0,3}\s*)(0\d' + cls._GLUED_TECH_START_PAT + r'|0\d{1,3}' + s_tail + r')'),
-                    re.compile(r'(?i)(?<=[a-z])s[\s._\-:]*[#\(\[\{【「『<]\s*(\d{1,4})(?![0-9])'),
-                    re.compile(r'(?<=[A-Z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?' + s_num_glued),
-                ),
-                re.compile(
-                    r'(?i)(?:(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT
-                    + r'(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT
-                    + r')' + roman_tail + r'|'
-                    + r'(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'[零〇一二两兩三四五六七八九十百千]|'
-                    + r'(?<![a-z0-9])s(?:' + cls._ROMAN_SEASON_NOSEP_PAT + r'|'
-                    + r'(?:[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+))'
-                    + r'(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|'
-                    + r'(?:i|v|l)(?!\.[a-z](?:\.|$))))' + roman_tail + r'|'
-                    + r'(?<=[0-9])s(?:' + cls._ROMAN_SEASON_NOSEP_PAT + r'|'
-                    + r'(?:[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+))'
-                    + r'(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|'
-                    + r'(?:i|v|l)(?!\.[a-z](?:\.|$))))' + roman_tail + r'|'
-                    + r'(?<=(?:19|20)\d{2})s[ivxl]' + roman_tail + r'|'
-                    + r'(?:(?<![a-z0-9])|(?<=[a-zA-Z0-9]))s[\s._\-:]*[#\(\[\{【「『<]\s*(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')' + roman_tail + r'|'
-                    + cls._EN_ORDINAL_PAT + r'[ ._-]*(?:seasons?|series)(?![a-z0-9]))'
-                ),
-                re.compile(
-                    r'(?<=[a-z0-9])S(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r')' + roman_tail + r'|'
-                    r'(?<=[a-z0-9])S[IVXL]' + roman_tail + r'|'
-                    r'(?<=[A-Z])S' + cls._ROMAN_RANGE_MULTI_PAT.upper() + roman_tail + r'|'
-                    r'(?<=[a-zA-Z0-9])S(?:[\s._\-:#\(\[\{【「『<]+|(?=(?i:no)(?:\.|[\s._\-:#\(\[\{【「『<])))(?:'
-                    r'(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
-                    r'(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|X|V|I|L(?!\.[a-z](?:\.|$)))' + roman_tail
-                ),
-                re.compile(r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + s_num_explicit),
-                re.compile(r'(?i)(?<![0-9])(\d{1,2})\s*[x×]\s*(\d{1,3})(?:v\d{1,2})?' + s_tail),
+            s_patterns = (
+                (re.compile(r'(?i)(?<![a-z0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<d>\d+)'), 'explicit', False),
+                (re.compile(r'(?i)(?<=[0-9])S(?:\s+|[\s._\-:]{0,3}\s*)(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<d>\d+)'), 'glued', False),
+                (re.compile(r'(?i)(?<![a-z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<d>\d{1,4})(?![0-9])'), 'raw', False),
+                (re.compile(r'(?<=[a-zA-Z])S[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<d>\d{1,4})(?![0-9])'), 'raw', True),
+                (re.compile(r'(?<=[a-z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<d>\d+)'), 'glued', True),
+                (re.compile(r'(?i)(?<=[a-z])s(?:\s+|[\s._\-:]{0,3}\s*)(?P<d>0\d+)'), 'glued_zero', True),
+                (re.compile(r'(?i)(?<=[a-z])s[\s._\-:]*[#\(\[\{【「『<]\s*(?P<d>\d{1,4})(?![0-9])'), 'raw', True),
+                (re.compile(r'(?<=[A-Z])S(?:\s+|[\s._\-:]{0,3}\s*)(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<d>\d+)'), 'glued', True),
             )
+            roman_direct_re = re.compile(
+                r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'[零〇一二两兩三四五六七八九十百千]|'
+                + cls._EN_ORDINAL_PAT + r'[ ._-]*(?:seasons?|series)(?![a-z0-9])'
+            )
+            roman_tok_ci_re = re.compile(
+                r'(?i)(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'
+            )
+            roman_tok_multi_ci_re = re.compile(
+                r'(?i)(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|i|v|l)'
+            )
+            roman_tok_multi_up_re = re.compile(cls._ROMAN_RANGE_MULTI_PAT.upper())
+            roman_tail_pats = (
+                (re.compile(r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'(?P<tok>' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'), roman_tok_ci_re, False, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])s(?P<tok>' + cls._ROMAN_SEASON_NOSEP_PAT + r')'), re.compile(r'(?i)' + cls._ROMAN_SEASON_NOSEP_PAT), False, 2),
+                (re.compile(r'(?i)(?<![a-z0-9])s(?:[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+))(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))'), roman_tok_multi_ci_re, True, 1),
+                (re.compile(r'(?i)(?<=[0-9])s(?P<tok>' + cls._ROMAN_SEASON_NOSEP_PAT + r')'), re.compile(r'(?i)' + cls._ROMAN_SEASON_NOSEP_PAT), False, 2),
+                (re.compile(r'(?i)(?<=[0-9])s(?:[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?|no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+))(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))'), roman_tok_multi_ci_re, True, 1),
+                (re.compile(r'(?i)(?<=(?:19|20)\d{2})s(?P<tok>[ivxl])'), None, False, 1),
+                (re.compile(r'(?i)(?:(?<![a-z0-9])|(?<=[a-zA-Z0-9]))s[\s._\-:]*[#\(\[\{【「『<]\s*(?P<tok>' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'), roman_tok_ci_re, False, 1),
+                (re.compile(r'(?<=[a-z0-9])S(?P<tok>(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'))'), re.compile(r'(?i)' + cls._ROMAN_RANGE_MULTI_PAT), False, 2),
+                (re.compile(r'(?<=[a-z0-9])S(?P<tok>[IVXL])'), None, False, 1),
+                (re.compile(r'(?<=[A-Z])S(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r')'), roman_tok_multi_up_re, False, 2),
+                (re.compile(r'(?<=[a-zA-Z0-9])S(?:[\s._\-:#\(\[\{【「『<]+|(?=(?i:no)(?:\.|[\s._\-:#\(\[\{【「『<])))(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?P<tok>(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')))'), roman_tok_ci_re, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])S[\s._\-:#\(\[\{【「『<]+(?P<tok>(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|X|V|I|L(?!\.[a-z](?:\.|$)))'), re.compile(r'(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|X|V|I|L'), True, 1),
+            )
+            season_kw_re = re.compile(r'(?i)(?:seasons?|series)' + cls._SEASON_KW_SEP_PAT + r'(?P<d>\d+)')
+            nxm_re = re.compile(r'(?i)(?<![0-9])(?P<s>\d{1,2})\s*[x×]\s*(?P<d>\d+)')
+            compiled = (s_patterns, roman_direct_re, roman_tail_pats, season_kw_re, nxm_re)
             cls._SEASON_CONSISTENT_COMPILED = compiled
-        s_patterns, roman_re1, roman_re2, season_kw_re, nxm_re = compiled
-        for comp in norm.split('/'):
-            if not comp:
-                continue
-            # 1. 中文季号：“第...季”及省略“第”的 2季/全2季/1-2季/汉字或罗马季（含 Knot二季 / 剧名二季 / II季）均严格核验或拒绝。
-            for cm in re.finditer(r'第([^/\\集话話期回]{1,24}?)季', comp):
-                inner = cm.group(1)
-                if not re.fullmatch(r'[\d\s\-~～—–至到&+,、;；和与第季]+', inner):
-                    return False
-                inner_clean = re.sub(r'[第季]', ' ', inner)
-                parsed = cls._expand_season_expr(inner_clean)
-                if not parsed or not parsed <= target_seasons:
-                    return False
-            if re.search(
-                r'(?i)(?:\d+\s*[-~～—–至到&+,、;；和与]\s*\d+|全\s*[\d零〇一二两兩三四五六七八九十百千]+)\s*季|'
-                r'(?:[零〇二两兩三五六七八九十百千]+|[零〇一二两兩三四五六七八九十百千]{2,})\s*季|'
-                r'(?<![零〇一二两兩三四五六七八九十百千])[一四]\s*季'
-                r'(?=$|[^\u4e00-\u9fff]|全|完结|完結|合集|国语|粤语|粵语|中字|双语|高清|超清|简体|繁体|簡體|繁體|简中|繁中|蓝光|藍光|原盘|字幕|内封|外挂|无删减|未删减|版|篇|部|集|话|期)|'
-                r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*季',
-                comp,
-            ) or re.search(
-                r'(?<=[a-zA-Z0-9])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*季|'
-                r'(?<=[a-z])[IVXL]\s*季',
-                comp,
+        s_patterns, roman_direct_re, roman_tail_pats, season_kw_re, nxm_re = compiled
+
+        def _check_raw_comp(raw_comp: str) -> bool:
+            # 0. NFKC 之前即拦截显式 Unicode 罗马数字季号（如 SⅡ、KnotSⅡ、SⅣ、SeasonⅡ、Ⅱ季 等），防止归一化后歧义。
+            if not raw_comp.isascii() and re.search(
+                r'(?i)(?:s|seasons?|series)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*季',
+                raw_comp,
             ):
                 return False
-            for rm in re.finditer(r'(?<=[A-Z0-9])([IVXL])\s*季', comp):
-                word_m = re.search(r'([A-Za-z]+)$', comp[:rm.end(1)])
-                if not (word_m and word_m.group(1).lower() in cls._CN_ROMAN_SINGLE_EXCLUSIONS):
+            norm_comp = cls._normalize_pack_name(raw_comp)
+            for comp in norm_comp.split('/'):
+                if not comp:
+                    continue
+                # 1. 中文季号：“第...季”及省略“第”的 2季/全2季/1-2季/汉字或罗马季（含 Knot二季 / 剧名二季 / II季）均严格核验或拒绝。
+                if '季' in comp:
+                    for cm in re.finditer(r'第([^/\\集话話期回]{1,24}?)季', comp):
+                        inner = cm.group(1)
+                        if not re.fullmatch(r'[\d\s\-~～—–至到&+,、;；和与第季]+', inner):
+                            return False
+                        inner_clean = re.sub(r'[第季]', ' ', inner)
+                        parsed = cls._expand_season_expr(inner_clean)
+                        if not parsed or not parsed <= target_key:
+                            return False
+                    if re.search(
+                        r'(?i)(?:\d+\s*[-~～—–至到&+,、;；和与]\s*\d+|全\s*[\d零〇一二两兩三四五六七八九十百千]+)\s*季|'
+                        r'(?:[零〇二两兩三五六七八九十百千]+|[零〇一二两兩三四五六七八九十百千]{2,})\s*季|'
+                        r'(?<![零〇一二两兩三四五六七八九十百千])[一四]\s*季'
+                        r'(?=$|[^\u4e00-\u9fff]|全|完结|完結|合集|国语|粤语|粵语|中字|双语|高清|超清|简体|繁体|簡體|繁體|简中|繁中|蓝光|藍光|原盘|字幕|内封|外挂|无删减|未删减|版|篇|部|集|话|期)|'
+                        r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*季',
+                        comp,
+                    ) or re.search(
+                        r'(?<=[a-zA-Z0-9])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*季|'
+                        r'(?<=[a-z])[IVXL]\s*季',
+                        comp,
+                    ):
+                        return False
+                    for rm in re.finditer(r'(?<=[A-Z0-9])([IVXL])\s*季', comp):
+                        word_m = re.search(r'([A-Za-z]+)$', comp[:rm.end(1)])
+                        if not (word_m and word_m.group(1).lower() in cls._CN_ROMAN_SINGLE_EXCLUSIONS):
+                            return False
+                    for cm in re.finditer(r'(?<![0-9])(\d{1,2})\s*季', comp):
+                        if int(cm.group(1)) not in target_key:
+                            return False
+                stripped = cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', comp)
+                # 2. 罗马数字、中文数字及英文词/序数词季号（含全大写/驼峰粘连、冒号/点/括号/编号符与完整发行/技术后缀，如 SII / KnotSIIREPACK / KnotSIIFull / KNOTS.II / S.IV / S[II]）。
+                if roman_direct_re.search(stripped):
                     return False
-            for cm in re.finditer(r'(?<![0-9])(\d{1,2})\s*季', comp):
-                if int(cm.group(1)) not in target_seasons:
-                    return False
-            stripped = cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', comp)
-            # 2. 罗马数字、中文数字及英文词/序数词季号（含全大写/驼峰粘连、冒号/点/括号/编号符与完整发行/技术后缀，如 SII / KnotSIIREPACK / KnotSIIFull / KNOTS.II / S.IV / S[II]）。
-            if roman_re1.search(stripped) or roman_re2.search(stripped):
+                for r_pat, r_tok_re, r_dot_guard, r_min_len in roman_tail_pats:
+                    if cls._search_with_tail(
+                        r_pat, stripped, cls._at_roman_season_tail,
+                        tok_group='tok', tok_re=r_tok_re, single_dot_guard=r_dot_guard, min_tok_len=r_min_len,
+                    ):
+                        return False
+                for m in re.finditer(r'(?i)(?<![0-9])(\d{1,2})(?:st|nd|rd|th)[ ._-]*(?:seasons?|series)(?![a-z0-9])', stripped):
+                    if int(m.group(1)) not in target_key:
+                        return False
+                # 3. 显式 Season / Seasons / Series（含括号/编号符/No./标题粘连及分辨率拆分，如 Season022160p23.976fps / Season [02]）+ 逐段范围消费。
+                for _, first_val, end_pos in cls._finditer_digits_with_tail(season_kw_re, stripped, mode='explicit'):
+                    nums = cls._consume_season_tail(first_val, stripped[end_pos:])
+                    if not nums or not nums <= target_key:
+                        return False
+                # 4. NxM 季集写法（支持标题粘连 Show2x02、1 位集号、乘号、版本及合法发行/技术后缀如 2x02WEB-DL，像素分辨率已在上方剥离）。
+                for _, val, _ in cls._finditer_digits_with_tail(nxm_re, stripped, mode='nxm'):
+                    if 1 <= val <= 50 and val not in target_key:
+                        return False
+                # 5. S 季号（含边界、任意空格、冒号、括号/编号符、标题粘连 KnotS[02] / KnotS02v2 / KnotS02complete / S:02 / shows 02 / shows02）+ 逐段范围消费。
+                for pat, mode, check_plural in s_patterns:
+                    if mode == 'raw':
+                        matches_iter = ((m.start(), int(m.group('d')), m.end()) for m in pat.finditer(stripped))
+                    else:
+                        matches_iter = cls._finditer_digits_with_tail(pat, stripped, mode=mode)
+                    for m_start, first_val, end_pos in matches_iter:
+                        if check_plural:
+                            # 排除 Episodes 02 / Parts 02 / Audios 02 / FPS:60 / DTS2 / AVS2 / iOS16 等明确非季号复数及技术缩写。
+                            prefix_m = re.search(r'([A-Za-z]+)$', stripped[:m_start + 1])
+                            if prefix_m and prefix_m.group(1).lower() in cls._SEASON_PLURAL_EXCLUSIONS:
+                                continue
+                        if first_val not in target_key:
+                            return False
+                        nums = cls._consume_season_tail(first_val, stripped[end_pos:])
+                        if not nums or not nums <= target_key:
+                            return False
+            return True
+
+        for raw_comp in raw_text.split('/'):
+            if not raw_comp:
+                continue
+            ckey = (raw_comp, target_key)
+            ok = comp_cache.get(ckey)
+            if ok is None:
+                ok = _check_raw_comp(raw_comp)
+                comp_cache[ckey] = ok
+            if not ok:
                 return False
-            for m in re.finditer(r'(?i)(?<![0-9])(\d{1,2})(?:st|nd|rd|th)[ ._-]*(?:seasons?|series)(?![a-z0-9])', stripped):
-                if int(m.group(1)) not in target_seasons:
-                    return False
-            # 3. 显式 Season / Seasons / Series（含括号/编号符/No./标题粘连及分辨率拆分，如 Season022160p23.976fps / Season [02]）+ 逐段范围消费。
-            for m in season_kw_re.finditer(stripped):
-                first_val = int(m.group(1))
-                nums = cls._consume_season_tail(first_val, stripped[m.end():])
-                if not nums or not nums <= target_seasons:
-                    return False
-            # 4. NxM 季集写法（支持标题粘连 Show2x02、1 位集号、乘号、版本及合法发行/技术后缀如 2x02WEB-DL，像素分辨率已在上方剥离）。
-            for m in nxm_re.finditer(stripped):
-                val = int(m.group(1))
-                if 1 <= val <= 50 and val not in target_seasons:
-                    return False
-            # 5. S 季号（含边界、任意空格、冒号、括号/编号符、标题粘连 KnotS[02] / KnotS02v2 / KnotS02complete / S:02 / shows 02 / shows02）+ 逐段范围消费。
-            for idx_p, pat in enumerate(s_patterns):
-                for m in pat.finditer(stripped):
-                    if idx_p >= 3:
-                        # 排除 Episodes 02 / Parts 02 / Audios 02 / FPS:60 / DTS2 / AVS2 / iOS16 等明确非季号复数及技术缩写。
-                        prefix_m = re.search(r'([A-Za-z]+)$', stripped[:m.start() + 1])
-                        if prefix_m and prefix_m.group(1).lower() in cls._SEASON_PLURAL_EXCLUSIONS:
-                            continue
-                    first_val = int(m.group(1))
-                    if first_val not in target_seasons:
-                        return False
-                    nums = cls._consume_season_tail(first_val, stripped[m.end():])
-                    if not nums or not nums <= target_seasons:
-                        return False
         return True
 
     @classmethod
@@ -15830,7 +16229,7 @@ class QbOptimizerPlus(_PluginBase):
         r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|'
         r'[1-9]\d{2,3}x\d{2,4}|'
         r'(?:[12567]\.[01]|20|21|51|61|71|[1-8])' + _CH_UNIT_PAT + r'|'
-        r'[1-9]\d*(?:\.\d+)?(?:kbps|mbps)|'
+        r'(?:[1-9]\d*(?:\.\d+)?|0\.\d+)(?:[km]bps|[gmkt]i?b)|'
         r'[12567]\.[01](?![0-9])|'
         r'[2-9]audios?|'
         r'(?:19|20)\d{2}(?![0-9])'
@@ -15840,28 +16239,33 @@ class QbOptimizerPlus(_PluginBase):
         r'(?P<px>(?:[1-9]\d{3}|[3-9]\d{2})x(?:[1-9]\d{3}|[2-9]\d{2})(?:[pi])?'
         r'(?=$|[^0-9]|(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?![0-9])|' + _NUM_TECH_ATOM_START_PAT + r'))|'
         r'(?P<res_pi>(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi])|'
-        r'(?P<res_k>[48]k)|'
+        r'(?P<res_k>[48]k(?!(?:id(?:s|z|do)?(?![a-z])|hz(?![a-z])|bps|ib|bits?(?![a-z])|[gmkt]?i?bytes?(?![a-z])|'
+        r'b(?=$|[^a-zA-Z]|dv(?!d)|hdr|hlg|edr|dovi|dolby|sdr|web|remux|hevc|avc|av1|avs[23]|vc1|mpeg[24]|[hx]26[45]|xvid|divx|'
+        r'aac|e?ac3|atmos|truehd|dts|dd|flac|lpcm|pcm|opus|mp[23]|uhd|fhd|qhd|hd|sd|complete|repack|proper|nf|amzn|dsnp|atvp|hmax)|m(?![a-z]))))|'
         r'(?P<dv>dolbyvision|dovi|dv(?!d(?!(?:d|ts|ual|ub|olby|ovi|v|snp|isney|mm|irector|isc|ivx))))|'
         r'(?P<hdr>hdr10\+|hdr10plus|hdr10(?!bit)|hdr(?!ip)|hlg|edr)|'
-        r'(?P<sdr>sdr\d*)|'
+        r'(?P<sdr>sdr\d*(?!(?:us|um|on|ussian|omanian|emux|epack|erip|eal|estored|emastered|aw)))|'
         r'(?P<other>'
-        r'uhdrip|uhdtv|fhdrip|fhdtv|qhdrip|qhdtv|tvrip|uhd|fhd|qhd|hdtv|hdrip|hdcam|hdts|hd|sd|2k|3d|dvdrip|dvdremux|bdrip|bdremux|bluray|webdl|webrip|web|remux|bd|'
+        r'uhdrip|uhdtv|fhdrip|fhdtv|qhdrip|qhdtv|tvrip|uhd|fhd|qhd|hdtv|hdrip|hdcam|hdts|hd|'
+        r'sdh(?!(?:in|eb|un|indi|ebrew|ungarian|dr|dv|d(?![a-z])|dtv|drip|dcam|dts|lg|ybrid|26[45]|evc|ulu|bo|max|ami|idive))|'
+        r'sdtv(?!(?:ing|er|b|rip))|sd|'
+        r'2k(?!(?:hz(?![a-z])|bps|ib|bits?(?![a-z])|[gmkt]?i?bytes?(?![a-z])|'
+        r'b(?=$|[^a-zA-Z]|dv(?!d)|hdr|hlg|edr|dovi|dolby|sdr|web|remux|hevc|avc|av1|avs[23]|vc1|mpeg[24]|[hx]26[45]|xvid|divx|'
+        r'aac|e?ac3|atmos|truehd|dts|dd|flac|lpcm|pcm|opus|mp[23]|uhd|fhd|qhd|hd|sd|complete|repack|proper|nf|amzn|dsnp|atvp|hmax)|m(?![a-z])))|'
+        r'3d|dvdrip|dvdremux|dvd|bdrip|bdremux|brrip|bluray|webdl|webrip|web|remux|bd|'
         r'hevc|avc|av1|xvid|divx|vc1|mpeg[24]|h26[45]|x26[45]|avs[23]|'
         r'(?:8|10|12|16|24)bit|atmos|truehd|dtshdma|dtshdhr|dtshd(?!r)|dtsx|dts|'
-        r'eac3|ac3|ddplus|dd\+|ddp|dd|aac|flac|lpcm|pcm|opus|mp[23]|'
+        r'eac3|ac3|ddplus|dd\+|ddp(?!(?:cm|or|ol|er|ortuguese|olish|ersian|roper|ack|art|aramount|eacock|cok|mtp))|dd|digitalplus|digital|aac|flac|lpcm|pcm|opus|mp[23]|'
         r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|'
-        r'(?:[12567]\.[01]|20|21|51|61|71|[1-8])' + _CH_UNIT_PAT + r'|[1-9]\d*(?:\.\d+)?(?:kbps|mbps)|[12567]\.[01](?![0-9])'
+        r'(?:[12567]\.[01]|20|21|51|61|71|[1-8])' + _CH_UNIT_PAT + r'|(?:[1-9]\d*(?:\.\d+)?|0\.\d+)(?:[km]bps|[gmkt]i?b)|[12567]\.[01](?![0-9])'
         r')'
         r')'
     )
     _TECH_CHUNK_RE = re.compile(
         r'(?i)(?:'
-        r'(?:(?<![a-z0-9])|(?<=webdl)|(?<=webrip)|(?<=bluray)|(?<=remux)|(?<=hevc)|(?<=aac)|(?<=flac)|(?<=lpcm)|'
-        r'(?<=opus)|(?<=atmos)|(?<=truehd)|(?<=ddplus)|(?<=dtshd)|(?<=dtsx)|(?<=[0-9]ch)|(?<=[02468]bit)|'
-        r'(?<=[04568]fps)|(?<=[04568]hz)|(?<=2160p)|(?<=1080p)|(?<=720p)|(?<=4k)|(?<=8k)|(?<=2k)|(?<=3d)|'
-        r'(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|'
+        r'(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|'
         r'(?<=4320)|(?<=2160)|(?<=1440)|(?<=1080)|(?<=720)|(?<=576)|(?<=540)|(?<=480)|(?<=360)|(?<=240))'
-        r'[1-9]\d*\.\d+[km]bps|'
+        r'(?:[1-9]\d*|0)\.\d+(?:[km]bps|[gmkt]i?b)|'
         r'(?:(?<![0-9])|(?<=264)|(?<=265)|(?<=av1)|(?<=avs2)|(?<=avs3)|(?<=vc1)|(?<=mpeg2)|(?<=mpeg4)|(?<=ac3)|(?<=mp2)|(?<=mp3)|(?<=big5)|'
         r'(?<=4320)|(?<=2160)|(?<=1440)|(?<=1080)|(?<=720)|(?<=576)|(?<=540)|(?<=480)|(?<=360)|(?<=240))'
         r'[12567]\.[01](?![0-9])|[A-Za-z0-9])+'
@@ -15920,6 +16324,7 @@ class QbOptimizerPlus(_PluginBase):
                 (re.compile(r'(?i)dolby[ ._-]*atmos'), 'atmos'),
                 (re.compile(r'(?i)dolby[ ._-]*digital[ ._-]*plus'), 'ddplus'),
                 (re.compile(r'(?i)dolby[ ._-]*digital'), 'dd'),
+                (re.compile(r'(?i)digital[ ._-]+plus'), 'digitalplus'),
                 (re.compile(r'(?i)dolby[ ._-]*true[ ._-]*hd'), 'truehd'),
                 (re.compile(r'(?i)([1-9]\d{3}|[3-9]\d{2})\s*[x×]\s*([1-9]\d{3}|[2-9]\d{2})'), r'\1x\2'),
                 (re.compile(r'(?i)(web)[ ._-]+(dl|rip)'), r'\1\2'),
@@ -15929,7 +16334,8 @@ class QbOptimizerPlus(_PluginBase):
                 (re.compile(r'(?i)dts[ ._-]*(hd(?!r)|x)'), r'dts\1'),
                 (re.compile(r'(?i)([ufq]hd)[ ._-]+(rip|tv)'), r'\1\2'),
                 (re.compile(r'(?i)(bd|dvd)[ ._-]+(rip|remux)'), r'\1\2'),
-                (re.compile(r'(?i)(?<!u)(?<!f)(?<!q)(?<!true)(?<!dts)hd[ ._-]+(rip|tv|cam|ts)'), r'hd\1'),
+                (re.compile(r'(?i)br[ ._-]+rip'), 'brrip'),
+                (re.compile(r'(?i)(?<![^a-z][ufq])(?<!^[ufq])(?<!true)(?<!dts)hd[ ._-]+(rip|tv|cam|ts)'), r'hd\1'),
                 (re.compile(r'(?i)(?<!hd)tv[ ._-]+rip'), 'tvrip'),
                 (re.compile(r'(?i)dd[ ._-]+plus'), 'ddplus'),
                 (re.compile(r'(?i)hdr10[ ._-]+plus'), 'hdr10plus'),
@@ -15951,7 +16357,8 @@ class QbOptimizerPlus(_PluginBase):
                 (re.compile(r'(?i)' + codec_lb + r'(?:23\.976|29\.97|59\.94)(?![a-z0-9])'), '24fps'),
                 (re.compile(r'(?i)' + codec_lb + r'(24|25|30|48|50|60|120)[ ._-]+(fps|hz)'), r'\1\2'),
                 (re.compile(r'(?i)' + codec_lb + r'(24|25|30|48|50|60|120)[ ._-]+([pi])' + pi_next), r'\1\2'),
-                (re.compile(r'(?i)' + codec_lb + r'(\d+(?:\.\d+)?)[ ._-]+(kbps|mbps)'), r'\1\2'),
+                (re.compile(r'(?i)' + codec_lb + r'((?:[1-9]\d*(?:\.\d+)?|0\.\d+))[ ._-]+(kbps|mbps|gib|mib|tib|kib|mb|tb|kb)(?!yte)'), r'\1\2'),
+                (re.compile(r'(?i)' + codec_lb + r'((?:[1-9]\d*(?:\.\d+)?|0\.\d+))[ _-]+(gb)(?!yte)'), r'\1\2'),
                 (re.compile(r'(?i)' + px_prefix + r'(8|10|12|16|24)[ ._-]+bit'), r'\1\2bit'),
                 (re.compile(r'(?i)' + codec_lb + r'(8|10|12|16|24)[ ._-]+bit'), r'\1bit'),
                 (re.compile(r'(?i)dd\+(?![a-z0-9])'), 'ddplus'),
@@ -15962,28 +16369,173 @@ class QbOptimizerPlus(_PluginBase):
             pre = pat.sub(repl, pre)
         return pre
 
-    _TECH_PLATFORM_PREFIX_RE = re.compile(
-        r'(?i)(?:bilibili|paramount|netflix|peacock|amazon|disney|friday|hidive|linetv|'
+    _PLURAL_S_GUARD_PAT = (
+        r'(?:s(?!(?:c(?!hinese)(?=(?i:(?:sd(?:h|tv)?){0,2})(?:$|[^a-zA-Z0-9]|[0-9]|(?i:' + _CH_NEXT_COMMON_PAT + r'|tc|gb|sc)))|'
+        r'd(?:h|tv|r\d*|(?=(?i:dv|hdr|hlg|edr|dovi|dolby)))|'
+        r'(?:rt|sa|up|pa|we|ub|pecial)(?=$|[^a-zA-Z0-9]|[0-9]|(?i:' + _CH_NEXT_COMMON_PAT + r'|sc|tc|gb))|'
+        r'panish|wedish|oftsub)))?'
+    )
+    _TECH_PLATFORM_PREFIX_BODY = (
+        r'(?:bilibili|paramount|netflix|peacock|amazon|disney|friday|hidive|linetv|itunes|'
         r'apple|abema|iqiyi|tving|wavve|starz|youku|wowow|unext|hybrid|amzn|dsnp|atvp|'
         r'hmax|hulu|pcok|pmtp|stan|crav|bili|viki|kktv|funi|mubi|itvx|mytv|hami|wetv|'
         r'mgtv|tver|imax|hbo|viu|sho|amc|bbc|tvb|nhk|dmm|fod|max|nf|iq|tx|cr|yt|'
-        r'remastered|theatrical|directors?|collection|complete|extended|internal|'
-        r'restored|specials?|limited|unrated|'
+        r'remastered|theatrical|collection|complete|extended|internal|'
+        r'restored|limited|unrated|forced|'
         r'(?:repack|proper)(?:(?!' + _NUM_TECH_ATOM_START_PAT + r')\d{1,2}(?![0-9]))?|'
-        r'boxset|multiaudios?|multi|'
-        r'uncut|rerip|batch|final|full|real|dualaudios?|dual|[2-9]audios?|audios?|pack|subs?|dub|raw|end|fin|'
-        r'big5|chs|cht|jpn|eng|chi|' + _SHORT_SUB_TAIL_PAT + r'|tv(?=(?i:dv|hdr|hlg|edr|dovi|dolby))|'
+        r'boxset|(?:director|special|(?:multi|dual|[2-9])?audio|(?:hard|soft|[emhc])?sub)' + _PLURAL_S_GUARD_PAT + r'|multi|'
+        + _LANG_ISO3_STRICT_SPLIT_PAT + r'|' + _LANG_FULL_PAT + r'|'
+        r'uncut|rerip|batch|final|full|real|dual|pack|dub|raw|end|fin|'
+        r'big5|' + _LANG_ISO3_PAT + r'|' + _LANG_CORE5_PAT + r'|' + _SHORT_SUB_TAIL_PAT + r'|tv(?=(?i:dv|hdr|hlg|edr|dovi|dolby))|'
         r'v(?=' + _NUM_TECH_ATOM_START_PAT + r')|v(?!' + _NUM_TECH_ATOM_START_PAT + r')\d{1,2}(?![0-9]))'
     )
 
     @classmethod
+    def _get_tech_platform_helpers(cls):
+        cached = getattr(cls, '_TECH_PLATFORM_HELPERS', None)
+        if cached is not None:
+            return cached
+        prefix_re = re.compile(r'(?i)' + cls._TECH_PLATFORM_PREFIX_BODY)
+        ma_direct_re = re.compile(
+            r'(?i)(?:' + cls._LANG_ISO3_STRICT_SPLIT_PAT + r'|' + cls._LANG_FULL_PAT + r'|'
+            + cls._LANG_ISO3_PAT + r'|' + cls._LANG_CORE5_PAT + r'|' + cls._SHORT_SUB_TAIL_PAT
+            + r'|dv(?!d)(?=$|[^a-zA-Z]|(?-i:[A-Z])|p(?:rofile)?\d)'
+            r'|hdr(?!ip)(?=$|[^a-zA-Z]|(?-i:[A-Z])|10)'
+            r'|hlg(?=$|[^a-zA-Z]|(?-i:[A-Z]))'
+            r'|edr(?=$|[^a-zA-Z]|(?-i:[A-Z])|web|blu|bd|dvd|remux|hevc|avc|av1|[hx]26[45]|uhd|fhd|qhd|hd|sd|atmos|truehd|dts|dd|aac|ac3|eac3|flac|opus|pcm|lpcm|2160p|1080p|4k|10bit)'
+            r'|dovi|dolby|'
+            r'web|bd|blu|brrip|dvd|hevc|avc|av1|[hx]26[45]|uhd|fhd|qhd|hd|sd|remux|'
+            r'atmos|truehd|dts|dd|digital|aac|ac3|eac3|flac|opus|pcm|lpcm|2160p|1080p|4k|3d|2k|10bit)'
+        )
+        ma_eff_end_re = re.compile(
+            r'(?i)(?:dv(?!d)(?=$|[^a-zA-Z]|(?-i:[A-Z])|p(?:rofile)?\d)|'
+            r'hdr(?!ip)(?=$|[^a-zA-Z]|(?-i:[A-Z])|10)|'
+            r'hlg(?=$|[^a-zA-Z]|(?-i:[A-Z]))|'
+            r'edr(?=$|[^a-zA-Z]|(?-i:[A-Z])|web|blu|bd|dvd|remux|hevc|avc|av1|[hx]26[45]|uhd|fhd|qhd|hd|sd|atmos|truehd|dts|dd|aac|ac3|eac3|flac|opus|pcm|lpcm|2160p|1080p|4k|10bit)|'
+            r'dovi|dolby)'
+        )
+        ma_mod_step_res = (
+            re.compile(
+                r'(?i)(?:' + cls._KNOWN_PLATFORM_BASE_PAT + r'|' + cls._LANG_FULL_PAT + r'|'
+                r'remastered|theatrical|directors?|collection|complete|extended|internal|restored|specials?'
+                r'|limited|unrated|forced|repack\d*|proper\d*|hybrid|imax|boxset|(?:multi|dual|[2-9])?audios?'
+                r'|multi|dual|uncut|rerip|batch|final|full|real|pack|(?:hard|soft|[emhc])?subs?'
+                r'|dub|raw|end|fin|big5|sdr\d*|tv)'
+            ),
+            re.compile(r'(?i)(?:' + cls._LANG_ISO3_CORE_PAT + r'|' + cls._SUB_EXT_CORE_PAT + r'|sc|tc|gb|multi|dual|[2-9]?audio|sub|director|special)'),
+        )
+        eff_cue_at_re = re.compile(r'(?i)(?:dv|hdr|hlg|edr|dovi|dolby)')
+        sdr_step_re = re.compile(r'(?i)sdr\d*')
+        short_sub_step_re = re.compile(r'(?i)(?:sc|tc|gb)')
+        cached = (prefix_re, ma_direct_re, ma_eff_end_re, ma_mod_step_res, eff_cue_at_re, sdr_step_re, short_sub_step_re)
+        cls._TECH_PLATFORM_HELPERS = cached
+        return cached
+
+    @classmethod
     def _extract_media_tech_flags(cls, text: str, *, include_pixel_dims: bool = False):
         """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。"""
-        pre = cls._normalize_media_tech_text(text)
+        raw_text = str(text or '')
+        tech_cache = getattr(cls, '_EXTRACT_MEDIA_TECH_CACHE', None)
+        if tech_cache is None:
+            tech_cache = {}
+            cls._EXTRACT_MEDIA_TECH_CACHE = tech_cache
+        elif len(tech_cache) >= 8192:
+            tech_cache.clear()
+        cache_key = (raw_text, bool(include_pixel_dims))
+        cached_val = tech_cache.get(cache_key)
+        if cached_val is not None:
+            return set(cached_val[0]), cached_val[1], cached_val[2], cached_val[3], cached_val[4], cached_val[5]
+        pre = cls._normalize_media_tech_text(raw_text)
         resolutions = set()
         unknown_pixel = False
         has_dv = has_hdr = has_sdr = False
         ambiguous_effect = False
+
+        tech_prefix_re, ma_direct_re, ma_eff_end_re, ma_mod_step_res, eff_cue_at_re, sdr_step_re, short_sub_step_re = cls._get_tech_platform_helpers()
+        bt_compiled = getattr(cls, '_TECH_BT_COMPILED', None)
+        if bt_compiled is None:
+            bt_compiled = (
+                re.compile(r'(?i)(?:dv|hdr|hlg|edr|dovi|dolby)'),
+                re.compile(r'(?i)(?:' + cls._LANG_FULL_PAT.replace('hindi(?!gital|vx|rector|sc\\d*)', 'hindi').replace('thai(?!tunes|max|nternal|q(?:iyi)?|tvx)', 'thai') + r')'),
+                re.compile(r'(?i)(?:' + cls._LANG_ISO3_CORE_PAT + r'|' + cls._SUB_EXT_CORE_PAT + r')'),
+                re.compile(r'(?i)(?:ma|tv|sc|tc|gb|nf|iq|tx|cr|yt)'),
+                re.compile(r'(?i)p(?:rofile)?\d+$'),
+                re.compile(
+                    r'(?i)(?:(?:s\d{1,2})?e(?:p(?:s|isodes?)?)?\d{1,4}|(?:ver|rev)\d{1,2}|'
+                    r'(?:part|disc|vol(?:ume)?)\d*|(?:pt|cd)\d{1,2}|(?:19|20)\d{2}|'
+                    r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120))(?![0-9])'
+                ),
+            )
+            cls._TECH_BT_COMPILED = bt_compiled
+        bt_has_cue_re, bt_lang_full_re, bt_iso3_re, bt_short_re, bt_dv_prof_re, bt_num_re = bt_compiled
+
+        def _ma_bridge_ok(src: str, after_ma: int) -> bool:
+            if after_ma >= len(src):
+                return False
+            if ma_direct_re.match(src, after_ma):
+                return True
+            if not bt_has_cue_re.search(src, after_ma):
+                return False
+            end_n = len(src)
+            stack = [after_ma]
+            visited = {after_ma}
+            while stack:
+                p = stack.pop()
+                if p > after_ma and ma_eff_end_re.match(src, p):
+                    return True
+                if p >= end_n:
+                    continue
+                for step_re in ma_mod_step_res:
+                    sm = step_re.match(src, p)
+                    if sm and sm.end() > p:
+                        np = sm.end()
+                        if np not in visited:
+                            visited.add(np)
+                            stack.append(np)
+                        if sm.group(0)[-1:].lower() == 's' and np - p > 3 and (np - 1) not in visited:
+                            visited.add(np - 1)
+                            stack.append(np - 1)
+            return False
+
+        def _prefix_reaches_effect_cue(src: str, start_pos: int) -> bool:
+            """线性 O(N) 记忆化搜索，替代嵌套量词回溯，判定桥接词串后是否可达 DV/HDR 线索。"""
+            if start_pos >= len(src) or not bt_has_cue_re.search(src, start_pos):
+                return False
+            end_n = len(src)
+            stack = [start_pos]
+            visited = {start_pos}
+            while stack:
+                p = stack.pop()
+                if eff_cue_at_re.match(src, p):
+                    return True
+                if p >= end_n:
+                    continue
+                next_pos = []
+                sm_sdr = sdr_step_re.match(src, p)
+                if sm_sdr:
+                    next_pos.append(sm_sdr.end())
+                bm = tech_prefix_re.match(src, p)
+                if bm:
+                    next_pos.append(bm.end())
+                    bval = bm.group(0).lower()
+                    if bval.endswith('s') and len(bval) > 3:
+                        next_pos.append(bm.end() - 1)
+                if src[p:p + 2].lower() == 'ma' and _ma_bridge_ok(src, p + 2):
+                    next_pos.append(p + 2)
+                im = bt_iso3_re.match(src, p)
+                if im:
+                    next_pos.append(im.end())
+                lm = bt_lang_full_re.match(src, p)
+                if lm:
+                    next_pos.append(lm.end())
+                sh = short_sub_step_re.match(src, p)
+                if sh:
+                    next_pos.append(sh.end())
+                for np in next_pos:
+                    if np > p and np not in visited:
+                        visited.add(np)
+                        stack.append(np)
+            return False
 
         def _lex_atoms(src: str, start: int = 0, *, allow_bridge: bool = False):
             pos = start
@@ -16007,40 +16559,17 @@ class QbOptimizerPlus(_PluginBase):
                         pos += fps_m.end()
                         continue
                 if allow_bridge:
-                    bm = cls._TECH_PLATFORM_PREFIX_RE.match(src, pos)
+                    bm = tech_prefix_re.match(src, pos)
                     if bm:
                         found.append((pos, 'bridge', bm.group(0)))
                         pos = bm.end()
                         continue
+                    if src[pos:pos + 2].lower() == 'ma' and _ma_bridge_ok(src, pos + 2):
+                        found.append((pos, 'bridge', src[pos:pos + 2]))
+                        pos += 2
+                        continue
                 return False, found
             return bool(found), found
-
-        def _harvest_partial(src: str, found, fully_consumed: bool):
-            nonlocal unknown_pixel, ambiguous_effect
-            end_of_found = (found[-1][0] + len(found[-1][2])) if found else 0
-            for apos, kind, val in found:
-                if kind == 'res_pi':
-                    resolutions.add(val.lower())
-                elif kind == 'res_k':
-                    if not re.match(r'(?i)4kid(?:s|z|do)?(?![a-z])', src[apos:]):
-                        resolutions.add('2160p' if val.lower() == '4k' else '4320p')
-                elif kind == 'px' and include_pixel_dims:
-                    pm = re.fullmatch(r'(?i)(\d+)x(\d+)([pi])?', val)
-                    if pm:
-                        mapped = cls._PIXEL_DIM_TO_RES.get((pm.group(1), pm.group(2)))
-                        if not mapped:
-                            unknown_pixel = True
-                        else:
-                            if pm.group(3) and pm.group(3).lower() == 'i' and mapped.endswith('p'):
-                                mapped = mapped[:-1] + 'i'
-                            resolutions.add(mapped)
-                elif kind in ('dv', 'hdr'):
-                    atom_end = apos + len(val)
-                    if (fully_consumed or val.lower() not in ('edr', 'hdr', 'dv')
-                            or atom_end < end_of_found
-                            or (val.lower() in ('dv', 'hdr') and apos > 0)
-                            or not re.match(r'[A-Za-z]', src[atom_end:])):
-                        ambiguous_effect = True
 
         fallback_compiled = getattr(cls, '_TECH_FALLBACK_COMPILED', None)
         if fallback_compiled is None:
@@ -16061,20 +16590,212 @@ class QbOptimizerPlus(_PluginBase):
                 ),
                 re.compile(r'(?i)' + codec_lb + r'(4320|2160|1440|1080|720|576|540|480|360|240)([pi])' + res_tail),
                 re.compile(
-                    r'(?i)' + codec_lb + r'([48])k(?!id(?:s|z|do)?(?![a-z]))'
-                    + r'(?=$|[^a-z]|(?-i:[A-Z])|'
-                    + cls._CORE_TECH_NEXT_PAT + r'|' + cls._KNOWN_PLATFORM_PAT + r'|'
-                    + r'(?:8|10|12|16|24)bit|' + cls._SHORT_SUB_TAIL_PAT + r')'
+                    r'(?i)' + codec_lb + r'([48])k(?!(?:id(?:s|z|do)?(?![a-z])|hz(?![a-z])|bps|ib|bits?(?![a-z])|[gmkt]?i?bytes?(?![a-z])|'
+                    r'b(?=$|[^a-zA-Z]|dv(?!d)|hdr|hlg|edr|dovi|dolby|sdr|web|remux|hevc|avc|av1|avs[23]|vc1|mpeg[24]|[hx]26[45]|xvid|divx|'
+                    r'aac|e?ac3|atmos|truehd|dts|dd|flac|lpcm|pcm|opus|mp[23]|uhd|fhd|qhd|hd|sd|complete|repack|proper|nf|amzn|dsnp|atvp|hmax)|m(?![a-z])))'
+                ),
+                re.compile(
+                    r'(?i)(?:' + cls._PIXEL_DIM_GENERAL_PAT + r'|'
+                    r'(?:8|10|12|16|24)bit|' + cls._SHORT_SUB_TAIL_PAT + r'|'
+                    r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi]|(?![0-9]))|'
+                    r'(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|'
+                    r'\d+(?:\.\d+)?[ ._-]?[km]bps|' + cls._FILE_SIZE_TAIL_PAT + r'|'
+                    r'(?:19|20)\d{2}|3d|2k)'
                 ),
                 re.compile(r'(?i)' + codec_lb + r'([1-9]\d{3}|[3-9]\d{2})x([1-9]\d{3}|[2-9]\d{2})([pi])?' + res_tail),
+                re.compile(r'(?i)' + codec_lb + r'[48]k'),
+                re.compile(
+                    r'(?i)' + codec_lb + r'(?:'
+                    r'(?![248]k(?:bd|blu|brrip|batch|boxset|big5|bili|bbc))(?:[1-9]\d*(?:\.\d+)?|0\.\d+)(?:[km]bps|[gmkt]i?b(?!yte))|'
+                    r'(?:[12567]\.[01]|20|21|51|61|71|[1-8])' + cls._CH_UNIT_PAT + r'|'
+                    r'[12567]\.[01](?![0-9])|'
+                    r'(?:8|10|12|16|24)bit|'
+                    r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|'
+                    r'hd(?:cam|ts|tv|rip)|[ufq]hd(?:rip|tv)|(?:web|bd|dvd)(?:dl|rip|remux)|web|bluray|brrip|remux|tvrip|'
+                    r'uhd|fhd|qhd|hevc|avc|av1|avs[23]|xvid|divx|vc1|mpeg[24]|[hx]26[45]|'
+                    r'(?:20|21(?!60[pi])|51|61|71)?(?:atmos|truehd|dtshdma|dtshdhr|dtshd(?!r)|dtsx|dts|eac3|ac3|ddplus|digitalplus|digital|'
+                    r'ddp(?!(?:cm|or|ol|er|ortuguese|olish|ersian|roper|ack|art|aramount|eacock|cok|mtp))|'
+                    r'(?P<eff_guard>dd|bd|hd|sd(?:h|tv)?|3d|(?:dual|multi|[2-9])audios?|'
+                    r'2k(?!(?:hz(?![a-z])|bps|ib|bits?(?![a-z])|[gmkt]?i?bytes?(?![a-z])|'
+                    r'b(?=$|[^a-zA-Z]|dv(?!d)|hdr|hlg|edr|dovi|dolby|sdr|web|remux|hevc|avc|av1|avs[23]|vc1|mpeg[24]|[hx]26[45]|xvid|divx|'
+                    r'aac|e?ac3|atmos|truehd|dts|dd|flac|lpcm|pcm|opus|mp[23]|uhd|fhd|qhd|hd|sd|complete|repack|proper|nf|amzn|dsnp|atvp|hmax)|m(?![a-z]))))|'
+                    r'flac|lpcm|pcm|opus|aac|mp[23])'
+                    r')'
+                ),
             )
             cls._TECH_FALLBACK_COMPILED = fallback_compiled
-        amb_re, res_pi_re, res_k_re, px_re = fallback_compiled
+        amb_re, res_pi_re, res_k_head_re, res_k_tail_extra_re, px_re, raw_k_re, size_rate_re = fallback_compiled
+        non_res_k_re = getattr(cls, '_NON_RES_K_EXCLUSION_RE', None)
+        if non_res_k_re is None:
+            non_res_k_re = re.compile(
+                r'(?i)(?:4kid(?:s|z|do)?(?![a-z])|[48]k(?:hz(?![a-z])|bps|ib|bits?(?![a-z])|[gmkt]?i?bytes?(?![a-z])|'
+                r'b(?=$|[^a-zA-Z]|dv(?!d)|hdr|hlg|edr|dovi|dolby|sdr|web|remux|hevc|avc|av1|avs[23]|vc1|mpeg[24]|[hx]26[45]|xvid|divx|'
+                r'aac|e?ac3|atmos|truehd|dts|dd|flac|lpcm|pcm|opus|mp[23]|uhd|fhd|qhd|hd|sd|complete|repack|proper|nf|amzn|dsnp|atvp|hmax)|m(?![a-z])))'
+            )
+            cls._NON_RES_K_EXCLUSION_RE = non_res_k_re
 
-        for chunk in cls._TECH_CHUNK_RE.findall(pre):
+        def _at_res_k_tail(src: str, pos: int) -> bool:
+            if pos >= len(src) or not cls._is_ascii_alnum(src[pos]):
+                return True
+            if cls._match_platform_release(src, pos) >= 0:
+                return True
+            h_tail = cls._get_media_tail_helpers()
+            core_re, dv_bad_re = h_tail[0], h_tail[15]
+            for head_re, is_core in ((res_k_tail_extra_re, False), (core_re, True)):
+                m = head_re.match(src, pos)
+                if not m:
+                    continue
+                if cls._at_media_tail_next(src, m.end()):
+                    return True
+                for e in range(m.end() - 1, pos + 1, -1):
+                    if not cls._at_media_tail_next(src, e):
+                        continue
+                    sub = src[pos:e]
+                    sub_l = sub.lower()
+                    if is_core:
+                        if sub_l == 'dv' and dv_bad_re.match(src, e):
+                            continue
+                        if sub_l == 'tv' and not re.match(r'(?i)(?:dv(?!d)|hdr(?!ip)|hlg|edr|dovi|dolby)', src[e:]):
+                            continue
+                    if head_re.fullmatch(sub):
+                        return True
+            return False
+
+        def _match_res_k(src: str, pos: int):
+            m = res_k_head_re.match(src, pos)
+            return m if (m and _at_res_k_tail(src, m.end())) else None
+
+        def _iter_res_k(src: str):
+            for m in res_k_head_re.finditer(src):
+                if _at_res_k_tail(src, m.end()):
+                    yield m
+
+        def _harvest_partial(src: str, found, fully_consumed: bool):
+            nonlocal unknown_pixel, ambiguous_effect
+            end_of_found = (found[-1][0] + len(found[-1][2])) if found else 0
+            for apos, kind, val in found:
+                if kind == 'res_pi':
+                    resolutions.add(val.lower())
+                elif kind == 'res_k':
+                    if not non_res_k_re.match(src, apos):
+                        if fully_consumed or _match_res_k(src, apos):
+                            resolutions.add('2160p' if val.lower() == '4k' else '4320p')
+                        else:
+                            unknown_pixel = True
+                elif kind == 'px' and include_pixel_dims:
+                    pm = re.fullmatch(r'(?i)(\d+)x(\d+)([pi])?', val)
+                    if pm:
+                        mapped = cls._PIXEL_DIM_TO_RES.get((pm.group(1), pm.group(2)))
+                        if not mapped:
+                            unknown_pixel = True
+                        else:
+                            if pm.group(3) and pm.group(3).lower() == 'i' and mapped.endswith('p'):
+                                mapped = mapped[:-1] + 'i'
+                            resolutions.add(mapped)
+                elif kind in ('dv', 'hdr'):
+                    atom_end = apos + len(val)
+                    if (fully_consumed or val.lower() not in ('edr', 'hdr', 'dv')
+                            or atom_end < end_of_found
+                            or (val.lower() in ('dv', 'hdr') and apos > 0)
+                            or not re.match(r'[A-Za-z]', src[atom_end:])):
+                        ambiguous_effect = True
+
+        def _backtrack_has_effect(src: str, start_pos: int = 0) -> bool:
+            if start_pos >= len(src) or not bt_has_cue_re.search(src, start_pos):
+                return False
+            end_n = len(src)
+            memo = {}
+
+            def _dfs(pos: int, saw_eff: bool, saw_r: bool) -> bool:
+                if pos == end_n:
+                    return saw_eff
+                state = (pos, saw_eff, saw_r)
+                if state in memo:
+                    return memo[state]
+                memo[state] = False
+                cands = []
+                m = cls._TECH_LEXER_ATOM_RE.match(src, pos)
+                if m:
+                    kind = m.lastgroup
+                    val_l = m.group(0).lower()
+                    is_r = kind in ('px', 'res_pi', 'res_k')
+                    is_e = kind in ('dv', 'hdr')
+                    cands.append((m.end(), is_e, kind in ('dv', 'hdr') and val_l != 'edr', is_r))
+                    if kind == 'dv' and src[pos:pos + 3].lower() == 'dvd':
+                        cands.append((pos + 3, False, False, False))
+                    if kind == 'other':
+                        if val_l in ('sdh', 'sdtv', 'ddp', 'hdtv', 'hdrip', 'hdcam', 'hdts'):
+                            cands.append((pos + 2, False, False, False))
+                        elif val_l in ('uhdtv', 'uhdrip', 'fhdtv', 'fhdrip', 'qhdtv', 'qhdrip', 'dtsx', 'dtshd'):
+                            cands.append((pos + 3, False, False, False))
+                        elif val_l in ('dtshdma', 'dtshdhr'):
+                            cands.append((pos + 5, False, False, False))
+                            cands.append((pos + 3, False, False, False))
+                    elif kind == 'sdr':
+                        cands.append((pos + 2, False, False, False))
+                bm = tech_prefix_re.match(src, pos)
+                if bm:
+                    cands.append((bm.end(), False, False, False))
+                    bval = bm.group(0).lower()
+                    if bval.endswith('s') and len(bval) > 3 and (
+                        bval[:-1] in ('audio', 'dualaudio', 'multiaudio', 'sub', 'esub', 'msub', 'hsub', 'csub', 'hardsub', 'softsub', 'director', 'special')
+                        or (len(bval) == 7 and bval[0] in '23456789' and bval[1:-1] == 'audio')
+                    ):
+                        cands.append((bm.end() - 1, False, False, False))
+                lm = bt_lang_full_re.match(src, pos)
+                if lm:
+                    cands.append((lm.end(), False, False, False))
+                im = bt_iso3_re.match(src, pos)
+                if im:
+                    cands.append((im.end(), False, False, False))
+                sm = bt_short_re.match(src, pos)
+                if sm:
+                    cands.append((sm.end(), False, False, False))
+                nm = bt_num_re.match(src, pos)
+                if nm and (not nm.group(0)[0].isdigit() or len(nm.group(0)) == 4 or saw_r):
+                    cands.append((nm.end(), False, False, False))
+                seen = set()
+                for npos, is_e, allow_prof, is_r in cands:
+                    nsaw_r = saw_r or is_r
+                    if npos <= pos or (npos, is_e, nsaw_r) in seen:
+                        continue
+                    seen.add((npos, is_e, nsaw_r))
+                    if allow_prof and pos > start_pos and npos < end_n and bt_dv_prof_re.match(src[npos:]):
+                        memo[state] = True
+                        return True
+                    if _dfs(npos, saw_eff or is_e, nsaw_r):
+                        memo[state] = True
+                        return True
+                return False
+
+            return _dfs(start_pos, False, False)
+
+        chunks = list(cls._TECH_CHUNK_RE.findall(pre))
+        idx_chunk = 0
+        while idx_chunk < len(chunks):
+            chunk = chunks[idx_chunk]
+            idx_chunk += 1
             ok, atoms = _lex_atoms(chunk, 0, allow_bridge=False)
             if not ok or not atoms:
                 ext_ok, ext_atoms = _lex_atoms(chunk, 0, allow_bridge=True)
+                if not ext_ok and '.' in chunk:
+                    sub_chunks = [part for part in chunk.split('.') if part]
+                    if len(sub_chunks) > 1:
+                        _harvest_partial(chunk, ext_atoms, False)
+                        if not _lex_atoms(sub_chunks[-1], 0, allow_bridge=True)[0]:
+                            if not ambiguous_effect and _backtrack_has_effect(chunk, 0):
+                                ambiguous_effect = True
+                            for dm in size_rate_re.finditer(chunk):
+                                if dm.end() < len(chunk):
+                                    if dm.group('eff_guard') is not None and not _prefix_reaches_effect_cue(chunk, dm.end()):
+                                        continue
+                                    t_ok, t_atoms = _lex_atoms(chunk, dm.end(), allow_bridge=True)
+                                    if t_atoms:
+                                        _harvest_partial(chunk, t_atoms, t_ok)
+                                    if not t_ok and not ambiguous_effect and _backtrack_has_effect(chunk, dm.end()):
+                                        ambiguous_effect = True
+                        chunks[idx_chunk:idx_chunk] = sub_chunks
+                        continue
                 _harvest_partial(chunk, ext_atoms, ext_ok)
                 if amb_re.search(chunk):
                     ambiguous_effect = True
@@ -16083,11 +16804,30 @@ class QbOptimizerPlus(_PluginBase):
                     if rm.end() < len(chunk):
                         t_ok, t_atoms = _lex_atoms(chunk, rm.end(), allow_bridge=True)
                         _harvest_partial(chunk, t_atoms, t_ok)
-                for km in res_k_re.finditer(chunk):
+                        if not t_ok and not ambiguous_effect and _backtrack_has_effect(chunk, rm.end()):
+                            ambiguous_effect = True
+                for km in _iter_res_k(chunk):
                     resolutions.add('2160p' if km.group(1) == '4' else '4320p')
                     if km.end() < len(chunk):
                         t_ok, t_atoms = _lex_atoms(chunk, km.end(), allow_bridge=True)
                         _harvest_partial(chunk, t_atoms, t_ok)
+                        if not t_ok and not ambiguous_effect and _backtrack_has_effect(chunk, km.end()):
+                            ambiguous_effect = True
+                for rk in raw_k_re.finditer(chunk):
+                    if not non_res_k_re.match(chunk, rk.start()) and not _match_res_k(chunk, rk.start()):
+                        unknown_pixel = True
+                if not ext_ok:
+                    if not ambiguous_effect and _backtrack_has_effect(chunk, 0):
+                        ambiguous_effect = True
+                    for dm in size_rate_re.finditer(chunk):
+                        if dm.end() < len(chunk):
+                            if dm.group('eff_guard') is not None and not _prefix_reaches_effect_cue(chunk, dm.end()):
+                                continue
+                            t_ok, t_atoms = _lex_atoms(chunk, dm.end(), allow_bridge=True)
+                            if t_atoms:
+                                _harvest_partial(chunk, t_atoms, t_ok)
+                            if not t_ok and not ambiguous_effect and _backtrack_has_effect(chunk, dm.end()):
+                                ambiguous_effect = True
                 if include_pixel_dims:
                     for pm in px_re.finditer(chunk):
                         mapped = cls._PIXEL_DIM_TO_RES.get((pm.group(1), pm.group(2)))
@@ -16100,6 +16840,8 @@ class QbOptimizerPlus(_PluginBase):
                         if pm.end() < len(chunk):
                             t_ok, t_atoms = _lex_atoms(chunk, pm.end(), allow_bridge=True)
                             _harvest_partial(chunk, t_atoms, t_ok)
+                            if not t_ok and not ambiguous_effect and _backtrack_has_effect(chunk, pm.end()):
+                                ambiguous_effect = True
                 continue
             for _, kind, val in atoms:
                 if kind == 'res_pi':
@@ -16122,6 +16864,7 @@ class QbOptimizerPlus(_PluginBase):
                     has_hdr = True
                 elif kind == 'sdr':
                     has_sdr = True
+        tech_cache[cache_key] = (frozenset(resolutions), has_dv, has_hdr, has_sdr, unknown_pixel, ambiguous_effect)
         return resolutions, has_dv, has_hdr, has_sdr, unknown_pixel, ambiguous_effect
 
     @classmethod
@@ -16141,9 +16884,9 @@ class QbOptimizerPlus(_PluginBase):
                 return set()
             text = ' '.join([name] + [str(self._field(row, field) or '') for field in (
                 'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality')])
-            resolutions, has_dv, has_hdr, _, _, ambiguous_effect = self._extract_media_tech_flags(
+            resolutions, has_dv, has_hdr, _, unknown_pixel, ambiguous_effect = self._extract_media_tech_flags(
                 text, include_pixel_dims=False)
-            if len(resolutions) != 1:
+            if unknown_pixel or len(resolutions) != 1:
                 return set()
             if ambiguous_effect and not has_dv:
                 return set()
@@ -16172,9 +16915,9 @@ class QbOptimizerPlus(_PluginBase):
 
     @staticmethod
     def _normalize_pack_name(name):
-        text = unicodedata.normalize('NFKC', name)
-        return ''.join('-' if unicodedata.category(c) == 'Pd' or c == '−' else
-                       '~' if c in '〜～∼⁓' else 'x' if c in '×✕✖⨉⨯' else c for c in text)
+        if isinstance(name, str) and name.isascii():
+            return name
+        return _normalize_pack_name_non_ascii(name)
 
     def _season_pack_version(self, row, name):
         if self._audit_media_type(self._field(row, 'type')) != MediaType.TV.value:
@@ -16236,20 +16979,61 @@ class QbOptimizerPlus(_PluginBase):
         r'atmos(?:[ ._-]?[1257]\.[01])?)(?![a-z0-9])')
     _EP_KW_SEP_PAT = r'[^a-zA-Z0-9]{0,8}(?:(?i:no)\.?[^a-zA-Z0-9]{0,8})?'
     _E_SINGLE_SEP_PAT = r'[^a-zA-Z0-9]{0,8}(?:(?:(?<![a-zA-Z])no|(?-i:No))\.?[^a-zA-Z0-9]{0,8})?'
-    _PACK_RESIDUAL = re.compile(
-        r'(?i)(?<![a-z0-9])S0*\d+(?=E|[^a-z0-9]|$)|'
-        r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + _EP_KW_SEP_PAT + r'|e' + _E_SINGLE_SEP_PAT + r')\d+|'
-        r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + _EP_KW_SEP_PAT + r'|e' + _E_SINGLE_SEP_PAT + r')'
-        + _ROMAN_RANGE_PAT + _ROMAN_SEASON_TAIL_PAT + r'|'
-        r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + _EP_KW_SEP_PAT + r'|E' + _E_SINGLE_SEP_PAT + r')\d+|'
-        r'(?<![a-z0-9])e(?:' + _ROMAN_EP_NOSEP_PAT + r'|'
-        r'[\s._\-:#\(\[\{【「『<]+no\.?[\s._\-:#\(\[\{【「『<]*' + _ROMAN_RANGE_PAT + r'|'
-        r'[\s._\-:#\(\[\{【「『<]+(?:' + _ROMAN_RANGE_MULTI_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
-        r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?' + _ROMAN_RANGE_PAT + r')' + _ROMAN_SEASON_TAIL_PAT + r'|'
-        r'(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*\d{1,4}(?:v\d{1,2})?' + _GLUED_SEASON_TAIL_PAT + r'|'
-        r'(?<![a-z0-9])\d{1,3}\s*[x×]\s*\d{1,4}(?:v\d{1,2})?' + _GLUED_SEASON_TAIL_PAT + r'|'
-        r'第[^/\\季]{1,16}?[集话話期回]|(?:\d+|[零〇一二两兩三四五六七八九十百千]+)\s*[集话話期回]|'
-        r'(?<![a-z0-9])' + _ROMAN_RANGE_PAT + r'\s*[集话話期回]')
+    @classmethod
+    def _has_pack_residual(cls, text: str) -> bool:
+        """延迟编译轻量规则并调用统一后缀校验，检测片段中是否残留未消费的季/集/罗马/NofM/NxM 标记。"""
+        if not text:
+            return False
+        compiled = getattr(cls, '_PACK_RESIDUAL_COMPILED', None)
+        if compiled is None:
+            direct_re = re.compile(
+                r'(?i)(?<![a-z0-9])S0*\d+(?=E|[^a-z0-9]|$)|'
+                r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + cls._EP_KW_SEP_PAT + r'|E' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                r'第[^/\\季]{1,16}?[集话話期回]|(?:\d+|[零〇一二两兩三四五六七八九十百千]+)\s*[集话話期回]|'
+                r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*[集话話期回]'
+            )
+            roman_tok_ci = re.compile(r'(?i)' + cls._ROMAN_RANGE_PAT)
+            roman_tok_multi = re.compile(r'(?i)(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|x|i|v|l)')
+            roman_pats = (
+                (re.compile(r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')(?P<tok>' + cls._ROMAN_RANGE_PAT + r')'), roman_tok_ci, False, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])e(?P<tok>' + cls._ROMAN_EP_NOSEP_PAT + r')'), re.compile(r'(?i)' + cls._ROMAN_EP_NOSEP_PAT), False, 2),
+                (re.compile(r'(?i)(?<![a-z0-9])e[\s._\-:#\(\[\{【「『<]+no\.?[\s._\-:#\(\[\{【「『<]*(?P<tok>' + cls._ROMAN_RANGE_PAT + r')'), roman_tok_ci, False, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])e[\s._\-:#\(\[\{【「『<]+(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))'), roman_tok_multi, True, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])e[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<tok>' + cls._ROMAN_RANGE_PAT + r')'), roman_tok_ci, False, 1),
+            )
+            glued_num_pats = (
+                (re.compile(r'(?i)(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*(?P<d>\d+)'), 4),
+                (re.compile(r'(?i)(?<![a-z0-9])\d{1,3}\s*[x×]\s*(?P<d>\d+)'), 4),
+            )
+            compiled = (direct_re, roman_pats, glued_num_pats)
+            cls._PACK_RESIDUAL_COMPILED = compiled
+        direct_re, roman_pats, glued_num_pats = compiled
+        if direct_re.search(text):
+            return True
+        for r_pat, r_tok_re, r_dot_guard, r_min_len in roman_pats:
+            if cls._search_with_tail(
+                r_pat, text, cls._at_roman_season_tail,
+                tok_group='tok', tok_re=r_tok_re, single_dot_guard=r_dot_guard, min_tok_len=r_min_len,
+            ):
+                return True
+        for g_pat, max_d in glued_num_pats:
+            scan = 0
+            n = len(text)
+            while scan <= n:
+                m = g_pat.search(text, scan)
+                if not m:
+                    break
+                ds, de = m.start('d'), m.end('d')
+                for d_len in range(min(max_d, de - ds), 0, -1):
+                    cand = ds + d_len
+                    vm = re.match(r'(?i)v\d{1,2}', text[cand:])
+                    if vm and cls._at_glued_season_tail(text, cand + vm.end()):
+                        return True
+                    if cls._at_glued_season_tail(text, cand):
+                        return True
+                scan = m.start() + 1
+        return False
 
     @classmethod
     def _dir_has_residual_episode(cls, directory: str) -> bool:
@@ -16257,130 +17041,193 @@ class QbOptimizerPlus(_PluginBase):
         if not directory:
             return False
         raw = str(directory).replace('\\', '/')
-        if re.search(
-            r'(?i)(?:e|ep|eps|episodes?)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*[集话話期回]',
-            raw,
-        ):
-            return True
-        norm = cls._normalize_pack_name(raw)
+        comp_cache = getattr(cls, '_DIR_RESIDUAL_COMP_CACHE', None)
+        if comp_cache is None:
+            comp_cache = {}
+            cls._DIR_RESIDUAL_COMP_CACHE = comp_cache
+        elif len(comp_cache) >= 8192:
+            comp_cache.clear()
         compiled_ep = getattr(cls, '_DIR_RESIDUAL_EP_COMPILED', None)
         if compiled_ep is None:
-            compiled_ep = (
-                re.compile(
-                    r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}'
-                    r'(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')\d+|'
-                    r'(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')'
-                    + cls._ROMAN_RANGE_PAT + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + cls._EP_KW_SEP_PAT + r'|E' + cls._E_SINGLE_SEP_PAT + r')\d+|'
-                    r'(?<=[a-z0-9])(?:episodes?|eps)' + cls._EP_KW_SEP_PAT + r'\d+|'
-                    r'(?:episodes?)' + cls._EP_KW_SEP_PAT + r'(?:'
-                    + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<![a-z0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?:'
-                    + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?:\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT
-                    + r'|(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')' + cls._ROMAN_SEASON_TAIL_PAT + r')|'
-                    r'(?<![a-z0-9])e(?:' + cls._ROMAN_EP_NOSEP_PAT + r'|'
-                    r'[\s._\-:#\(\[\{【「『<]*no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
-                    r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<=[0-9])e(?:' + cls._ROMAN_EP_NOSEP_PAT + r'|'
-                    r'[\s._\-:#\(\[\{【「『<]*no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))|'
-                    r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<=(?:19|20)\d{2})e[ivxl]' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT
-                ),
-                re.compile(
-                    r'(?<=[a-zA-Z0-9])E(?:'
-                    + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'|'
-                    r'[\s._\-:#\(\[\{【「『<]*(?i:no)(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x)|'
-                    r'[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'
-                    r')' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<=[a-z0-9])E[IVXL]' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<=[a-z0-9])E[\s._\-:#\(\[\{【「『<]+(?:I|V|X|L(?!\.[a-z](?:\.|$)))' + cls._ROMAN_SEASON_TAIL_PAT + r'|'
-                    r'(?<=[a-zA-Z0-9])E[pP]s?(?:'
-                    r'[\s._\-:#\(\[\{【「『<]*(?i:no)(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')|'
-                    + cls._ROMAN_RANGE_MULTI_PAT.upper()
-                    + r')' + cls._ROMAN_SEASON_TAIL_PAT
-                ),
-                re.compile(
-                    r'(?<=[a-z0-9])E[pP]s?' + cls._EP_KW_SEP_PAT + r'\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT
-                    + r'|(?i:(?<=[a-z0-9])ep0\d+|(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'\d{1,4}' + cls._GLUED_SEASON_TAIL_PAT + r')'
-                ),
-                re.compile(r'(?<=[A-Z])E[pP]s?(?:' + cls._EP_KW_SEP_PAT + r')(\d{1,4})' + cls._GLUED_SEASON_TAIL_PAT),
-                re.compile(
-                    r'(?<=[a-z0-9])E(?:\d{1,4}|'
-                    r'[\s._\-:#\(\[\{【「『<]*(?i:no\.?)[\s._\-:#\(\[\{【「『<]*\d{1,4}|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?\d{1,4})'
-                    + cls._GLUED_SEASON_TAIL_PAT + r'|'
-                    r'(?i:(?<=[0-9])e(?:\d{1,4}|'
-                    r'[\s._\-:#\(\[\{【「『<]*no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?\d{1,4})'
-                    + cls._GLUED_SEASON_TAIL_PAT + r')'
-                ),
-                re.compile(
-                    r'(?<=[A-Z])E(?:[\s._\-:#\(\[\{【「『<]*(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(\d{1,4})|'
-                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(\d{1,4})|(\d{1,4}))'
-                    + cls._GLUED_SEASON_TAIL_PAT
-                ),
-                re.compile(r'(?i)(?<![0-9])\d{1,3}\s*[x×]\s*\d{1,4}(?:v\d{1,2})?' + cls._GLUED_SEASON_TAIL_PAT),
+            ep_direct_re = re.compile(
+                r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}'
+                r'(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                r'(?<![a-z0-9])(?:(?:EP|Eps|Episode|Episodes)' + cls._EP_KW_SEP_PAT + r'|E' + cls._E_SINGLE_SEP_PAT + r')\d+|'
+                r'(?<=[a-z0-9])(?:episodes?|eps)' + cls._EP_KW_SEP_PAT + r'\d+'
             )
+            tok_num_card = re.compile(r'(?i)(?:' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')')
+            tok_range_all = re.compile(r'(?i)(?:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')')
+            tok_multi_all = re.compile(r'(?i)(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|i|v|l)')
+            tok_multi_x = re.compile(r'(?i)(?:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x)')
+            tok_roman_range = re.compile(r'(?i)' + cls._ROMAN_RANGE_PAT)
+            tok_ep_nosep = re.compile(r'(?i)' + cls._ROMAN_EP_NOSEP_PAT)
+            tok_multi_up = re.compile(cls._ROMAN_RANGE_MULTI_PAT.upper())
+            ep_roman_pats = (
+                (re.compile(r'(?i)(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*\d+[^a-z0-9]{0,8}(?:(?:ep|eps|episodes?)' + cls._EP_KW_SEP_PAT + r'|e' + cls._E_SINGLE_SEP_PAT + r')(?P<tok>' + cls._ROMAN_RANGE_PAT + r')'), tok_roman_range, False, 1),
+                (re.compile(r'(?i)(?:episodes?)' + cls._EP_KW_SEP_PAT + r'(?P<tok>' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')'), tok_num_card, False, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?P<tok>' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')'), tok_num_card, False, 1),
+                (re.compile(r'(?i)(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?P<tok>' + cls._ROMAN_NUM_PAT + r'|' + cls._EN_CARDINAL_PAT + r')'), tok_num_card, False, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])e(?P<tok>' + cls._ROMAN_EP_NOSEP_PAT + r')'), tok_ep_nosep, False, 2),
+                (re.compile(r'(?i)(?<![a-z0-9])e[\s._\-:#\(\[\{【「『<]*no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?P<tok>' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'), tok_range_all, False, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])e[\s._\-:#\(\[\{【「『<]+(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))'), tok_multi_all, True, 1),
+                (re.compile(r'(?i)(?<![a-z0-9])e[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<tok>' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'), tok_range_all, False, 1),
+                (re.compile(r'(?i)(?<=[0-9])e(?P<tok>' + cls._ROMAN_EP_NOSEP_PAT + r')'), tok_ep_nosep, False, 2),
+                (re.compile(r'(?i)(?<=[0-9])e[\s._\-:#\(\[\{【「『<]*no(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?P<tok>' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'), tok_range_all, False, 1),
+                (re.compile(r'(?i)(?<=[0-9])e[\s._\-:#\(\[\{【「『<]+(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x|(?:i|v|l)(?!\.[a-z](?:\.|$)))'), tok_multi_all, True, 1),
+                (re.compile(r'(?i)(?<=[0-9])e[\s._\-:]*[#\(\[\{【「『<]\s*(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<tok>' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r')'), tok_range_all, False, 1),
+                (re.compile(r'(?i)(?<=(?:19|20)\d{2})e(?P<tok>[ivxl])'), None, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])E(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r')'), tok_multi_up, False, 2),
+                (re.compile(r'(?<=[a-zA-Z0-9])E[\s._\-:#\(\[\{【「『<]*(?i:no)(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?P<tok>(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))'), tok_range_all, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])E[\s._\-:#\(\[\{【「『<]+(?P<tok>(?i:' + cls._ROMAN_RANGE_MULTI_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'|x))'), tok_multi_x, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])E[\s._\-:]*[#\(\[\{【「『<]\s*(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<tok>(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))'), tok_range_all, False, 1),
+                (re.compile(r'(?<=[a-z0-9])E(?P<tok>[IVXL])'), None, False, 1),
+                (re.compile(r'(?<=[a-z0-9])E[\s._\-:#\(\[\{【「『<]+(?P<tok>I|V|X|L(?!\.[a-z](?:\.|$)))'), None, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])E[pP]s?[\s._\-:#\(\[\{【「『<]*(?i:no)(?:\.[\s._\-:#\(\[\{【「『<]*|[\s._\-:#\(\[\{【「『<]+)(?P<tok>(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))'), tok_range_all, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])E[pP]s?[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<tok>(?i:' + cls._ROMAN_RANGE_PAT + r'|' + cls._EN_CARDINAL_PAT + r'|' + cls._EN_ORDINAL_PAT + r'))'), tok_range_all, False, 1),
+                (re.compile(r'(?<=[a-zA-Z0-9])E[pP]s?(?P<tok>' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r')'), tok_multi_up, False, 2),
+            )
+            ep_glued_comp_pats = (
+                (re.compile(r'(?i)(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?P<d>\d+)'), 4, False),
+                (re.compile(r'(?i)(?<![0-9])\d{1,4}[\s._\-]*of[\s._\-]*(?P<d>\d+)'), 4, True),
+            )
+            ep_re3_direct = re.compile(r'(?i)(?<=[a-z0-9])ep0\d+')
+            ep_re3_glued = (
+                re.compile(r'(?<=[a-z0-9])E[pP]s?' + cls._EP_KW_SEP_PAT + r'(?P<d>\d+)'),
+                re.compile(r'(?i)(?<=[0-9])(?:ep|eps)' + cls._EP_KW_SEP_PAT + r'(?P<d>\d+)'),
+            )
+            ep_re4 = re.compile(r'(?<=[A-Z])E[pP]s?(?:' + cls._EP_KW_SEP_PAT + r')(?P<d>\d+)')
+            ep_re5 = (
+                re.compile(
+                    r'(?<=[a-z0-9])E(?:[\s._\-:#\(\[\{【「『<]*(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?P<d>\d+)|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<d2>\d+)|(?P<d3>\d+))'
+                ),
+                re.compile(
+                    r'(?i)(?<=[0-9])e(?:[\s._\-:#\(\[\{【「『<]*no\.?[\s._\-:#\(\[\{【「『<]*(?P<d>\d+)|'
+                    r'[\s._\-:#\(\[\{【「『<]+(?:no\.?[\s._\-:#\(\[\{【「『<]*)?(?P<d2>\d+)|(?P<d3>\d+))'
+                ),
+            )
+            ep_re6 = re.compile(
+                r'(?<=[A-Z])E(?:[\s._\-:#\(\[\{【「『<]*(?i:no\.?)[\s._\-:#\(\[\{【「『<]*(?P<d>\d+)|'
+                r'[\s._\-:#\(\[\{【「『<]+(?:(?i:no\.?)[\s._\-:#\(\[\{【「『<]*)?(?P<d2>\d+)|(?P<d3>\d+))'
+            )
+            ep_re7 = re.compile(r'(?i)(?<![0-9])\d{1,3}\s*[x×]\s*(?P<d>\d+)')
+            compiled_ep = (ep_direct_re, ep_roman_pats, ep_glued_comp_pats, ep_re3_direct, ep_re3_glued, ep_re4, ep_re5, ep_re6, ep_re7)
             cls._DIR_RESIDUAL_EP_COMPILED = compiled_ep
-        ep_re1, ep_re2, ep_re3, ep_re4, ep_re5, ep_re6, ep_re7 = compiled_ep
-        for comp in norm.split('/'):
-            if not comp:
-                continue
-            if ep_re1.search(comp) or ep_re2.search(comp):
-                return True
-            stripped = cls._PACK_TECH.sub(' \x01tech ', cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', comp))
-            stripped_no_year = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' \x01tech ', stripped)
-            if ep_re3.search(stripped_no_year):
-                return True
-            for m_ep in ep_re4.finditer(stripped_no_year):
-                prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ep.start() + 2])
-                if not (prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS):
-                    return True
-            if ep_re5.search(stripped_no_year):
-                return True
-            for m_ue in ep_re6.finditer(stripped_no_year):
-                prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ue.start() + 1])
-                if prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS:
+        ep_direct_re, ep_roman_pats, ep_glued_comp_pats, ep_re3_direct, ep_re3_glued, ep_re4, ep_re5, ep_re6, ep_re7 = compiled_ep
+
+        def _iter_glued_d(pat, txt, *, max_d=4, opt_ver=False):
+            scan = 0
+            n = len(txt)
+            while scan <= n:
+                m = pat.search(txt, scan)
+                if not m:
+                    return
+                ds = de = -1
+                for g in ('d', 'd2', 'd3'):
+                    if g in pat.groupindex and m.start(g) >= 0:
+                        ds, de = m.start(g), m.end(g)
+                        break
+                found_end = None
+                for d_len in range(min(max_d, de - ds), 0, -1):
+                    cand = ds + d_len
+                    if opt_ver:
+                        vm = re.match(r'(?i)v\d{1,2}', txt[cand:])
+                        if vm and cls._at_glued_season_tail(txt, cand + vm.end()):
+                            found_end = cand + vm.end()
+                            break
+                    if cls._at_glued_season_tail(txt, cand):
+                        found_end = cand
+                        break
+                if found_end is not None:
+                    yield m
+                    scan = found_end
                     continue
-                return True
-            if ep_re7.search(stripped):
-                return True
-            if re.search(
-                r'(?i)(?<![a-z0-9])\d{1,4}v\d{1,2}(?![a-z0-9])|'
-                r'[\(\[\{【「『<]\s*v\d{1,2}\s*[\)\]\}\}】」』>][\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
-                r'(?<![a-z0-9])v\d{1,2}[\s._\-:#\(\[\{【「『<]+\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
-                r'(?:(?<![a-z0-9])(?:seasons?|series|s)|(?<=[a-zA-Z0-9])(?-i:S)|(?<=[a-z])s)[\s._\-:#\(\[\{【「『<]*\d{1,3}[\s._\)\]\}\}】」』>]*'
-                r'[\(\[\{【「『<#]+\s*(?:no\.?[\s._\-:#]*)?\d{1,4}(?:v\d{1,2})?(?![a-z0-9])',
-                stripped_no_year,
+                scan = m.start() + 1
+
+        def _check_raw_comp(raw_comp: str) -> bool:
+            if not raw_comp.isascii() and re.search(
+                r'(?i)(?:e|ep|eps|episodes?)[\s._\-:#\(\[\{【「『<]*[\u2160-\u217f]|[\u2160-\u217f]+\s*[集话話期回]',
+                raw_comp,
             ):
                 return True
-            no_season_no = re.sub(
-                r'(?i)(?<![a-z0-9])(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}',
-                ' ',
-                stripped_no_year,
-            )
-            if re.search(r'(?i)(?<![a-z0-9])no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])', no_season_no):
-                return True
-            if re.search(
-                r'(?i)第[^/\\季]{1,16}?[集话話期回]|(?:\d+|[零〇一二两兩三四五六七八九十百千]+)\s*[集话話期回]|'
-                r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*[集话話期回]',
-                comp,
-            ) or re.search(
-                r'(?<=[a-zA-Z0-9])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*[集话話期回]|'
-                r'(?<=[a-z])[IVXL]\s*[集话話期回]',
-                comp,
-            ):
-                return True
-            for rm in re.finditer(r'(?<=[A-Z0-9])([IVXL])\s*[集话話期回]', comp):
-                word_m = re.search(r'([A-Za-z]+)$', comp[:rm.end(1)])
-                if not (word_m and word_m.group(1).lower() in cls._CN_ROMAN_SINGLE_EXCLUSIONS):
+            norm_comp = cls._normalize_pack_name(raw_comp)
+            for comp in norm_comp.split('/'):
+                if not comp:
+                    continue
+                if ep_direct_re.search(comp):
                     return True
+                for r_pat, r_tok_re, r_dot_guard, r_min_len in ep_roman_pats:
+                    if cls._search_with_tail(
+                        r_pat, comp, cls._at_roman_season_tail,
+                        tok_group='tok', tok_re=r_tok_re, single_dot_guard=r_dot_guard, min_tok_len=r_min_len,
+                    ):
+                        return True
+                for g_pat, max_d, opt_v in ep_glued_comp_pats:
+                    if next(_iter_glued_d(g_pat, comp, max_d=max_d, opt_ver=opt_v), None) is not None:
+                        return True
+                stripped = cls._PACK_TECH.sub(' \x01tech ', cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', comp))
+                stripped_no_year = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' \x01tech ', stripped)
+                if ep_re3_direct.search(stripped_no_year):
+                    return True
+                for g_pat in ep_re3_glued:
+                    if next(_iter_glued_d(g_pat, stripped_no_year), None) is not None:
+                        return True
+                for m_ep in _iter_glued_d(ep_re4, stripped_no_year):
+                    prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ep.start() + 2])
+                    if not (prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS):
+                        return True
+                for g_pat in ep_re5:
+                    if next(_iter_glued_d(g_pat, stripped_no_year), None) is not None:
+                        return True
+                for m_ue in _iter_glued_d(ep_re6, stripped_no_year):
+                    prefix_m = re.search(r'([A-Za-z]+)$', stripped_no_year[:m_ue.start() + 1])
+                    if prefix_m and prefix_m.group(1).lower() in cls._GLUED_EP_UPPER_EXCLUSIONS:
+                        continue
+                    return True
+                if next(_iter_glued_d(ep_re7, stripped, max_d=4, opt_ver=True), None) is not None:
+                    return True
+                if re.search(
+                    r'(?i)(?<![a-z0-9])\d{1,4}v\d{1,2}(?![a-z0-9])|'
+                    r'[\(\[\{【「『<]\s*v\d{1,2}\s*[\)\]\}\}】」』>][\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
+                    r'(?<![a-z0-9])v\d{1,2}[\s._\-:#\(\[\{【「『<]+\d{1,4}(?:v\d{1,2})?(?![a-z0-9])|'
+                    r'(?:(?<![a-z0-9])(?:seasons?|series|s)|(?<=[a-zA-Z0-9])(?-i:S)|(?<=[a-z])s)[\s._\-:#\(\[\{【「『<]*\d{1,3}[\s._\)\]\}\}】」』>]*'
+                    r'[\(\[\{【「『<#]+\s*(?:no\.?[\s._\-:#]*)?\d{1,4}(?:v\d{1,2})?(?![a-z0-9])',
+                    stripped_no_year,
+                ):
+                    return True
+                no_season_no = re.sub(
+                    r'(?i)(?<![a-z0-9])(?:seasons?|series|s)[\s._\-:#\(\[\{【「『<]*no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}',
+                    ' ',
+                    stripped_no_year,
+                )
+                if re.search(r'(?i)(?<![a-z0-9])no\.?[\s._\-:#\(\[\{【「『<]*\d{1,4}(?:v\d{1,2})?(?![a-z0-9])', no_season_no):
+                    return True
+                if any(ch in comp for ch in '集话話期回'):
+                    if re.search(
+                        r'(?i)第[^/\\季]{1,16}?[集话話期回]|(?:\d+|[零〇一二两兩三四五六七八九十百千]+)\s*[集话話期回]|'
+                        r'(?<![a-z0-9])' + cls._ROMAN_RANGE_PAT + r'\s*[集话話期回]',
+                        comp,
+                    ) or re.search(
+                        r'(?<=[a-zA-Z0-9])' + cls._ROMAN_RANGE_MULTI_PAT.upper() + r'\s*[集话話期回]|'
+                        r'(?<=[a-z])[IVXL]\s*[集话話期回]',
+                        comp,
+                    ):
+                        return True
+                    for rm in re.finditer(r'(?<=[A-Z0-9])([IVXL])\s*[集话話期回]', comp):
+                        word_m = re.search(r'([A-Za-z]+)$', comp[:rm.end(1)])
+                        if not (word_m and word_m.group(1).lower() in cls._CN_ROMAN_SINGLE_EXCLUSIONS):
+                            return True
+            return False
+
+        for raw_comp in raw.split('/'):
+            if not raw_comp:
+                continue
+            hit = comp_cache.get(raw_comp)
+            if hit is None:
+                hit = _check_raw_comp(raw_comp)
+                comp_cache[raw_comp] = hit
+            if hit:
+                return True
         return False
 
     @classmethod
@@ -16417,8 +17264,8 @@ class QbOptimizerPlus(_PluginBase):
         def _rest_clean(head: str, tail: str) -> bool:
             if (cls._dir_has_residual_episode(head)
                     or cls._dir_has_residual_episode(tail)
-                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
-                    or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
+                    or cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
+                    or cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
                 return False
             if tail:
                 # 禁止主集号后直接粘连非分隔字符或连接符+数字/集号（含 .+02 / .[v2]02 / .[02v2] / .0002 / .02of12 / .to.02）
@@ -16490,7 +17337,7 @@ class QbOptimizerPlus(_PluginBase):
             if {int(m.group(1))} != target_eps:
                 return False
             return _rest_clean(stem[:m.start()], stem[m.end():])
-        return not cls._dir_has_residual_episode(stem) and not cls._PACK_RESIDUAL.search(stripped)
+        return not cls._dir_has_residual_episode(stem) and not cls._has_pack_residual(stripped)
 
     @classmethod
     def _dir_episodes_consistent(cls, directory: str, file_season: int, file_eps) -> bool:
@@ -16515,7 +17362,7 @@ class QbOptimizerPlus(_PluginBase):
                 return False
             head, tail = comp[:m.start()], comp[m.end():]
             if (cls._dir_has_residual_episode(head) or cls._dir_has_residual_episode(tail)
-                    or cls._PACK_RESIDUAL.search(head) or cls._PACK_RESIDUAL.search(tail)
+                    or cls._has_pack_residual(head) or cls._has_pack_residual(tail)
                     or not cls._text_seasons_consistent(head, {file_season})
                     or not cls._text_seasons_consistent(tail, {file_season})
                     or not cls._stem_episodes_consistent(raw_comp + '.mkv', file_season, file_eps)):
@@ -16582,7 +17429,7 @@ class QbOptimizerPlus(_PluginBase):
             return None
         if not cls._text_seasons_consistent(head, {season}) or not cls._text_seasons_consistent(tail, {season}):
             return None
-        if cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head)) or cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail)):
+        if cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head)) or cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail)):
             return None
         if tail and not re.match(r'^(?: - |[ ._])', tail):
             return None
@@ -17272,61 +18119,76 @@ class QbOptimizerPlus(_PluginBase):
         """从整理记录源路径精确解析单集 (src_season, src_ep)；存在残留季集或多集线索返回 (None, None)。"""
         if not src_path or not isinstance(src_path, str):
             return None, None
-        raw_path = src_path.replace('\\', '/')
-        raw_dir, raw_base = posixpath.split(raw_path)
-        raw_stem = os.path.splitext(raw_base)[0]
-        norm = cls._normalize_pack_name(raw_path)
-        directory, base = posixpath.split(norm)
-        stem = os.path.splitext(base)[0]
-        if not stem:
-            return None, None
-        if cls._dir_has_residual_episode(raw_dir):
-            return None, None
-        matches = list(cls._PACK_EPISODE.finditer(stem))
-        if len(matches) == 1:
-            m = matches[0]
-            ep_m = re.fullmatch(r'(?i)EP?0*(\d{1,4})', m.group(2).strip())
-            if ep_m:
-                s_val, e_val = int(m.group(1)), int(ep_m.group(1))
-                head, tail = stem[:m.start()], stem[m.end():]
-                if (e_val >= 1
-                        and (not tail or re.match(r'^(?: - |[ ._])', tail))
-                        and cls._text_seasons_consistent(raw_dir, {s_val})
-                        and cls._text_seasons_consistent(raw_stem, {s_val})
-                        and cls._text_seasons_consistent(head, {s_val})
-                        and cls._text_seasons_consistent(tail, {s_val})
-                        and cls._stem_episodes_consistent(raw_base, s_val, {e_val})
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
-                    return s_val, e_val
-            return None, None
-        if len(matches) > 1:
-            return None, None
-        ep_matches = list(cls._PACK_EPISODE_ONLY.finditer(stem))
-        if len(ep_matches) == 1:
-            m = ep_matches[0]
-            ep_m = re.fullmatch(r'(?i)EP?0*(\d{1,4})', m.group(1).strip())
-            if ep_m:
-                e_val = int(ep_m.group(1))
-                head, tail = stem[:m.start()], stem[m.end():]
-                if head.endswith('-') and cls._PACK_TECH.search(head):
-                    return None, None
-                dir_seasons = {
-                    int(tok[0] or tok[1])
-                    for tok in re.findall(r'(?i)(?<![a-z0-9])(?:s|season[ ._-]*)(\d{1,3})(?![0-9])|第\s*(\d{1,3})\s*季', directory)
-                }
-                if (e_val >= 1 and len(dir_seasons) == 1
-                        and (not tail or re.match(r'^(?: - |[ ._])', tail))
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
-                        and not cls._PACK_RESIDUAL.search(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
-                    s_val = next(iter(dir_seasons))
-                    if (cls._text_seasons_consistent(raw_dir, {s_val})
+        se_cache = getattr(cls, '_PARSE_TRANSFER_SRC_SE_CACHE', None)
+        if se_cache is None:
+            se_cache = {}
+            cls._PARSE_TRANSFER_SRC_SE_CACHE = se_cache
+        elif len(se_cache) >= 8192:
+            se_cache.clear()
+        cached = se_cache.get(src_path)
+        if cached is not None:
+            return cached
+
+        def _compute():
+            raw_path = src_path.replace('\\', '/')
+            raw_dir, raw_base = posixpath.split(raw_path)
+            raw_stem = os.path.splitext(raw_base)[0]
+            norm = cls._normalize_pack_name(raw_path)
+            directory, base = posixpath.split(norm)
+            stem = os.path.splitext(base)[0]
+            if not stem:
+                return None, None
+            matches = list(cls._PACK_EPISODE.finditer(stem))
+            if len(matches) == 1:
+                m = matches[0]
+                ep_m = re.fullmatch(r'(?i)EP?0*(\d{1,4})', m.group(2).strip())
+                if ep_m:
+                    s_val, e_val = int(m.group(1)), int(ep_m.group(1))
+                    head, tail = stem[:m.start()], stem[m.end():]
+                    if (e_val >= 1
+                            and (not tail or re.match(r'^(?: - |[ ._])', tail))
+                            and not cls._dir_has_residual_episode(raw_dir)
+                            and cls._text_seasons_consistent(raw_dir, {s_val})
                             and cls._text_seasons_consistent(raw_stem, {s_val})
                             and cls._text_seasons_consistent(head, {s_val})
                             and cls._text_seasons_consistent(tail, {s_val})
-                            and cls._stem_episodes_consistent(raw_base, s_val, {e_val})):
+                            and cls._stem_episodes_consistent(raw_base, s_val, {e_val})
+                            and not cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
+                            and not cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
                         return s_val, e_val
-        return None, None
+                return None, None
+            if len(matches) > 1:
+                return None, None
+            ep_matches = list(cls._PACK_EPISODE_ONLY.finditer(stem))
+            if len(ep_matches) == 1:
+                m = ep_matches[0]
+                ep_m = re.fullmatch(r'(?i)EP?0*(\d{1,4})', m.group(1).strip())
+                if ep_m:
+                    e_val = int(ep_m.group(1))
+                    head, tail = stem[:m.start()], stem[m.end():]
+                    if head.endswith('-') and cls._PACK_TECH.search(head):
+                        return None, None
+                    dir_seasons = {
+                        int(tok[0] or tok[1])
+                        for tok in re.findall(r'(?i)(?<![a-z0-9])(?:s|season[ ._-]*)(\d{1,3})(?![0-9])|第\s*(\d{1,3})\s*季', directory)
+                    }
+                    if (e_val >= 1 and len(dir_seasons) == 1
+                            and (not tail or re.match(r'^(?: - |[ ._])', tail))
+                            and not cls._dir_has_residual_episode(raw_dir)
+                            and not cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', head))
+                            and not cls._has_pack_residual(cls._SEASON_TECH_STRIP_RE.sub(' \x01tech ', tail))):
+                        s_val = next(iter(dir_seasons))
+                        if (cls._text_seasons_consistent(raw_dir, {s_val})
+                                and cls._text_seasons_consistent(raw_stem, {s_val})
+                                and cls._text_seasons_consistent(head, {s_val})
+                                and cls._text_seasons_consistent(tail, {s_val})
+                                and cls._stem_episodes_consistent(raw_base, s_val, {e_val})):
+                            return s_val, e_val
+            return None, None
+
+        res = _compute()
+        se_cache[src_path] = res
+        return res
 
     def _content_transfer_targets(self, ids, deadline):
         self._last_transfer_target_ts = {}
@@ -17422,7 +18284,20 @@ class QbOptimizerPlus(_PluginBase):
             own_targets = defaultdict(set)
             own_evidence = defaultdict(set)
             cross_evidence = defaultdict(set)
+            src_se_cache = {}
+
+            def _cached_src_se(path_val):
+                if not path_val or not isinstance(path_val, str):
+                    return None, None
+                hit = src_se_cache.get(path_val)
+                if hit is None:
+                    hit = self._parse_transfer_src_se(path_val)
+                    src_se_cache[path_val] = hit
+                return hit
+
             for dest, (row, keys) in latest_success.items():
+                if time.monotonic() >= deadline:
+                    return None
                 if dest in conflicts:
                     continue
                 owner = str(self._field(row, 'download_hash') or '').lower()
@@ -17437,12 +18312,14 @@ class QbOptimizerPlus(_PluginBase):
                 if owner and self._valid_epoch(row_ts) and tv_keys:
                     if len(tv_keys) == 1:
                         tk = tv_keys[0]
-                        src_s, src_e = self._parse_transfer_src_se(self._field(row, 'src'))
+                        src_s, src_e = _cached_src_se(self._field(row, 'src'))
                         imported_seasons[(owner, tk[1])].add((src_s, tk[5], src_e, tk[6], row_ts, dest))
                     else:
                         for tk in tv_keys:
                             imported_seasons[(owner, tk[1])].add((None, tk[5], None, tk[6], row_ts, dest))
             for dest, row, keys in all_success_rows:
+                if time.monotonic() >= deadline:
+                    return None
                 owner = str(self._field(row, 'download_hash') or '').lower()
                 row_ts = self._record_ts(row)
                 if not owner or not self._valid_epoch(row_ts):
@@ -17454,11 +18331,13 @@ class QbOptimizerPlus(_PluginBase):
                         tv_keys.append(key)
                 if len(tv_keys) == 1:
                     tk = tv_keys[0]
-                    src_s, src_e = self._parse_transfer_src_se(self._field(row, 'src'))
+                    src_s, src_e = _cached_src_se(self._field(row, 'src'))
                     if src_s is not None and src_e is not None:
                         src_key = ('tv', tk[1], tk[2], tk[3], tk[4], src_s, src_e)
                         own_targets[(owner, src_key)].add((dest, row_ts))
             for dest, row, keys, path_conflict in all_own_rows:
+                if time.monotonic() >= deadline:
+                    return None
                 owner = str(self._field(row, 'download_hash') or '').lower()
                 raw_ts = self._record_ts(row)
                 row_ts = raw_ts if self._valid_epoch(raw_ts) else None
@@ -17469,15 +18348,12 @@ class QbOptimizerPlus(_PluginBase):
                 if not row_tmdbs:
                     continue
                 src_raw = str(self._field(row, 'src') or '').replace('\\', '/')
-                src_norm = self._norm_receipt_path(src_raw) if src_raw else ''
-                src_base = posixpath.basename(src_raw).lower() if src_raw else ''
-                src_s, src_e = self._parse_transfer_src_se(src_raw)
                 tv_se = frozenset((k[5], k[6]) for k in keys if isinstance(k, tuple) and len(k) >= 7 and k[0] == 'tv')
                 if not tv_se and self._audit_media_type(self._field(row, 'type')) != MediaType.MOVIE.value:
                     ep_name = posixpath.basename(dest) if dest else posixpath.basename(src_raw)
                     tv_se = frozenset(self._content_episodes(row, ep_name, allow_metainfo=False))
                     if not tv_se and dest:
-                        ds, de = self._parse_transfer_src_se(dest)
+                        ds, de = _cached_src_se(dest)
                         if ds is not None and de is not None:
                             tv_se = frozenset({(ds, de)})
                 is_movie = (any(isinstance(k, tuple) and len(k) >= 2 and k[0] == 'movie' for k in keys)
@@ -17491,6 +18367,9 @@ class QbOptimizerPlus(_PluginBase):
                     cross_evidence[t_id].add(cross_tuple)
                 if not owner:
                     continue
+                src_norm = self._norm_receipt_path(src_raw) if src_raw else ''
+                src_base = posixpath.basename(src_raw).lower() if src_raw else ''
+                src_s, src_e = _cached_src_se(src_raw)
                 ev_tuple = (dest, row_ts, order, bool(status_ok), int(row_size or 0),
                             src_norm, src_base, src_s, src_e, tv_se, bool(is_movie), bool(path_conflict))
                 for t_id in row_tmdbs:
@@ -17686,6 +18565,9 @@ class QbOptimizerPlus(_PluginBase):
         self._dest_exists_cache.pop(dest, None)
         self.__dict__.setdefault('_dest_exists_positive_cache', {}).pop(dest, None)
         self.__dict__.setdefault('_dest_exists_soft_grace', set()).discard(dest)
+        fresh_pass = self.__dict__.get('_dest_exists_fresh_pass_dests')
+        if fresh_pass is not None:
+            fresh_pass.discard(dest)
 
     def _prepare_dest_exists_positive_stagger(self):
         """平滑轮转正缓存过期：每轮最多主动重查最旧的 100 条过期项，其余短宽限至下一轮避免雪崩。"""
@@ -17941,6 +18823,9 @@ class QbOptimizerPlus(_PluginBase):
                 pos_cache.pop(dest, None)
                 soft_grace.discard(dest)
         else:
+            fresh_pass = self.__dict__.get('_dest_exists_fresh_pass_dests')
+            if fresh_pass and dest in fresh_pass and dest in self._dest_exists_cache:
+                return self._dest_exists_cache[dest]
             self._evict_dest_exists_cache(dest)
         end = min(deadline, time.monotonic() + 1)
         if time.monotonic() >= end:
@@ -17987,6 +18872,212 @@ class QbOptimizerPlus(_PluginBase):
             pos_cache.pop(dest, None)
             soft_grace.discard(dest)
         return exists_bool
+
+    def _prewarm_content_dest_exists(self, task_keys_pairs, targets, deadline, *, tail_deadline=None, tail_set=()):
+        """受控并发预热冷/需刷新目标路径的 FUSE stat，降低串行远程文件系统 RTT，且绝不放宽失败闭环或污染单元测试。"""
+        if not task_keys_pairs or not targets or time.monotonic() >= deadline:
+            return
+        if ('_content_dest_exists' in self.__dict__ or '_content_library_hit' in self.__dict__
+                or '_root_dir_ready' in self.__dict__):
+            return
+        force_prewarm = bool(getattr(self, '_force_dest_prewarm', False))
+        if not force_prewarm and (time.monotonic is not _REAL_MONOTONIC or os.path.isfile is not _REAL_OS_ISFILE):
+            return
+        pos_cache = self.__dict__.setdefault('_dest_exists_positive_cache', {})
+        soft_grace = self.__dict__.setdefault('_dest_exists_soft_grace', set())
+        now_mono = time.monotonic()
+        probe_info = {}
+        probe_order = []
+        for task, versions in task_keys_pairs:
+            if not versions:
+                continue
+            key = task.hash
+            in_tail = key in tail_set
+            eff_fresh = (getattr(task, 'state', '') or '').lower() in self.CONTENT_ACTIVE_STATES
+            owner_self = str(key or '').lower()
+            for ver in versions:
+                if (isinstance(ver, tuple) and len(ver) == 5 and ver[0] == 'movie'
+                        and getattr(self, '_dedupe_movie_by_resolution', False)):
+                    cand_rank = self._MOVIE_EFFECT_RANK.get(ver[3], 0)
+                    lkeys = (ver, *(('movie', ver[1], ver[2], eff, ver[4])
+                                    for eff in ('DV', 'HDR', 'SDR')
+                                    if eff != ver[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank))
+                else:
+                    lkeys = (ver,)
+                for lkey in lkeys:
+                    for dest, owner in targets.get(lkey, ()):
+                        if (owner == owner_self
+                                and owner not in self._other_verified_released.get(lkey, ())
+                                and not self._same_hash_target_prior(task, dest, owner)):
+                            continue
+                        root = next((r for r in self.DISKLESS_TARGET_ROOTS
+                                     if os.path.commonpath((r, dest)) == r), None)
+                        if root is None:
+                            continue
+                        if not eff_fresh:
+                            if dest in self._dest_exists_cache:
+                                continue
+                            cached_ts = pos_cache.get(dest)
+                            if cached_ts is not None:
+                                age = now_mono - cached_ts
+                                if (0 <= age < self.DEST_EXISTS_POSITIVE_TTL
+                                        or (dest in soft_grace and 0 <= age < self.DEST_EXISTS_POSITIVE_HARD_TTL)):
+                                    continue
+                        prev = probe_info.get(dest)
+                        if prev is None:
+                            probe_info[dest] = [root, eff_fresh, in_tail]
+                            probe_order.append(dest)
+                        else:
+                            if eff_fresh:
+                                prev[1] = True
+                            if not in_tail:
+                                prev[2] = False
+        min_batch = 2 if force_prewarm else 4
+        if len(probe_order) < min_batch:
+            return
+        head_dests = [d for d in probe_order if not probe_info[d][2]]
+        tail_dests = [d for d in probe_order if probe_info[d][2]]
+        ordered_dests = head_dests + tail_dests
+        # 预留末尾 1.5s 给在途占位对账、在库防重落盘与发布，避免冷 FUSE 耗尽整个 deadline。
+        if math.isfinite(deadline):
+            head_prewarm_dl = max(tail_deadline if tail_deadline is not None else deadline, deadline - 1.5)
+        else:
+            head_prewarm_dl = deadline
+        eff_tail_dl = tail_deadline if tail_deadline is not None else head_prewarm_dl
+        # 每个托管根目录仅核验一次就绪状态。
+        ready_roots = {}
+        for root in {probe_info[d][0] for d in ordered_dests}:
+            if time.monotonic() >= head_prewarm_dl:
+                return
+            try:
+                ready_roots[root] = bool(self._bounded_rpc(self._root_dir_ready, min(head_prewarm_dl, time.monotonic() + 1.0), root))
+            except Exception:
+                ready_roots[root] = False
+        work = [(d, probe_info[d][1], probe_info[d][2]) for d in ordered_dests if ready_roots.get(probe_info[d][0])]
+        if len(work) < min_batch:
+            return
+        cond = threading.Condition()
+        cursor = [0]
+        results = {}
+        inflight = {}
+        worker_count = min(8, len(work))
+        active_count = [worker_count]
+        per_file_cap = float(getattr(self, '_fuse_prewarm_file_timeout', 1.0))
+
+        join_dl = min(deadline, eff_tail_dl if not head_dests else head_prewarm_dl) if math.isfinite(deadline) else math.inf
+
+        def _worker(wid):
+            acquired = False
+            try:
+                rem_join = max(0.0, join_dl - time.monotonic()) if math.isfinite(join_dl) else per_file_cap
+                acq_timeout = min(per_file_cap, rem_join)
+                acquired = _FUSE_PREWARM_SEM.acquire(timeout=acq_timeout)
+                if not acquired:
+                    return
+                while True:
+                    with cond:
+                        pos = cursor[0]
+                        if pos >= len(work):
+                            return
+                        cursor[0] = pos + 1
+                        dest, is_fresh, is_tail = work[pos]
+                        item_dl = eff_tail_dl if is_tail else head_prewarm_dl
+                        if time.monotonic() >= item_dl:
+                            return
+                        inflight[wid] = (_REAL_MONOTONIC(), is_tail)
+                    exists = None
+                    try:
+                        raw_exists = os.path.isfile(dest)
+                        if raw_exists is False:
+                            if time.monotonic() < item_dl:
+                                try:
+                                    info = os.stat(dest)
+                                except (FileNotFoundError, NotADirectoryError):
+                                    exists = False
+                                else:
+                                    if info is not None and not stat.S_ISREG(info.st_mode):
+                                        exists = False
+                        elif raw_exists is True:
+                            exists = True
+                    except Exception:
+                        exists = None
+                    done_ts = time.monotonic()
+                    with cond:
+                        if exists is not None and done_ts < item_dl:
+                            results[dest] = (bool(exists), is_fresh, done_ts)
+                        inflight.pop(wid, None)
+                        cond.notify_all()
+            finally:
+                if acquired:
+                    _FUSE_PREWARM_SEM.release()
+                with cond:
+                    inflight.pop(wid, None)
+                    active_count[0] -= 1
+                    cond.notify_all()
+
+        threads = [threading.Thread(target=_worker, args=(wid,), daemon=True, name='QbOptimizerPlus-fuse-prewarm')
+                   for wid in range(worker_count)]
+        for th in threads:
+            th.start()
+        has_tail_work = bool(tail_dests)
+        with cond:
+            while True:
+                now_m = time.monotonic()
+                if now_m >= join_dl:
+                    break
+                if active_count[0] <= 0:
+                    break
+                now_wall = _REAL_MONOTONIC()
+                queue_useful = cursor[0] < len(work) and not (work[cursor[0]][2] and now_m >= eff_tail_dl)
+                useful_rems = []
+                for started_w, is_t in inflight.values():
+                    item_dl = eff_tail_dl if is_t else head_prewarm_dl
+                    rem_cap = (started_w + per_file_cap) - now_wall
+                    rem_dl = (item_dl - now_m) if math.isfinite(item_dl) else math.inf
+                    rem_w = min(rem_cap, rem_dl)
+                    if rem_w > 0.0:
+                        useful_rems.append(rem_w)
+                if not queue_useful:
+                    if not useful_rems:
+                        break
+                    eff_wait_dl = min(join_dl, eff_tail_dl) if (has_tail_work and now_m < eff_tail_dl) else join_dl
+                    max_rem = max(useful_rems)
+                    wait_s = min(eff_wait_dl - now_m, max_rem) if math.isfinite(eff_wait_dl) else max_rem
+                else:
+                    if len(inflight) >= active_count[0] and not useful_rems:
+                        break
+                    next_wake = min(useful_rems) if useful_rems else 0.05
+                    eff_wait_dl = min(join_dl, eff_tail_dl) if (work[cursor[0]][2] and now_m < eff_tail_dl) else join_dl
+                    wait_s = min(eff_wait_dl - now_m, max(0.01, next_wake)) if math.isfinite(eff_wait_dl) else max(0.01, next_wake)
+                if wait_s <= 0.0:
+                    break
+                cond.wait(timeout=wait_s)
+        fresh_pass = self.__dict__.setdefault('_dest_exists_fresh_pass_dests', set())
+        with cond:
+            snapshot = dict(results)
+        for dest, (exists_bool, is_fresh, done_ts) in snapshot.items():
+            if time.monotonic() >= deadline:
+                break
+            self._dest_exists_cache[dest] = exists_bool
+            if is_fresh:
+                fresh_pass.add(dest)
+            if exists_bool:
+                pos_cache[dest] = done_ts
+                soft_grace.discard(dest)
+            else:
+                pos_cache.pop(dest, None)
+                soft_grace.discard(dest)
+        if len(pos_cache) > self.MAX_DEST_EXISTS_POSITIVE_CACHE:
+            now_evict = time.monotonic()
+            cutoff = now_evict - self.DEST_EXISTS_POSITIVE_HARD_TTL
+            for stale_dest in [k for k, ts in pos_cache.items() if ts <= cutoff or ts > now_evict]:
+                pos_cache.pop(stale_dest, None)
+                soft_grace.discard(stale_dest)
+            if len(pos_cache) > self.MAX_DEST_EXISTS_POSITIVE_CACHE:
+                excess = len(pos_cache) - self.MAX_DEST_EXISTS_POSITIVE_CACHE
+                for old_dest in sorted(pos_cache, key=pos_cache.get)[:excess]:
+                    pos_cache.pop(old_dest, None)
+                    soft_grace.discard(old_dest)
 
     def _same_hash_target_prior(self, torrent, dest, owner, target_ts=None):
         if not owner or owner != str(getattr(torrent, 'hash', '') or '').lower():
@@ -20300,8 +21391,11 @@ class QbOptimizerPlus(_PluginBase):
         solo = bool(retry_q) and manage_queue and len(tail) <= self.CONTENT_RETRY_SLOTS_PER_ROUND
         step2_parsed_tail = []
         retry_take = []
+        fresh_take = []
         remaining_retry = []
         tail_work_start = time.monotonic()
+        if not single and math.isfinite(deadline):
+            parse_tail_deadline = tail_work_start + max(0.0, tail_deadline - tail_work_start) * 0.4
         batch_limit = self._content_tail_batch_limit.get(name) if manage_queue else None
         if solo:
             if time.monotonic() < tail_deadline:
@@ -20320,9 +21414,28 @@ class QbOptimizerPlus(_PluginBase):
                 else:
                     self._content_tail_retry_queue.pop(name, None)
             retry_take_set = set(retry_take)
-            ordered_tail = retry_take + [k for k in tail if k not in retry_take_set]
-            eff_limit = max(batch_limit, len(retry_take) + self.CONTENT_RETRY_SLOTS_PER_ROUND) if (
-                manage_queue and batch_limit) else None
+            tail_non_retry = [k for k in tail if k not in retry_take_set]
+            if manage_queue and self._qb_add_stopped and len(tail_non_retry) > 1:
+                add_stopped_times = [
+                    (eligible[k].added_on, k) for k in tail_non_retry
+                    if self._add_stopped_candidate(eligible[k]) and self._valid_epoch(eligible[k].added_on)
+                ]
+                if add_stopped_times:
+                    all_times = [
+                        eligible[k].added_on for k in tail_non_retry
+                        if self._valid_epoch(eligible[k].added_on)
+                    ]
+                    if all_times and max(t for t, _ in add_stopped_times) > min(all_times):
+                        # 存在跨时段积压时优先核验最新添加的 add_stopped 任务，防止新种被旧积压长期饿死。
+                        add_stopped_times.sort(key=lambda pair: (-pair[0], pair[1]))
+                        fresh_cap = min(len(add_stopped_times), self.QUICK_CONTENT_TAIL_MAX)
+                        fresh_take = [k for _, k in add_stopped_times[:fresh_cap]]
+            fresh_take_set = set(fresh_take)
+            ordered_tail = retry_take + fresh_take + [k for k in tail_non_retry if k not in fresh_take_set]
+            eff_limit = max(
+                batch_limit,
+                len(retry_take) + len(fresh_take) + self.CONTENT_RETRY_SLOTS_PER_ROUND,
+            ) if (manage_queue and batch_limit) else None
             tail_slice = ordered_tail[:eff_limit] if eff_limit else ordered_tail
             for key in tail_slice:
                 if time.monotonic() >= parse_tail_deadline:
@@ -20631,47 +21744,69 @@ class QbOptimizerPlus(_PluginBase):
         last_step6_tail = None
         last_normal_step6_tail = None
         retry_take_set = set(retry_take)
+        priority_take_set = retry_take_set | set(fresh_take)
         step6_timeout_keys = []
         parsed_tail = set(step2_parsed_tail)
         # keys 依次按优先层和本轮尾部解析顺序插入，季包展开只更新值。
-        for key, versions in keys.items():
-            task = tasks[key]
-            sig = self._content_session_sig(task)
-            in_tail = key in parsed_tail
-            item_deadline = tail_deadline if in_tail else deadline
-            if key in unknown or query_failed or time.monotonic() >= item_deadline:
-                unknown.add(key)
-                tail_incomplete |= in_tail
-                continue
-            if in_tail:
-                last_step6_tail = key
-                if key not in retry_take_set:
-                    last_normal_step6_tail = key
-            if (((incremental or (quick_warm and task.state.lower() not in self.CONTENT_ACTIVE_STATES))
-                    and not single and self._content_dup_checked.get(key) == sig
-                    and key in prev_keys and prev_keys[key] == versions
-                    and (key in prev_unexpanded) == (key in unexpanded)
-                    and not any(v[1] in affected_ids for v in versions))):
-                hit = key in self._library_dup_confirmed
-                if quick_warm and not incremental:
-                    self._quick_warm_reused.add(key)
-            else:
-                hit = self._content_library_hit(task, targets, item_deadline, keys=versions)
-                if single or not quick_warm:
-                    self._quick_warm_reused.discard(key)
-            if hit is None or time.monotonic() >= item_deadline:
-                unknown.add(key)
+        try:
+            if not single and not query_failed:
+                prewarm_pairs = []
+                for pkey, pversions in keys.items():
+                    if pkey in unknown:
+                        continue
+                    ptask = tasks[pkey]
+                    psig = self._content_session_sig(ptask)
+                    if (((incremental or (quick_warm and ptask.state.lower() not in self.CONTENT_ACTIVE_STATES))
+                            and self._content_dup_checked.get(pkey) == psig
+                            and pkey in prev_keys and prev_keys[pkey] == pversions
+                            and (pkey in prev_unexpanded) == (pkey in unexpanded)
+                            and not any(v[1] in affected_ids for v in pversions))):
+                        continue
+                    prewarm_pairs.append((ptask, pversions))
+                self._prewarm_content_dest_exists(
+                    prewarm_pairs, targets, deadline, tail_deadline=tail_deadline, tail_set=parsed_tail)
+            for key, versions in keys.items():
+                task = tasks[key]
+                sig = self._content_session_sig(task)
+                in_tail = key in parsed_tail
+                item_deadline = tail_deadline if in_tail else deadline
+                if key in unknown or query_failed or time.monotonic() >= item_deadline:
+                    unknown.add(key)
+                    tail_incomplete |= in_tail
+                    continue
                 if in_tail:
-                    tail_incomplete = True
-                    step6_timeout_keys.append(key)
-                continue
-            checked[key] = sig
-            if hit:
-                confirmed.add(key)
-                status_f, files_f = self._files_cache.get(key, (None, ()))
-                if status_f == 'READY' and files_f and all(getattr(f, 'identity_known', False) for f in files_f):
-                    self._content_file_identities[key] = self._file_identity(files_f)
-                    self._content_selected_indexes[key] = self._selected_indexes(files_f)
+                    last_step6_tail = key
+                    if key not in priority_take_set:
+                        last_normal_step6_tail = key
+                if (((incremental or (quick_warm and task.state.lower() not in self.CONTENT_ACTIVE_STATES))
+                        and not single and self._content_dup_checked.get(key) == sig
+                        and key in prev_keys and prev_keys[key] == versions
+                        and (key in prev_unexpanded) == (key in unexpanded)
+                        and not any(v[1] in affected_ids for v in versions))):
+                    hit = key in self._library_dup_confirmed
+                    if quick_warm and not incremental:
+                        self._quick_warm_reused.add(key)
+                else:
+                    hit = self._content_library_hit(task, targets, item_deadline, keys=versions)
+                    if single or not quick_warm:
+                        self._quick_warm_reused.discard(key)
+                if hit is None or time.monotonic() >= item_deadline:
+                    unknown.add(key)
+                    if in_tail:
+                        tail_incomplete = True
+                        step6_timeout_keys.append(key)
+                    continue
+                checked[key] = sig
+                if hit:
+                    confirmed.add(key)
+                    status_f, files_f = self._files_cache.get(key, (None, ()))
+                    if status_f == 'READY' and files_f and all(getattr(f, 'identity_known', False) for f in files_f):
+                        self._content_file_identities[key] = self._file_identity(files_f)
+                        self._content_selected_indexes[key] = self._selected_indexes(files_f)
+        finally:
+            fresh_pass = self.__dict__.get('_dest_exists_fresh_pass_dests')
+            if fresh_pass is not None:
+                fresh_pass.clear()
         tail_work_elapsed = max(0.0, time.monotonic() - tail_work_start)
         if tail and manage_queue:
             timed_out_set = set(self._content_tail_last_timed_out.get(name, ())) & set(tail)
@@ -20713,7 +21848,8 @@ class QbOptimizerPlus(_PluginBase):
                         streak = self._content_tail_batch_streak.get(name, 0) + 1
                         self._content_tail_batch_streak[name] = streak
                         tail_budget = max(0.0, tail_deadline - now0) if math.isfinite(tail_deadline) else math.inf
-                        if streak >= 2 and tail_work_elapsed <= 0.45 * tail_budget:
+                        fast_recover = batch_limit < self.QUICK_CONTENT_TAIL_MAX and tail_work_elapsed <= 0.65 * tail_budget
+                        if fast_recover or (streak >= 2 and tail_work_elapsed <= 0.45 * tail_budget):
                             self._content_tail_batch_limit[name] = min(len(tail), batch_limit * 2)
                             self._content_tail_batch_streak[name] = 0
                     if large_tail:
@@ -20722,7 +21858,7 @@ class QbOptimizerPlus(_PluginBase):
                     else:
                         self._content_eval_cursor[name] = last_step6_tail
                 elif step2_parsed_tail:
-                    if time.monotonic() >= tail_deadline:
+                    if time.monotonic() >= tail_deadline and not query_failed:
                         if large_tail:
                             new_retries = [k for k in step2_parsed_tail if k not in retry_take_set]
                             merged_retry = list(dict.fromkeys(remaining_retry + new_retries))[:self.CONTENT_RETRY_QUEUE_CAP]
@@ -20736,7 +21872,7 @@ class QbOptimizerPlus(_PluginBase):
                         if len(step2_parsed_tail) > 4:
                             self._content_tail_batch_limit[name] = max(4, len(step2_parsed_tail) // 2)
                         self._content_tail_batch_streak[name] = 0
-                    normal_parsed = [k for k in step2_parsed_tail if k not in retry_take_set]
+                    normal_parsed = [k for k in step2_parsed_tail if k not in priority_take_set]
                     if large_tail:
                         if normal_parsed:
                             self._content_eval_cursor[name] = normal_parsed[-1]
@@ -21002,7 +22138,19 @@ class QbOptimizerPlus(_PluginBase):
             else:
                 b1b.append(key)
 
+        if self._qb_add_stopped and len(b1b) > 1:
+            b1b_times = [eligible[k].added_on for k in b1b if self._valid_epoch(eligible[k].added_on)]
+            if b1b_times and max(b1b_times) > min(b1b_times):
+                b1b.sort(key=lambda k: (
+                    0 if self._add_stopped_candidate(eligible[k]) else 1,
+                    -(eligible[k].added_on if self._valid_epoch(eligible[k].added_on) else 0),
+                    k,
+                ))
         b1b_cap = min(self._content_tail_batch_limit.get(name) or self.QUICK_CONTENT_TAIL_MAX, self.QUICK_CONTENT_TAIL_MAX)
+        if self._qb_add_stopped and b1b:
+            fresh_b1b_n = sum(1 for k in b1b if self._add_stopped_candidate(eligible[k]))
+            if fresh_b1b_n > b1b_cap:
+                b1b_cap = min(fresh_b1b_n, self.QUICK_CONTENT_TAIL_MAX)
         if len(b1b) > b1b_cap:
             b3 = b1b[b1b_cap:] + b3
             b1b = b1b[:b1b_cap]
@@ -21148,36 +22296,62 @@ class QbOptimizerPlus(_PluginBase):
                                 other_keys_cur, other_seasons_cur, reservations, active_res_cur, persisted,
                                 deadline, queue_deadline=batch_dl, single=False, unknown=unknown)
                     cross_recheck(sub_affected, batch_dl)
-            for bk in batch_keys:
-                if bk not in keys:
-                    continue
-                task = tasks[bk]
-                sig = self._content_session_sig(task)
-                item_dl = deadline if (use_full_deadline_for_head and bk in head_set) else batch_dl
-                versions = keys[bk]
-                bk_tmdbs = {v[1] for v in versions} | ({packs[bk][1]} if bk in packs else set())
-                if bk in unknown or sub_query_failed or time.monotonic() >= item_dl or (bk_tmdbs & all_failed_tmdbs):
-                    unknown.add(bk)
-                    checked.pop(bk, None)
-                    confirmed.discard(bk)
-                    continue
-                if (allow_reuse and prev_checked.get(bk) == sig and bk in prev_keys
-                        and prev_keys[bk] == versions and (bk in prev_unexpanded) == (bk in unexpanded)
-                        and not any(v[1] in all_affected_ids for v in versions)):
-                    hit = bk in prev_confirmed
-                else:
-                    hit = self._content_library_hit(task, self._content_targets, item_dl, keys=versions)
-                if hit is None or time.monotonic() >= item_dl:
-                    unknown.add(bk)
-                    checked.pop(bk, None)
-                    confirmed.discard(bk)
-                    continue
-                checked[bk] = sig
-                if hit:
-                    confirmed.add(bk)
-                    record_confirmed_identity(bk)
-                else:
-                    confirmed.discard(bk)
+            try:
+                if not sub_query_failed:
+                    prewarm_pairs = []
+                    batch_tail_set = set()
+                    for bk in batch_keys:
+                        if bk not in keys or bk in unknown:
+                            continue
+                        task = tasks[bk]
+                        sig = self._content_session_sig(task)
+                        versions = keys[bk]
+                        bk_tmdbs = {v[1] for v in versions} | ({packs[bk][1]} if bk in packs else set())
+                        if bk_tmdbs & all_failed_tmdbs:
+                            continue
+                        if (allow_reuse and prev_checked.get(bk) == sig and bk in prev_keys
+                                and prev_keys[bk] == versions and (bk in prev_unexpanded) == (bk in unexpanded)
+                                and not any(v[1] in all_affected_ids for v in versions)):
+                            continue
+                        if not (use_full_deadline_for_head and bk in head_set):
+                            batch_tail_set.add(bk)
+                        prewarm_pairs.append((task, versions))
+                    self._prewarm_content_dest_exists(
+                        prewarm_pairs, self._content_targets, deadline, tail_deadline=batch_dl, tail_set=batch_tail_set)
+                for bk in batch_keys:
+                    if bk not in keys:
+                        continue
+                    task = tasks[bk]
+                    sig = self._content_session_sig(task)
+                    item_dl = deadline if (use_full_deadline_for_head and bk in head_set) else batch_dl
+                    versions = keys[bk]
+                    bk_tmdbs = {v[1] for v in versions} | ({packs[bk][1]} if bk in packs else set())
+                    if bk in unknown or sub_query_failed or time.monotonic() >= item_dl or (bk_tmdbs & all_failed_tmdbs):
+                        unknown.add(bk)
+                        checked.pop(bk, None)
+                        confirmed.discard(bk)
+                        continue
+                    if (allow_reuse and prev_checked.get(bk) == sig and bk in prev_keys
+                            and prev_keys[bk] == versions and (bk in prev_unexpanded) == (bk in unexpanded)
+                            and not any(v[1] in all_affected_ids for v in versions)):
+                        hit = bk in prev_confirmed
+                    else:
+                        hit = self._content_library_hit(task, self._content_targets, item_dl, keys=versions)
+                    if hit is None or time.monotonic() >= item_dl:
+                        unknown.add(bk)
+                        checked.pop(bk, None)
+                        confirmed.discard(bk)
+                        continue
+                    checked[bk] = sig
+                    if hit:
+                        confirmed.add(bk)
+                        record_confirmed_identity(bk)
+                    else:
+                        confirmed.discard(bk)
+            finally:
+                fresh_pass = self.__dict__.get('_dest_exists_fresh_pass_dests')
+                if fresh_pass is not None:
+                    fresh_pass.clear()
             return not sub_query_failed
 
         def parse_inc_key(key, target_packs, target_refresh_ids, *, defer_to_b2b=None):
@@ -21575,9 +22749,9 @@ class QbOptimizerPlus(_PluginBase):
             if not ok_b2b:
                 fail_committed_for_tmdbs(b2b_ids & unknown_pending_tmdbs)
 
-        # Sub-batch B3：已知慢项与溢出新尾项（按小块分批提交）
+        # Sub-batch B3：已知慢项与溢出新尾项（按有界块分批提交，兼顾数据库单次扫描固定成本）
         if b3:
-            b3_chunk_size = max(1, min(self._content_tail_batch_limit.get(name) or 8, self.QUICK_CONTENT_TAIL_MAX))
+            b3_chunk_size = max(1, min(self._content_tail_batch_limit.get(name) or self.QUICK_CONTENT_TAIL_MAX, self.QUICK_CONTENT_TAIL_MAX))
             for offset in range(0, len(b3), b3_chunk_size):
                 chunk = b3[offset:offset + b3_chunk_size]
                 if time.monotonic() >= tail_deadline and not any(k in head_set for k in chunk):
