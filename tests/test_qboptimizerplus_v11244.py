@@ -23,7 +23,7 @@ class V11244CodexClosureTests(_v11242._TvMockMixin, GuardCase):
         pkg = json.loads((ROOT / 'package.v2.json').read_text(encoding='utf-8'))
         plugin = pkg['QbOptimizerPlus']
         self.assertEqual(plugin['version'], self.p.plugin_version)
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.44')
+        self.assertIn('v1.12.44', plugin['history'])
         self.assertIn('v1.12.43', plugin['history'])
 
     def test_p0_1_p0_2_filesize_tail_and_platform_sub_tail_never_delete_old(self):

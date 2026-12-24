@@ -131,7 +131,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.44"
+    plugin_version = "1.12.45"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -17859,8 +17859,26 @@ class QbOptimizerPlus(_PluginBase):
                     return [dict(vars(row), dest_fileitem=raw) for row, raw in rows]
                 return list(rows)
 
+            use_pg_union = dialect == 'postgresql' and not raw_json and hasattr(TransferHistory, 'id')
+
+            def pg_union_condition(reader, batch, *, include_anomalous=False):
+                from sqlalchemy import union
+                matches = TransferHistory.tmdbid.in_(batch)
+                destinations = reader.query(norm_dest.label('nd')).filter(matches, dest != '').distinct().subquery()
+                branches = [
+                    reader.query(TransferHistory.id).filter(matches).statement,
+                    reader.query(TransferHistory.id).join(destinations, norm_dest == destinations.c.nd).statement,
+                ]
+                if include_anomalous:
+                    branches.append(reader.query(TransferHistory.id).filter(anomalous).statement)
+                return TransferHistory.id.in_(union(*branches))
+
             if len(ids) <= batch_size:
-                rows = session.query(*columns).filter(predicate(session, ids, norm_dest) | anomalous).all()
+                if use_pg_union:
+                    cond = pg_union_condition(session, ids, include_anomalous=True)
+                else:
+                    cond = predicate(session, ids, norm_dest) | anomalous
+                rows = session.query(*columns).filter(cond).all()
                 return records(rows)
 
             def read_batches(reader):
@@ -17869,8 +17887,14 @@ class QbOptimizerPlus(_PluginBase):
                 for offset in range(0, len(ids) + batch_size, batch_size):
                     if time.monotonic() >= deadline:
                         return None
-                    condition = anomalous if offset >= len(ids) else predicate(
-                        reader, ids[offset:offset + batch_size], norm_dest)
+                    if offset >= len(ids):
+                        condition = anomalous
+                    elif use_pg_union:
+                        condition = pg_union_condition(
+                            reader, ids[offset:offset + batch_size], include_anomalous=False)
+                    else:
+                        condition = predicate(
+                            reader, ids[offset:offset + batch_size], norm_dest)
                     for result in reader.query(*columns).filter(condition).all():
                         row = result[0] if raw_json else result
                         unique[row.id if row.id is not None else id(row)] = result
