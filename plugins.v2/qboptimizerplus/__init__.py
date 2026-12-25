@@ -132,7 +132,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.48"
+    plugin_version = "1.12.49"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -1840,6 +1840,12 @@ class QbOptimizerPlus(_PluginBase):
             return False
         return True
 
+    def _awaiting_episode_number(self, key):
+        """认不出集号的自动剧集只能人工确认后手动启动。条件与启动核验给出 no_episode 时一致。"""
+        spec = self._content_rescued_specs.get(key)
+        return bool(spec and spec[0] == 'no_ep_tv' and key in self._content_auto
+                    and not self._content_selected_keys.get(key) and not self._content_unexpanded_seasons.get(key))
+
     def _build_refill_candidates(self, torrents, budget, occupied=(), speed=0, stats=None, *,
                                  deadline=math.inf, exclude_sunk=False):
         ranked = []
@@ -1859,6 +1865,9 @@ class QbOptimizerPlus(_PluginBase):
                 return []
             key = torrent.hash
             if self._is_content_dup_isolated(key) or self._paused_files_evidence_invalid(key):
+                continue
+            # 每轮只有几秒，不花在必定被拒的任务上。主轮每次都会重新识别，认出集号后照常启动。
+            if self._awaiting_episode_number(key):
                 continue
             zero_managed_fresh = (key in managed and self._zero_byte_managed_fresh(torrent, managed, switches, now_cand))
             if (key in self._metadata_hashes or not self._unfinished_pause(torrent)
@@ -4814,6 +4823,12 @@ class QbOptimizerPlus(_PluginBase):
     def _is_unselected_boundary_progress(self, file, selected_indexes) -> bool:
         return (self._is_unselected_micro_progress(file)
                 and (file.index - 1 in selected_indexes or file.index + 1 in selected_indexes))
+
+    def _piece_neighbor_indexes(self, files):
+        """跳过的文件带一点碎片，是因为首尾分块和相邻文件共用。
+        相邻文件还勾选着，或已经下完（随后被取消勾选），都能解释这点进度。"""
+        return {f.index for f in files
+                if f.priority or f.size > 0 and self._valid_file_evidence(f) and f.progress >= 1}
 
     def _zombie_files_eligible(self, files, local=None) -> bool:
         if not files or not all(self._valid_file_evidence(f) for f in files):
@@ -21074,7 +21089,7 @@ class QbOptimizerPlus(_PluginBase):
         if not files:
             return self._protect_content_pack(key)
         current = {f.index: f for f in files}
-        selected_indexes = {f.index for f in files if f.priority}
+        neighbors = self._piece_neighbor_indexes(files)
         restore = []
         dirty = False
         for raw_index, item in list(record['files'].items()):
@@ -21093,7 +21108,7 @@ class QbOptimizerPlus(_PluginBase):
                 del record['files'][raw_index]
                 dirty = True
                 continue
-            if file.progress > 0 and not self._is_unselected_boundary_progress(file, selected_indexes):
+            if file.progress > 0 and not self._is_unselected_boundary_progress(file, neighbors):
                 return self._protect_content_pack(key)
             if time.monotonic() >= deadline:
                 return self._protect_content_pack(key)
@@ -21105,12 +21120,12 @@ class QbOptimizerPlus(_PluginBase):
         if restore:
             files = self._fresh_pack_files(downloader, torrent, deadline, check_session=True)
             current = {f.index: f for f in files}
-            current_selected_indexes = {f.index for f in files if f.priority}
+            neighbors = self._piece_neighbor_indexes(files)
             for index in restore:
                 file = current.get(index)
                 if (not self._matches_skipped_file(file, record['files'][str(index)])
                         or file.priority != 0 or (file.progress != 0 and not self._is_unselected_boundary_progress(
-                            file, current_selected_indexes))):
+                            file, neighbors))):
                     return self._protect_content_pack(key)
             files = self._restore_pack_priorities(downloader, torrent, record, restore, deadline)
         if dirty or restore:
