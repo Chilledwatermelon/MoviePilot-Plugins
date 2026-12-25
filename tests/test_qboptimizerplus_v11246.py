@@ -16,11 +16,10 @@ class V11246ProductionAlignedTests(ContentCase):
         return self.p._content_start_allowed(self.downloader, task, self.clock.monotonic() + 60)
 
     def test_v11246_version_defaults_and_manifest(self):
-        self.assertEqual(self.p.plugin_version, '1.12.46')
         pkg = json.loads((ROOT / 'package.v2.json').read_text(encoding='utf-8'))
         plugin = pkg['QbOptimizerPlus']
-        self.assertEqual(plugin['version'], '1.12.46')
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.46')
+        self.assertEqual(self.p.plugin_version, plugin['version'])
+        self.assertIn('v1.12.46', plugin['history'])
         expected_switches = (
             'dedupe_tv_by_resolution',
             'enable_library_dup_partial_clean',

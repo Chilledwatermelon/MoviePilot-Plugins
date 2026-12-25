@@ -131,7 +131,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.46"
+    plugin_version = "1.12.47"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -145,6 +145,12 @@ class QbOptimizerPlus(_PluginBase):
     UNKEYED_RECENT_EP_DAYS = 60
     UNKEYED_NO_EP_NOTIFY_SECONDS = 24 * 3600
     LIBRARY_DIR_INDEX_TTL = 600.0
+    LIBRARY_DIR_SCAN_TTL = 300.0
+    LIBRARY_DIR_SKIP_FILE_EXTS = (
+        '.nfo', '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp',
+        '.srt', '.ass', '.ssa', '.sup', '.sub', '.idx', '.vtt',
+        '.txt', '.json', '.xml', '.bif', '.!qb',
+    )
     SLOW_RUNNING_PROJ_MIN_BYTES = 2 * 1024 ** 3
     SLOW_RUNNING_PROJ_MAX_MBPS = 0.25
     SLOW_RUNNING_PROJ_MIN_ACTIVE_SECONDS = 600
@@ -643,6 +649,7 @@ class QbOptimizerPlus(_PluginBase):
         self._content_keys = {}
         self._content_rescued_specs = {}
         self._content_src_evidence = {}
+        self._library_tmdb_dir_scan_cache = {}
         self._content_auto = set()
         self._active_content_keys = set()
         self._started_content_keys = {}
@@ -18541,6 +18548,7 @@ class QbOptimizerPlus(_PluginBase):
             cross_evidence = defaultdict(set)
             src_evidence = defaultdict(set)
             src_se_cache = {}
+            src_rescue_cache = {}
 
             def _cached_src_se(path_val):
                 if not path_val or not isinstance(path_val, str):
@@ -18625,16 +18633,20 @@ class QbOptimizerPlus(_PluginBase):
                                frozenset(keys), tv_se, bool(is_movie), bool(path_conflict))
                 for t_id in row_tmdbs:
                     cross_evidence[t_id].add(cross_tuple)
-                src_s_ev, src_e_ev = (None, None) if is_movie else _cached_src_se(src_raw)
-                if not is_movie and src_s_ev is None and src_raw:
-                    src_eps_fb = self._extract_rescue_tv_eps(posixpath.basename(src_raw))
+                src_s_ev, src_e_ev = (None, None) if (is_movie or not status_ok) else _cached_src_se(src_raw)
+                if status_ok and not is_movie and src_s_ev is None and src_raw:
+                    s_base = posixpath.basename(src_raw)
+                    src_eps_fb = src_rescue_cache.get(s_base)
+                    if src_eps_fb is None:
+                        src_eps_fb = self._extract_rescue_tv_eps(s_base)
+                        src_rescue_cache[s_base] = src_eps_fb
                     if len(src_eps_fb) == 1:
                         src_s_ev, src_e_ev = next(iter(src_eps_fb))
                 res_effs = set()
                 for k_ev in keys:
                     if isinstance(k_ev, tuple) and len(k_ev) >= 4:
                         res_effs.add((k_ev[2], k_ev[3]))
-                if not res_effs and (dest or src_raw):
+                if status_ok and not res_effs and (dest or src_raw):
                     r_txt = f"{posixpath.basename(dest)} {posixpath.basename(src_raw)}"
                     r_set, r_dv, r_hdr, _, r_unk, r_amb = self._extract_media_tech_flags(r_txt, include_pixel_dims=False)
                     if not r_unk and len(r_set) == 1 and not (r_amb and not r_dv):
@@ -18817,6 +18829,10 @@ class QbOptimizerPlus(_PluginBase):
         if affected_ids or affected:
             self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
         self._evict_guard_extra_targets(affected_ids, affected)
+        if not incremental:
+            self._evict_library_tmdb_dir_scan(None)
+        elif affected_ids:
+            self._evict_library_tmdb_dir_scan(affected_ids)
         return affected_ids
 
     def _evict_guard_extra_targets(self, affected_ids, affected_dests):
@@ -19406,6 +19422,7 @@ class QbOptimizerPlus(_PluginBase):
         dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
         now_hit = time.time()
         uncertain = False
+        local_dir_scans = {}
         for key in keys:
             missing = True
             matched = False
@@ -19490,8 +19507,14 @@ class QbOptimizerPlus(_PluginBase):
                             has_kind_history = True
                             break
                 if not matched and not has_kind_history and allowed_dests is None and (is_tv_k or is_mv_k):
-                    dir_entries = self._scan_library_tmdb_dir(
-                        tmdb_k, MediaType.TV.value if is_tv_k else MediaType.MOVIE.value, deadline)
+                    dir_cache_k = (tmdb_k, is_tv_k)
+                    if dir_cache_k in local_dir_scans:
+                        dir_entries = local_dir_scans[dir_cache_k]
+                    else:
+                        dir_entries = self._scan_library_tmdb_dir(
+                            tmdb_k, MediaType.TV.value if is_tv_k else MediaType.MOVIE.value,
+                            deadline, fresh=effective_fresh)
+                        local_dir_scans[dir_cache_k] = dir_entries
                     if dir_entries is None:
                         missing = False
                     else:
@@ -22261,6 +22284,8 @@ class QbOptimizerPlus(_PluginBase):
                 if stale_ids or affected_dests:
                     self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
                 self._evict_guard_extra_targets(stale_ids, affected_dests)
+                if stale_ids:
+                    self._evict_library_tmdb_dir_scan(stale_ids)
                 for other_key, other_versions in self._content_keys.items():
                     if other_key not in tasks and any(v[1] in stale_ids for v in other_versions):
                         self._content_dup_checked.pop(other_key, None)
@@ -23618,8 +23643,23 @@ class QbOptimizerPlus(_PluginBase):
                     eps.add((season_val, e1))
         return eps
 
+    def _evict_library_tmdb_dir_scan(self, tmdb_ids):
+        """按 TMDB 集合或全量驱逐 [tmdbid-N] 目录扫描缓存。"""
+        scan_cache = getattr(self, '_library_tmdb_dir_scan_cache', None)
+        if not isinstance(scan_cache, dict) or not scan_cache:
+            return
+        if tmdb_ids is None:
+            scan_cache.clear()
+            return
+        ids_set = set(tmdb_ids)
+        if not ids_set:
+            return
+        for ck in list(scan_cache):
+            if isinstance(ck, tuple) and len(ck) >= 2 and ck[1] in ids_set:
+                scan_cache.pop(ck, None)
+
     def _get_library_tmdb_dir_index(self, deadline):
-        """构建 DISKLESS_TARGET_ROOTS 下 [tmdbid-N] 媒体目录的轻量缓存索引（最多扫描两层、受 deadline 保护、任一二级目录异常 fail-closed）。"""
+        """构建 DISKLESS_TARGET_ROOTS 下 [tmdbid-N] 媒体目录的轻量缓存索引（L2 零 lstat 仅读 readdir 目录名，受 deadline 保护、异常 fail-closed）。"""
         roots = tuple(self.DISKLESS_TARGET_ROOTS or ())
         now_m = time.monotonic()
         cache = getattr(self, '_library_tmdb_dir_index_cache', None)
@@ -23627,10 +23667,25 @@ class QbOptimizerPlus(_PluginBase):
             return cache['index']
         index = defaultdict(list)
         tmdb_re = re.compile(r'\[tmdbid-(\d+)\]', re.I)
+        skip_exts = tuple(self.MEDIA_EXTS) + self.LIBRARY_DIR_SKIP_FILE_EXTS
 
-        def _list_subdirs(path):
+        def _list_subdirs_l1(path):
             with os.scandir(path) as it:
                 return [(e.name, e.path) for e in it if e.is_dir(follow_symlinks=False)]
+
+        def _list_tmdb_l2(path):
+            # FUSE 上 readdir 的 d_type 常为 DT_UNKNOWN，对数万二级条目逐个 is_dir() 会触发万次 lstat 超时；
+            # L2 仅按条目名提取 [tmdbid-N] 并排除明显媒体/附属文件后缀，极少数无后缀普通文件由 _scan_one_dir 捕获 NotADirectoryError 跳过。
+            out = []
+            with os.scandir(path) as it:
+                for e in it:
+                    nm = e.name
+                    if '[' not in nm:
+                        continue
+                    m = tmdb_re.search(nm)
+                    if m and not nm.lower().endswith(skip_exts):
+                        out.append((int(m.group(1)), e.path))
+            return out
 
         for root in roots:
             if time.monotonic() >= deadline:
@@ -23638,7 +23693,7 @@ class QbOptimizerPlus(_PluginBase):
             try:
                 if not self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root):
                     return None
-                lvl1 = self._bounded_rpc(_list_subdirs, deadline, root)
+                lvl1 = self._bounded_rpc(_list_subdirs_l1, deadline, root)
                 if lvl1 is None:
                     return None
                 for name1, path1 in lvl1:
@@ -23648,20 +23703,19 @@ class QbOptimizerPlus(_PluginBase):
                     if m1:
                         index[int(m1.group(1))].append(path1)
                         continue
-                    lvl2 = self._bounded_rpc(_list_subdirs, deadline, path1)
+                    lvl2 = self._bounded_rpc(_list_tmdb_l2, deadline, path1)
                     if lvl2 is None:
                         return None
-                    for name2, path2 in lvl2:
-                        m2 = tmdb_re.search(name2)
-                        if m2:
-                            index[int(m2.group(1))].append(path2)
+                    for tid2, path2 in lvl2:
+                        index[tid2].append(path2)
             except Exception:
                 return None
         frozen = {k: tuple(v) for k, v in index.items()}
         self._library_tmdb_dir_index_cache = {'roots': roots, 'ts': time.monotonic(), 'index': frozen}
+        self._evict_library_tmdb_dir_scan(None)
         return frozen
 
-    def _scan_library_tmdb_dir(self, tmdb, kind, deadline):
+    def _scan_library_tmdb_dir(self, tmdb, kind, deadline, *, fresh=False):
         """按 [tmdbid-N] 查库目录兜底，严格按目录内是否含 Season/SxxExx 区分剧集与电影，防止电影与剧集 TMDB 撞号误判。"""
         idx = self._get_library_tmdb_dir_index(deadline)
         if idx is None:
@@ -23669,37 +23723,65 @@ class QbOptimizerPlus(_PluginBase):
         dirs = idx.get(tmdb) or ()
         if not dirs:
             return []
+        roots = tuple(self.DISKLESS_TARGET_ROOTS or ())
+        scan_cache = self.__dict__.setdefault('_library_tmdb_dir_scan_cache', {})
+        cache_key = (roots, tmdb, kind)
+        if not fresh:
+            cached_scan = scan_cache.get(cache_key)
+            if cached_scan and 0 <= time.monotonic() - cached_scan[0] < self.LIBRARY_DIR_SCAN_TTL:
+                return list(cached_scan[1])
         want_tv = (kind == MediaType.TV.value)
         results = []
+        season_re = re.compile(r'(?i)^season(?:\b|\d)|^specials$|^第\s*\d+\s*季')
+        season_num_re = re.compile(r'(?i)(?:season[ ._-]*|第\s*)0*(\d{1,4})')
+        skip_exts = tuple(self.MEDIA_EXTS) + self.LIBRARY_DIR_SKIP_FILE_EXTS
 
-        def _scan_one_dir(dpath):
+        def _scan_one_dir(dpath, own_root):
             has_s = False
             out_vids = []
-            with os.scandir(dpath) as it:
-                for entry in it:
-                    if entry.is_dir(follow_symlinks=False):
-                        if re.match(r'(?i)^season(?:\b|\d)|^specials$|^第\s*\d+\s*季', entry.name):
-                            has_s = True
-                            sm = re.search(r'(?i)(?:season[ ._-]*|第\s*)0*(\d{1,4})', entry.name)
-                            dir_s = 0 if entry.name.lower() == 'specials' else (int(sm.group(1)) if sm else 1)
-                            with os.scandir(entry.path) as sit:
-                                for se in sit:
-                                    if se.is_file(follow_symlinks=False) and se.name.lower().endswith(self.MEDIA_EXTS):
-                                        out_vids.append((se.path, se.name, dir_s))
-                    elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(self.MEDIA_EXTS):
-                        out_vids.append((entry.path, entry.name, 1))
+            try:
+                with os.scandir(dpath) as it:
+                    for entry in it:
+                        ename = entry.name
+                        elower = ename.lower()
+                        if season_re.match(ename) and not elower.endswith(skip_exts):
+                            try:
+                                with os.scandir(entry.path) as sit:
+                                    has_s = True
+                                    sm = season_num_re.search(ename)
+                                    dir_s = 0 if elower == 'specials' else (int(sm.group(1)) if sm else 1)
+                                    for se in sit:
+                                        if se.name.lower().endswith(self.MEDIA_EXTS):
+                                            out_vids.append((se.path, se.name, dir_s))
+                            except NotADirectoryError:
+                                continue
+                            except FileNotFoundError:
+                                if not own_root or not self._root_dir_ready(own_root):
+                                    raise
+                                continue
+                        elif elower.endswith(self.MEDIA_EXTS):
+                            out_vids.append((entry.path, ename, 1))
+            except NotADirectoryError:
+                return False, []
+            except FileNotFoundError:
+                return 'MISSING', []
             return has_s, out_vids
 
         for dpath in dirs:
             if time.monotonic() >= deadline:
                 return None
+            own_root = next((r for r in roots if dpath == r or dpath.startswith(r.rstrip('/') + '/')), None)
             try:
-                scanned = self._bounded_rpc(_scan_one_dir, deadline, dpath)
+                scanned = self._bounded_rpc(_scan_one_dir, deadline, dpath, own_root)
             except Exception:
                 return None
             if scanned is None:
                 return None
             has_season_dir, vids = scanned
+            if has_season_dir == 'MISSING':
+                if not own_root or not self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), own_root):
+                    return None
+                continue
             if not vids:
                 continue
             parsed_vids = []
@@ -23718,6 +23800,9 @@ class QbOptimizerPlus(_PluginBase):
             if folder_is_tv != want_tv:
                 continue
             results.extend(parsed_vids)
+        if len(scan_cache) >= 2000:
+            scan_cache.clear()
+        scan_cache[cache_key] = (time.monotonic(), tuple(results))
         return results
 
     def _rescue_unkeyed_task(self, downloader, task, history, deadline, *, files_override=None):
