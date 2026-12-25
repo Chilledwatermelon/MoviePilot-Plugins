@@ -344,7 +344,10 @@ class ReservationTests(ContentCase):
         with patch.object(self.p, '_zombie_clean_active', return_value=True), patch.object(
                 self.p, '_zombie_drop_still_safe_memory', return_value=True):
             self.assertTrue(self.p._content_holder_yielded_for('qb', task))
+            # 每个任务都有一行保护记录；没有生效标志的普通记录不得阻止让位，真正保护中才保持占位。
             self.p.data['file_upload_guard'] = {'qb': {'a': dict(added_on=task.added_on)}}
+            self.assertTrue(self.p._content_holder_yielded_for('qb', task))
+            self.p.data['file_upload_guard'] = {'qb': {'a': dict(added_on=task.added_on, guard_paused=True)}}
             self.assertFalse(self.p._content_holder_yielded_for('qb', task))
 
 
