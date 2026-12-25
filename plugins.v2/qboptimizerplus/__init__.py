@@ -13150,11 +13150,12 @@ class QbOptimizerPlus(_PluginBase):
         states = guard.get('states') or {}
         return frozenset(f.index for f in files if states.get(str(f.index)) == 'LOCAL_PRESENT')
 
-    def _unstarted_guard(self, torrent):
+    def _unstarted_guard(self, torrent, *, allow_library_dup=False):
         """返回当前会话可继续核验的保护记录，None 表示已有独立的保护或活动证据。"""
         key = torrent.hash
         entries = self._read_upload_guards()
-        blocked, entry = self._candidate_guard(torrent, entries, self._pending_hashes())
+        blocked, entry = self._candidate_guard(torrent, entries, self._pending_hashes(),
+                                               allow_library_dup=allow_library_dup)
         if (blocked or not self._add_stopped_candidate(torrent)
                 or any(type(self._field(torrent, field)) not in (int, float)
                        for field in ('progress', 'time_active', 'downloaded', 'completed', 'completion_on'))
@@ -24821,7 +24822,7 @@ class QbOptimizerPlus(_PluginBase):
         return True
 
     def _resume_owner_safe(self, downloader_obj, owner, roots, local, *, final, files_out=None):
-        guard = self._unstarted_guard(owner)
+        guard = self._unstarted_guard(owner, allow_library_dup=True)
         if (guard is None or not self._known_roots(owner) <= roots or guard.get('confirmed_files')
                 or guard.get('prior_moved') or guard.get('unresolved') or guard.get('unresolved_reasons')
                 or any(state == 'CONFIRMED' for state in guard.get('states', {}).values())):
@@ -24976,7 +24977,7 @@ class QbOptimizerPlus(_PluginBase):
             logger.debug(f'共享路径恢复核验失败 {key} ({type(error).__name__})')
             return False
 
-    def _candidate_guard(self, torrent, guards, pending, *, scan_snapshot=None):
+    def _candidate_guard(self, torrent, guards, pending, *, scan_snapshot=None, allow_library_dup=False):
         def entries(table):
             if scan_snapshot is not None:
                 return scan_snapshot[table].get(self._current_downloader, {})
@@ -24999,7 +25000,8 @@ class QbOptimizerPlus(_PluginBase):
                 or any(isinstance(item, str) and item.lower() == key.lower() for item in pending)
             ))
         )
-        blocked = (in_pending or self._is_content_dup_isolated(key) or key in self._protected_hashes or key in self._removed_hashes
+        dup_blocked = key in self._content_dup_unknown if allow_library_dup else self._is_content_dup_isolated(key)
+        blocked = (in_pending or dup_blocked or key in self._protected_hashes or key in self._removed_hashes
                    or hard.get('added_on') == torrent.added_on and hard.get('until', 0) > now
                    or entries('moved_shells_pending').get(key, {}).get('added_on') == torrent.added_on
                    or key in self._external_gone_hashes or key in self._metadata_hashes

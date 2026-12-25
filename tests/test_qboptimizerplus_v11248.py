@@ -281,6 +281,32 @@ class SharedFolderResumeTests(SchedulingReplay):
             self.assertFalse(self.plugin._resume_path_clear(
                 self.downloader, self.single, paths, index, {'single'}, final=True))
 
+    def test_partial_pack_not_blocked_by_zero_percent_library_dup_with_disjoint_files(self):
+        # 复现实盘同目录不同集分包：高进度多集包与 0% 已入库防重旧分包共用目录，_library_dup_hashes 不得永久阻塞恢复。
+        self.torrents.pop('single')
+        (self.folder / 'E13.mkv.!qB').unlink()
+        self.new('dup0', name='Show', content_path=str(self.folder), tags='MOVIEPILOT, 已入库防重',
+                 files=[self.file('Show/E01.mkv'), self.file('Show/E02.mkv')])
+        self.own('pack')
+        self.plugin._library_dup_hashes.add('dup0')
+        index = self.plugin._occupied_paths(self.downloader, self.snapshot())
+        paths = self.plugin._session_paths(self.pack)
+        self.assertTrue(self.plugin._resume_path_clear(
+            self.downloader, self.pack, paths, index, {'pack'}, final=False))
+        self.assertTrue(self.plugin._resume_path_clear(
+            self.downloader, self.pack, paths, index, {'pack'}, final=True))
+        # content_dup_unknown 仍保持 fail-closed 严格阻断。
+        self.plugin._library_dup_hashes.clear()
+        self.plugin._content_dup_unknown.add('dup0')
+        self.assertFalse(self.plugin._resume_path_clear(
+            self.downloader, self.pack, paths, index, {'pack'}, final=False))
+        # 若 0% 防重壳有独立本地残留文件，也仍必须阻断。
+        self.plugin._content_dup_unknown.clear()
+        self.plugin._library_dup_hashes.add('dup0')
+        (self.folder / 'E01.mkv.!qB').write_bytes(b'x')
+        self.assertFalse(self.plugin._resume_path_clear(
+            self.downloader, self.pack, paths, index, {'pack'}, final=False))
+
 
 class SubPieceTests(DuplicateCase):
     """只收到不足一个分块的任务，qB 报的文件进度全是 0，不能因此不认自己的本地碎片。"""
