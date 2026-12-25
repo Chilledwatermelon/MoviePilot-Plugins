@@ -398,6 +398,23 @@ class OwnerlessPauseTests(SchedulingReplay):
         self.assertNotIn('orphan', (self.plugin.data.get('threshold_paused_owners') or {}).get('qb', {}))
         self.downloader.start_torrents.assert_not_called()
 
+    def test_orphan_is_adopted_even_after_alive_filters_unmanaged_paused(self):
+        # 复现主循环真实调用链：_alive(include_add_stopped=True) 会先滤掉无暂停归属的 stoppedDL，
+        # _manage_download_threshold 仍须从 _ownership_torrents 接回并持久化，且有预算时直接纳入本轮调度。
+        snap = self.snapshot()
+        self.plugin._ownership_torrents = list(snap)
+        alive = self.plugin._alive(snap, include_add_stopped=True)
+        self.assertEqual(alive, [])
+        self.budget(0)
+        self.plugin._manage_download_threshold(self.downloader, alive, 'qb')
+        self.assertEqual(self.plugin.data['threshold_paused_owners']['qb'], {'orphan': self.task.added_on})
+        self.next_round()
+        self.plugin._ownership_torrents = list(self.snapshot())
+        self.budget(5)
+        self.plugin._manage_download_threshold(
+            self.downloader, self.plugin._alive(self.snapshot(), include_add_stopped=True), 'qb')
+        self.downloader.start_torrents.assert_called_once_with(ids=['orphan'])
+
 
 class LibraryFolderCase(ContentCase):
     def setUp(self):

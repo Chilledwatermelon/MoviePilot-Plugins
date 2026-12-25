@@ -26512,7 +26512,20 @@ class QbOptimizerPlus(_PluginBase):
                           'recovery_new_started', 'ordinary_resume_started'):
                 admission.setdefault(field, 0)
         paused_by_plugin.update(self._recheck_threshold_pause_pending(torrents))
-        paused_by_plugin.update(self._readopt_ownerless_pauses(torrents, paused_by_plugin))
+        readopt_pool = list(torrents)
+        seen_pool = {t.hash for t in readopt_pool}
+        for task in self._ownership_torrents:
+            if task.hash not in seen_pool and not self._is_content_dup_isolated(task.hash):
+                readopt_pool.append(task)
+                seen_pool.add(task.hash)
+        adopted = self._readopt_ownerless_pauses(readopt_pool, paused_by_plugin)
+        if adopted:
+            paused_by_plugin.update(adopted)
+            torrents_by_hash = {t.hash for t in torrents}
+            for task in readopt_pool:
+                if task.hash in adopted and task.hash not in torrents_by_hash:
+                    torrents.append(task)
+                    torrents_by_hash.add(task.hash)
         self._observe_zombie_sources(torrents, downloader_obj)
         try:
             self._skip_probe('disk_unknown')
