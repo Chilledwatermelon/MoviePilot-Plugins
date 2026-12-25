@@ -20460,7 +20460,8 @@ class QbOptimizerPlus(_PluginBase):
             if (status == 'READY' and not single and not self._quick_mode
                     and key not in active_res and key not in self._started_content_keys
                     and key not in self._started_unexpanded_seasons and paused_partial
-                    and not self._pack_files_are_fresh(key, files)):
+                    and not self._pack_files_are_fresh(key, files)
+                    and self._season_pack_fetches < self.MAX_SEASON_PACK_FILE_FETCHES):
                 if time.monotonic() < item_dl:
                     fresh_status, fresh_files = self._pack_files(downloader, task, item_dl, force_refresh=True)
                     if fresh_status == 'READY':

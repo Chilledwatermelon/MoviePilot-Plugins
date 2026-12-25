@@ -141,6 +141,23 @@ class StaleReservationTests(ContentCase):
                 self.assertIn('pack', self.saved())
                 self.assertFalse(self.p._local_content_unknown)
 
+    def test_exhausted_pack_quota_does_not_isolate_ready_segmented_pack_in_pass2(self):
+        # 当首遍已消耗满 MAX_SEASON_PACK_FILE_FETCHES 时，二遍增量刷新应与 _expand_content_packs 一致，
+        # 复用已缓存的 READY 清单而非强刷失败把暂停分段多集包误标成 unknown。
+        seg = self.auto(
+            'seg', name='Tantara.S01.2026.2160p.NF.WEB-DL.H.265-HHWEB', kind='tv', tmdb=99,
+            progress=.72, downloaded=700, completed=700, time_active=1000,
+            files=[self.file('Tantara/Tantara.S01E18.2160p.mkv', priority=0, progress=1),
+                   self.file('Tantara/Tantara.S01E20.2160p.mkv', progress=.99),
+                   self.file('Tantara/Tantara.S01E21.2160p.mkv', progress=.66)])
+        self.records['seg'].seasons, self.records['seg'].episodes = 'S01', 'E18-E21'
+        self.prepare()
+        self.assertNotIn('seg', self.p._content_dup_unknown)
+        self.p._season_pack_fetches = self.p.MAX_SEASON_PACK_FILE_FETCHES
+        self.prepare(incremental=True)
+        self.assertNotIn('seg', self.p._content_dup_unknown)
+        self.assertNotIn(99, self.p._unknown_content_tmdbs)
+
 
 class SharedFolderResumeTests(SchedulingReplay):
     """同一文件夹里两个都下过一部分的任务，清单没有共同文件时不再互相等待。"""
