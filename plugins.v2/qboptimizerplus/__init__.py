@@ -131,7 +131,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.45"
+    plugin_version = "1.12.46"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -142,6 +142,15 @@ class QbOptimizerPlus(_PluginBase):
     SAME_NAME_DUP_FALLBACK_MIN_FILES = 2
     REPLACEMENT_BLOCKED_RECHECK_SECONDS = 6 * 3600
     _MOVIE_EFFECT_RANK = {'DV': 2, 'HDR': 1, 'SDR': 0}
+    UNKEYED_RECENT_EP_DAYS = 60
+    UNKEYED_NO_EP_NOTIFY_SECONDS = 24 * 3600
+    LIBRARY_DIR_INDEX_TTL = 600.0
+    SLOW_RUNNING_PROJ_MIN_BYTES = 2 * 1024 ** 3
+    SLOW_RUNNING_PROJ_MAX_MBPS = 0.25
+    SLOW_RUNNING_PROJ_MIN_ACTIVE_SECONDS = 600
+    BIG_TASK_RESERVE_WAIT_SECONDS = 24 * 3600
+    BIG_TASK_RESERVE_MAX_HOLD_SECONDS = 6 * 3600
+    BIG_TASK_RESERVE_COOLDOWN_SECONDS = 6 * 3600
     CONTENT_RETRY_SLOTS_PER_ROUND = 4
     CONTENT_RETRY_QUEUE_CAP = 12
     UPLOAD_GUARD_STALE_SKIP_SECONDS = 24 * 3600
@@ -405,12 +414,20 @@ class QbOptimizerPlus(_PluginBase):
     _enable_spool_freeze_limit = False
     _enable_library_dup_guard = False
     _enable_library_dup_auto_delete = False
+    _enable_library_dup_partial_clean = False
     _dedupe_movie_by_resolution = False
+    _dedupe_tv_by_resolution = False
+    _enable_unkeyed_file_rescue = False
+    _enable_big_task_reservation = False
     SPOOL_DEFAULTS = {
         'enable_spool_freeze_limit': False,
         'enable_library_dup_guard': False,
         'enable_library_dup_auto_delete': False,
+        'enable_library_dup_partial_clean': False,
         'dedupe_movie_by_resolution': False,
+        'dedupe_tv_by_resolution': False,
+        'enable_unkeyed_file_rescue': False,
+        'enable_big_task_reservation': False,
         'enable_spool_guard': False,
         'spool_status_file': '/config/plugins/QbOptimizerPlus/yiyi-spool-status.json',
         'spool_receipts_file': '/config/plugins/QbOptimizerPlus/yiyi-upload-receipts.json',
@@ -624,6 +641,8 @@ class QbOptimizerPlus(_PluginBase):
         self._pack_files_fresh_epoch = {}
         self._verified_released = {}
         self._content_keys = {}
+        self._content_rescued_specs = {}
+        self._content_src_evidence = {}
         self._content_auto = set()
         self._active_content_keys = set()
         self._started_content_keys = {}
@@ -1772,12 +1791,49 @@ class QbOptimizerPlus(_PluginBase):
         return (self._enable_moved_clean and getattr(torrent, 'seq_dl', False) is True
                 and bool(self._content_directory(torrent)))
 
+    def _zero_byte_managed_fresh(self, torrent, managed, switches, now):
+        """判断处于 threshold_paused 但零字节未曾落盘、无慢速/冷却记录的 24h 新种，避免应急暂停后被快补永久忽略。"""
+        key = torrent.hash
+        if (key not in managed or not self._fresh_fast_track or not self._fresh_ok(torrent)
+                or not self._is_zero_payload_start(torrent)):
+            return False
+        if (getattr(torrent, 'progress', None) != 0
+                or self._first_int_attr(torrent, ['completed', 'downloaded']) > 0):
+            return False
+        if key in self._confirmed_dead or self._hard_cooling(torrent) or self._trial_cooling(torrent):
+            return False
+        dead_row = self._schedule_entries('recent_dead').get(key, {})
+        if dead_row.get('added_on') == torrent.added_on and dead_row.get('until', 0) > now:
+            return False
+        slow_row = self._schedule_entries('slow_backlog_state').get(key, {})
+        if slow_row.get('added_on') == torrent.added_on and slow_row.get('confirmed_slow'):
+            return False
+        fresh_slow_row = self._schedule_entries('fresh_slow_state').get(key, {})
+        if fresh_slow_row.get('added_on') == torrent.added_on and fresh_slow_row.get('until', 0) > now:
+            return False
+        active_ema = self._active_speed(torrent)
+        if active_ema is not None and active_ema > 0:
+            return False
+        sw = self._safe_switch(switches.get(key)) if isinstance(switches, Mapping) else {}
+        if (sw.get('action') == 'pause'
+                and (sw.get('downloader') is None or sw.get('downloader') == self._current_downloader)
+                and (sw.get('added_on') is None or sw.get('added_on') == torrent.added_on)):
+            sw_ts = self._safe_switch_ts(sw, now)
+            if sw_ts is None or 0 <= now - sw_ts < self.SWITCH_COOLDOWN:
+                return False
+        if self._replacement_resume_hold(torrent, managed, switch=sw):
+            return False
+        return True
+
     def _build_refill_candidates(self, torrents, budget, occupied=(), speed=0, stats=None, *,
                                  deadline=math.inf, exclude_sunk=False):
         ranked = []
         occupied = self._path_index(occupied)
         self._thaw_path_backoff(torrents, occupied)
         managed = set(self._threshold_paused_hashes() or ())
+        switches = self._load_switch_table()
+        now_cand = time.time()
+        self._quick_zero_managed_hashes = set()
         guards = self._schedule_entries('file_upload_guard')
         legacy = self.get_data('moved_files_handled') or {}
         pending = self._pending_hashes()
@@ -1789,7 +1845,9 @@ class QbOptimizerPlus(_PluginBase):
             key = torrent.hash
             if self._is_content_dup_isolated(key) or self._paused_files_evidence_invalid(key):
                 continue
-            if (key in self._metadata_hashes or not self._unfinished_pause(torrent) or key in managed
+            zero_managed_fresh = (key in managed and self._zero_byte_managed_fresh(torrent, managed, switches, now_cand))
+            if (key in self._metadata_hashes or not self._unfinished_pause(torrent)
+                    or (key in managed and not zero_managed_fresh)
                     or key in self._attempted_starts or exclude_sunk and self._sunk_bytes(torrent) >= self.SUNK_MIN_BYTES
                     or self._get_exclude_reason(torrent) or self._deferred(torrent)
                     or self._zombie_resume_suppressed(torrent, deadline=deadline)):
@@ -1802,8 +1860,10 @@ class QbOptimizerPlus(_PluginBase):
                     stats['skipped_guard'] += 1
                 continue
             owned = self._probe_owned(torrent)
-            if not owned and not self._is_add_stopped_new(torrent):
+            if not owned and not self._is_add_stopped_new(torrent) and not zero_managed_fresh:
                 continue
+            if zero_managed_fresh:
+                self._quick_zero_managed_hashes.add(key)
             size = self._candidate_size(torrent)
             if self._sequential_pack(torrent):
                 ema = self._effective_schedule_speed(torrent, speeds, {}, time.time())
@@ -2150,7 +2210,8 @@ class QbOptimizerPlus(_PluginBase):
                 if key in sunk_guards:
                     self._quick_guard_checks[key] = sunk_guards[key]
                 paused = None
-                if stage == 'fallback' or (recovering_sunk and not is_guard and not self._probe_owned(torrent)):
+                if (stage == 'fallback' or (recovering_sunk and not is_guard and not self._probe_owned(torrent))
+                        or key in getattr(self, '_quick_zero_managed_hashes', ())):
                     paused = {key}
                 before = self._spool_reserved
                 if stage == 'sequential':
@@ -6428,11 +6489,13 @@ class QbOptimizerPlus(_PluginBase):
                         replacement=None, require_unstarted_moved=False, require_library_evidence=False,
                         verified_drop=False, duplicate_of=None,
                         drop_evidence=None, site_gone=False, require_min_active=False, deadline=math.inf,
-                        zombie_drop=False, zombie_baseline=None, zombie_library=False, library_dup=False):
+                        zombie_drop=False, zombie_baseline=None, zombie_library=False, library_dup=False,
+                        library_dup_partial=False):
         orig_paths = self._session_paths(torrent)
         if duplicate_of and self._is_content_dup_isolated(duplicate_of.hash):
             return False
-        if self._is_content_dup_isolated(torrent.hash) and not (library_dup and record_only):
+        partial_dup_guarded = bool(library_dup and library_dup_partial and not record_only)
+        if self._is_content_dup_isolated(torrent.hash) and not (library_dup and (record_only or partial_dup_guarded)):
             return False
         zombie_replacement = bool(replacement and replacement.get('source') == 'zombie')
         zombie_mode = bool(zombie_drop or zombie_replacement or zombie_library)
@@ -6471,10 +6534,11 @@ class QbOptimizerPlus(_PluginBase):
             if not original or not getattr(torrent, 'added_on', 0):
                 return False
         if (torrent_hash in self._removed_hashes | self._external_gone_hashes | self._protected_hashes
-                or (not guarded and not record_only
+                or (not guarded and not record_only and not partial_dup_guarded
                     and torrent_hash in self._replacement_cooling_hashes([torrent]))
                 or (torrent_hash in self._pending_hashes() and not replacement)
-                or self._get_exclude_reason(torrent) or (not guarded and not record_only and not self._original_identity(torrent))):
+                or self._get_exclude_reason(torrent)
+                or (not guarded and not record_only and not partial_dup_guarded and not self._original_identity(torrent))):
             return abort('precheck')
         try:
             raw_snapshot = downloader_obj.qbc.torrents_info()
@@ -6514,13 +6578,15 @@ class QbOptimizerPlus(_PluginBase):
                     return abort('completed')
                 if verified_drop and not self._drop_still_safe(torrent, current, strict_live=require_min_active):
                     return abort('drop_unsafe')
-            if guarded:
+            if guarded or partial_dup_guarded:
                 known, files = self._files_ready_known(downloader_obj, torrent_hash, force_refresh=True, bypass_gone=True)
                 if not known or self._session_paths(current) != self._session_paths(torrent):
                     return abort('files_or_paths')
                 old_file_id = self._file_identity(files)
+                old_selected_idx = self._selected_indexes(files)
             else:
                 files = self._get_torrent_files(downloader_obj, torrent_hash, force_refresh=True)
+                old_selected_idx = None
             if duplicate_of:
                 keeper = next((item for item in snapshot or [] if item.hash == duplicate_of.hash), None)
                 keeper_guard = self._schedule_entries('file_upload_guard').get(keeper.hash, {}) if keeper else {}
@@ -6541,7 +6607,7 @@ class QbOptimizerPlus(_PluginBase):
                                             or self._session_paths(current) != self._session_paths(torrent)
                                             or not self._unfinished_pause(current)):
                 return False
-            if require_unstarted_moved:
+            if require_unstarted_moved or partial_dup_guarded:
                 self._receipts_cache = None
             if not files or self._upload_blocked(downloader_obj, current, refresh=True, files=files):
                 return abort('upload_blocked')
@@ -6598,7 +6664,7 @@ class QbOptimizerPlus(_PluginBase):
                             and self._can_delete_files(downloader_obj, current, snapshot, files, verified_files,
                                                        deadline=deadline))
             # 先复查重叠任务的文件归属。此处到最终快照之间仍可能有任务加入。
-            if guarded and (replacement or delete_files):
+            if (guarded or partial_dup_guarded) and (replacement or delete_files):
                 if time.monotonic() >= deadline:
                     return abort('deadline')
                 final_snap = self._deletion_snapshot(downloader_obj.qbc)
@@ -6611,6 +6677,8 @@ class QbOptimizerPlus(_PluginBase):
                                                     deadline=deadline)
                 delete_files = delete_files and can_delete
                 _, payload_paths = self._ownership(current, 'READY', files, set())
+            if partial_dup_guarded and not delete_files:
+                return False
             if time.monotonic() >= deadline:
                 return abort('deadline')
             if replacement and not record_only and not delete_files:
@@ -6661,9 +6729,27 @@ class QbOptimizerPlus(_PluginBase):
                                                                    live=drop_evidence is not None)):
                     return abort('final_drop_unsafe')
                 current = final_old
-            if library_dup and (not record_only or not self._verify_library_dup_delete(
-                    downloader_obj, current, deadline, expected_paths=orig_paths)):
-                return False
+            if library_dup:
+                if library_dup_partial:
+                    if (record_only or not self._enable_library_dup_partial_clean
+                            or not delete_files
+                            or not self._verify_library_dup_partial_delete(
+                                downloader_obj, current, deadline, expected_paths=orig_paths,
+                                expected_file_id=old_file_id, expected_selected_idx=old_selected_idx)):
+                        return False
+                    final_dup_snap = self._deletion_snapshot(downloader_obj.qbc)
+                    final_dup_sessions = {task.hash.lower(): task for task in final_dup_snap}
+                    final_dup_cur = final_dup_sessions.get(torrent_hash.lower())
+                    if (not self._same_deletion_session(current, final_dup_cur)
+                            or not self._dup_stopped_partial(final_dup_cur)
+                            or not self._neighbors_unchanged(
+                                current, final_dup_snap, verified_neighbors, payload_paths,
+                                non_overlapping, resolved_paths)):
+                        return False
+                    current = final_dup_cur
+                elif not record_only or not self._verify_library_dup_delete(
+                        downloader_obj, current, deadline, expected_paths=orig_paths):
+                    return False
         except Exception as error:
             logger.warning(f'{prefix}删除前身份或归属核验失败 {torrent.name}: {error}')
             return abort('exception')
@@ -17554,14 +17640,22 @@ class QbOptimizerPlus(_PluginBase):
         completed = max(self._first_int_attr(task, ['completed']), self._first_int_attr(task, ['downloaded']))
         added_on = getattr(task, 'added_on', None)
         added_on = added_on if self._valid_epoch(added_on) else 0
-        if getattr(self, '_dedupe_movie_by_resolution', False):
-            eff_rank = max(
-                (self._MOVIE_EFFECT_RANK.get(k[3], 0)
-                 for k in self._content_selected_keys.get(getattr(task, 'hash', ''), ())
-                 if isinstance(k, tuple) and len(k) == 5 and k[0] == 'movie'),
-                default=-1,
-            )
-            return (1 if active_or_started else 0, progress, completed, eff_rank, -added_on, str(getattr(task, 'hash', '')))
+        dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        if dedupe_movie or dedupe_tv:
+            h = getattr(task, 'hash', '')
+            eff_vals = []
+            for k in self._content_selected_keys.get(h, ()):
+                if dedupe_movie and isinstance(k, tuple) and len(k) == 5 and k[0] == 'movie':
+                    eff_vals.append(self._MOVIE_EFFECT_RANK.get(k[3], 0))
+                elif dedupe_tv and isinstance(k, tuple) and len(k) == 7 and k[0] == 'tv':
+                    eff_vals.append(self._MOVIE_EFFECT_RANK.get(k[3], 0))
+            if dedupe_tv:
+                for s in self._content_unexpanded_seasons.get(h, ()):
+                    if isinstance(s, tuple) and len(s) == 4:
+                        eff_vals.append(self._MOVIE_EFFECT_RANK.get(s[2], 0))
+            eff_rank = max(eff_vals, default=-1)
+            return (1 if active_or_started else 0, progress, completed, eff_rank, -added_on, str(h))
         return (1 if active_or_started else 0, progress, completed, -added_on, str(getattr(task, 'hash', '')))
 
     def _sibling_conflict_for(self, torrent):
@@ -17602,21 +17696,70 @@ class QbOptimizerPlus(_PluginBase):
                     remaining.difference_update(episodes)
         return remaining, seasons
 
+    def _expand_library_version_keys(self, key):
+        """生成用于查库防重（同分辨率向上匹配画质 DV > HDR > SDR）的版本键集合，严禁跨分辨率互相拦截。"""
+        out = [key]
+        if not isinstance(key, tuple):
+            return tuple(out)
+        if len(key) == 5 and key[0] == 'movie' and getattr(self, '_dedupe_movie_by_resolution', False):
+            cand_rank = self._MOVIE_EFFECT_RANK.get(key[3], 0)
+            for eff in ('DV', 'HDR', 'SDR'):
+                if eff != key[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank:
+                    out.append(('movie', key[1], key[2], eff, key[4]))
+        elif len(key) == 7 and key[0] == 'tv' and getattr(self, '_dedupe_tv_by_resolution', False):
+            cand_rank = self._MOVIE_EFFECT_RANK.get(key[3], 0)
+            for eff in ('DV', 'HDR', 'SDR'):
+                if eff != key[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank:
+                    out.append(('tv', key[1], key[2], eff, key[4], key[5], key[6]))
+        return tuple(out)
+
     def _expand_movie_keys(self, keys):
-        if not getattr(self, '_dedupe_movie_by_resolution', False):
+        dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        if not dedupe_movie and not dedupe_tv:
             return set(keys)
         expanded = set()
         for content_key in keys:
-            if isinstance(content_key, tuple) and len(content_key) == 5 and content_key[0] == 'movie':
+            if dedupe_movie and isinstance(content_key, tuple) and len(content_key) == 5 and content_key[0] == 'movie':
                 for eff in ('DV', 'HDR', 'SDR'):
                     expanded.add(('movie', content_key[1], content_key[2], eff, content_key[4]))
+            elif dedupe_tv and isinstance(content_key, tuple) and len(content_key) == 7 and content_key[0] == 'tv':
+                for eff in ('DV', 'HDR', 'SDR'):
+                    expanded.add(('tv', content_key[1], content_key[2], eff, content_key[4], content_key[5], content_key[6]))
             else:
                 expanded.add(content_key)
         return expanded
 
+    def _expand_tv_seasons(self, seasons):
+        if not getattr(self, '_dedupe_tv_by_resolution', False) or not seasons:
+            return set(seasons)
+        expanded = set()
+        for season in seasons:
+            if isinstance(season, tuple) and len(season) == 4:
+                for eff in ('DV', 'HDR', 'SDR'):
+                    expanded.add((season[0], season[1], eff, season[3]))
+            else:
+                expanded.add(season)
+        return expanded
+
+    def _season_in_interesting(self, task, season, interesting):
+        if not interesting:
+            return False
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        for s in self._aliased_tv_seasons(task, season):
+            if s in interesting:
+                return True
+            if dedupe_tv and isinstance(s, tuple) and len(s) == 4:
+                for eff in ('DV', 'HDR', 'SDR'):
+                    if (s[0], s[1], eff, s[3]) in interesting:
+                        return True
+        return False
+
     def _content_conflicts(self, keys, seasons):
         dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
         seen_movie_groups = set()
+        seen_tv_groups = set()
         for content_key in keys:
             if dedupe_movie and isinstance(content_key, tuple) and len(content_key) == 5 and content_key[0] == 'movie':
                 group = (content_key[1], content_key[2], content_key[4])
@@ -17628,13 +17771,26 @@ class QbOptimizerPlus(_PluginBase):
                     merged.update(self._local_content_owners.get(('movie', group[0], group[1], eff, group[2]), ()))
                 if merged:
                     yield merged
+            elif dedupe_tv and isinstance(content_key, tuple) and len(content_key) == 7 and content_key[0] == 'tv':
+                group = (content_key[1], content_key[2], content_key[4], content_key[5], content_key[6])
+                if group in seen_tv_groups:
+                    continue
+                seen_tv_groups.add(group)
+                merged = set()
+                for eff in ('DV', 'HDR', 'SDR'):
+                    merged.update(self._local_content_owners.get(
+                        ('tv', group[0], group[1], eff, group[2], group[3], group[4]), ()))
+                if merged:
+                    yield merged
             else:
                 yield self._local_content_owners.get(content_key, ())
-        for season in self._tv_seasons(keys).union(seasons):
+        expanded_seasons = self._expand_tv_seasons(self._tv_seasons(keys).union(seasons))
+        for season in expanded_seasons:
             yield self._local_season_owners.get(season, ())
         if seasons:
+            match_seasons = self._expand_tv_seasons(seasons)
             for content_key, owners in self._local_content_owners.items():
-                if self._tv_seasons([content_key]).intersection(seasons):
+                if self._tv_seasons([content_key]).intersection(match_seasons):
                     yield owners
 
     @staticmethod
@@ -17670,17 +17826,75 @@ class QbOptimizerPlus(_PluginBase):
                             component.add(member)
                         yield component
 
+    @classmethod
+    def _rescued_spec_tmdb_of(cls, spec):
+        if not spec or not isinstance(spec, tuple) or len(spec) < 2:
+            return None
+        val = spec[1]
+        tid = val[0] if isinstance(val, tuple) and val else val
+        return tid if isinstance(tid, int) and tid > 0 else None
+
+    def _rescued_spec_tmdb(self, key):
+        return self._rescued_spec_tmdb_of(self.__dict__.get('_content_rescued_specs', {}).get(key))
+
+    @classmethod
+    def _rescued_spec_conflicts_content(cls, spec, keys, seasons) -> bool:
+        """判断活跃/半成品无键抢救任务与有键任务（或未展开季包）是否存在同片/同集并发冲突。"""
+        if not spec or spec[0] not in ('no_res_movie', 'no_res_tv', 'tv_special_ep0'):
+            return False
+        r_kind, r_val = spec
+        if r_kind == 'no_res_movie':
+            tmdb = r_val
+            return any(isinstance(k, tuple) and len(k) == 5 and k[0] == 'movie' and k[1] == tmdb for k in keys)
+        if r_kind == 'tv_special_ep0':
+            tmdb, res_u, _, ep_pairs = r_val
+            allow_abs = False
+        else:
+            tmdb, ep_pairs = r_val
+            res_u, allow_abs = None, True
+        ep_seasons = {s for s, _ in ep_pairs}
+        for k in keys:
+            if isinstance(k, tuple) and len(k) == 7 and k[0] == 'tv' and k[1] == tmdb:
+                if res_u is not None and k[2] != res_u:
+                    continue
+                if any((k[5], k[6]) == (cs, ce)
+                       or (k[6] == ce and cls._rescue_season_compatible(cs, k[5], recent=True, ep=ce, allow_abs_ep=allow_abs))
+                       for cs, ce in ep_pairs):
+                    return True
+        for s in seasons:
+            if isinstance(s, tuple) and len(s) == 4 and s[0] == tmdb:
+                if res_u is not None and s[1] != res_u:
+                    continue
+                if s[3] in ep_seasons:
+                    return True
+        return False
+
     def _owners_block_content(self, torrent, keys, seasons, *, break_paused_cycles=False):
         check_keys = self._expand_movie_keys(keys)
-        if self._sibling_conflict(check_keys, seasons, self._other_active_keys, self._other_unexpanded_seasons):
+        check_seasons = self._expand_tv_seasons(seasons)
+        if self._sibling_conflict(check_keys, check_seasons, self._other_active_keys, self._other_unexpanded_seasons):
             return True
         ranks = self._content_holder_ranks
         key = torrent.hash
-        if (getattr(self, '_dedupe_movie_by_resolution', False)
+        # 检查本地在跑/半成品无键抢救任务与当前有键任务的同片/同集互斥（P0-2）
+        rescued_map = self.__dict__.get('_content_rescued_specs') or {}
+        if rescued_map and (keys or seasons):
+            for holder in set(ranks) | self._local_active_holders:
+                if holder == key:
+                    continue
+                h_spec = rescued_map.get(holder)
+                if h_spec and self._rescued_spec_conflicts_content(h_spec, keys, seasons):
+                    if (holder in self._local_active_holders or key not in ranks or holder not in ranks
+                            or ranks[holder] > ranks[key]):
+                        return True
+        dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        if ((dedupe_movie or dedupe_tv)
                 and key not in ranks and key in self._content_auto
                 and not self._in_flight_partial(torrent)
                 and torrent.state.lower() not in self.CONTENT_ACTIVE_STATES):
             best_map = getattr(self, '_movie_best_queued', None) or {}
+            tv_best_map = getattr(self, '_tv_best_queued', None) or {}
             now_cand = time.time()
             dead_cand = self._schedule_entries('recent_dead')
             guards_cand = self._schedule_entries('file_upload_guard')
@@ -17689,19 +17903,36 @@ class QbOptimizerPlus(_PluginBase):
             tp_paused_cand = set(self._threshold_paused_hashes() or ()) if self._enable_download_threshold else set()
             tp_owners_cand = ((self.get_data('threshold_paused_owners') or {}).get(self._current_downloader, {})
                               if self._enable_download_threshold else {})
+
+            def _cand_ok(cand_key):
+                cand_task = self._content_tasks.get(cand_key)
+                return bool(cand_task is not None and self._movie_queued_candidate_eligible(
+                    cand_key, cand_task, now=now_cand, dead=dead_cand,
+                    guards=guards_cand, pending=pending_cand, moved_pending=moved_cand,
+                    tp_paused=tp_paused_cand, tp_owners=tp_owners_cand))
+
             for ck in keys:
-                if isinstance(ck, tuple) and len(ck) == 5 and ck[0] == 'movie':
+                if dedupe_movie and isinstance(ck, tuple) and len(ck) == 5 and ck[0] == 'movie':
                     my_eff = self._MOVIE_EFFECT_RANK.get(ck[3], 0)
                     for cand_eff, cand_key in best_map.get((ck[1], ck[2], ck[4]), ()):
-                        if cand_key == key or cand_eff <= my_eff:
-                            continue
-                        cand_task = self._content_tasks.get(cand_key)
-                        if (cand_task is not None
-                                and self._movie_queued_candidate_eligible(
-                                    cand_key, cand_task, now=now_cand, dead=dead_cand,
-                                    guards=guards_cand, pending=pending_cand, moved_pending=moved_cand,
-                                    tp_paused=tp_paused_cand, tp_owners=tp_owners_cand)):
+                        if cand_key != key and cand_eff > my_eff and _cand_ok(cand_key):
                             return True
+                elif dedupe_tv and isinstance(ck, tuple) and len(ck) == 7 and ck[0] == 'tv':
+                    my_eff = self._MOVIE_EFFECT_RANK.get(ck[3], 0)
+                    for cand_eff, cand_key in tv_best_map.get(('ep', ck[1], ck[2], ck[4], ck[5], ck[6]), ()):
+                        if cand_key != key and cand_eff > my_eff and _cand_ok(cand_key):
+                            return True
+                    for cand_eff, cand_key in tv_best_map.get(('season', ck[1], ck[2], ck[5]), ()):
+                        if cand_key != key and cand_eff > my_eff and _cand_ok(cand_key):
+                            return True
+            if dedupe_tv:
+                for s in seasons:
+                    if isinstance(s, tuple) and len(s) == 4:
+                        my_eff = self._MOVIE_EFFECT_RANK.get(s[2], 0)
+                        for bkt in (('season', s[0], s[1], s[3]), ('expanded_season', s[0], s[1], s[3])):
+                            for cand_eff, cand_key in tv_best_map.get(bkt, ()):
+                                if cand_key != key and cand_eff > my_eff and _cand_ok(cand_key):
+                                    return True
         lower_blockers = set()
         for owners in self._content_conflicts(keys, seasons):
             for holder in owners:
@@ -18308,6 +18539,7 @@ class QbOptimizerPlus(_PluginBase):
             own_targets = defaultdict(set)
             own_evidence = defaultdict(set)
             cross_evidence = defaultdict(set)
+            src_evidence = defaultdict(set)
             src_se_cache = {}
 
             def _cached_src_se(path_val):
@@ -18380,6 +18612,10 @@ class QbOptimizerPlus(_PluginBase):
                         ds, de = _cached_src_se(dest)
                         if ds is not None and de is not None:
                             tv_se = frozenset({(ds, de)})
+                    if not tv_se and dest:
+                        dest_eps_fb = self._extract_rescue_tv_eps(posixpath.basename(dest), history=row)
+                        if dest_eps_fb:
+                            tv_se = frozenset(dest_eps_fb)
                 is_movie = (any(isinstance(k, tuple) and len(k) >= 2 and k[0] == 'movie' for k in keys)
                             or self._audit_media_type(self._field(row, 'type')) == MediaType.MOVIE.value)
                 status_ok = self._field(row, 'status') in (True, 1)
@@ -18389,6 +18625,27 @@ class QbOptimizerPlus(_PluginBase):
                                frozenset(keys), tv_se, bool(is_movie), bool(path_conflict))
                 for t_id in row_tmdbs:
                     cross_evidence[t_id].add(cross_tuple)
+                src_s_ev, src_e_ev = (None, None) if is_movie else _cached_src_se(src_raw)
+                if not is_movie and src_s_ev is None and src_raw:
+                    src_eps_fb = self._extract_rescue_tv_eps(posixpath.basename(src_raw))
+                    if len(src_eps_fb) == 1:
+                        src_s_ev, src_e_ev = next(iter(src_eps_fb))
+                res_effs = set()
+                for k_ev in keys:
+                    if isinstance(k_ev, tuple) and len(k_ev) >= 4:
+                        res_effs.add((k_ev[2], k_ev[3]))
+                if not res_effs and (dest or src_raw):
+                    r_txt = f"{posixpath.basename(dest)} {posixpath.basename(src_raw)}"
+                    r_set, r_dv, r_hdr, _, r_unk, r_amb = self._extract_media_tech_flags(r_txt, include_pixel_dims=False)
+                    if not r_unk and len(r_set) == 1 and not (r_amb and not r_dv):
+                        r_eff = 'DV' if r_dv else 'HDR' if r_hdr else 'SDR'
+                        res_effs.add((next(iter(r_set)), r_eff))
+                src_ev_tuple = (
+                    owner, dest, row_ts, src_s_ev, src_e_ev, tv_se,
+                    frozenset(res_effs), bool(is_movie), bool(status_ok), bool(path_conflict),
+                )
+                for t_id in row_tmdbs:
+                    src_evidence[t_id].add(src_ev_tuple)
                 if not owner:
                     continue
                 src_norm = self._norm_receipt_path(src_raw) if src_raw else ''
@@ -18404,6 +18661,7 @@ class QbOptimizerPlus(_PluginBase):
                 self._last_transfer_own_targets = dict(own_targets)
                 self._last_transfer_own_evidence = dict(own_evidence)
                 self._last_transfer_cross_evidence = dict(cross_evidence)
+                self._last_transfer_src_evidence = dict(src_evidence)
                 return targets, seen_dests
             return None
         except Exception as error:
@@ -18537,6 +18795,25 @@ class QbOptimizerPlus(_PluginBase):
                     cross_ev_map[c_tid] = set(items_set)
                 else:
                     cross_ev_map.setdefault(c_tid, set()).update(items_set)
+        src_ev_map = self.__dict__.setdefault('_content_src_evidence', {})
+        if not incremental:
+            src_ev_map.clear()
+        else:
+            for s_tid in list(src_ev_map):
+                if s_tid in refresh_ids:
+                    src_ev_map.pop(s_tid, None)
+                    continue
+                kept_se = {item for item in src_ev_map[s_tid] if item[1] not in affected}
+                if kept_se:
+                    src_ev_map[s_tid] = kept_se
+                else:
+                    src_ev_map.pop(s_tid, None)
+        for s_tid, items_set in (getattr(self, '_last_transfer_src_evidence', None) or {}).items():
+            if s_tid in refresh_ids or s_tid in self._content_targets_ids:
+                if s_tid in refresh_ids or not incremental:
+                    src_ev_map[s_tid] = set(items_set)
+                else:
+                    src_ev_map.setdefault(s_tid, set()).update(items_set)
         if affected_ids or affected:
             self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
         self._evict_guard_extra_targets(affected_ids, affected)
@@ -18806,18 +19083,24 @@ class QbOptimizerPlus(_PluginBase):
 
     def _lookup_target_keys(self, torrent, key, *, imported_seasons=None, deadline=None,
                             verify_alias_dest=False, fresh_alias=False, out_probe_error=None):
-        if isinstance(key, tuple) and len(key) == 5 and key[0] == 'movie' and getattr(self, '_dedupe_movie_by_resolution', False):
-            # 查库防重仅向上匹配同级或更高画质（DV > HDR > SDR），禁止低画质反向淘汰高画质候选。
-            cand_rank = self._MOVIE_EFFECT_RANK.get(key[3], 0)
-            return (key, *(('movie', key[1], key[2], eff, key[4])
-                           for eff in ('DV', 'HDR', 'SDR')
-                           if eff != key[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank))
+        if isinstance(key, tuple) and len(key) == 5 and key[0] == 'movie':
+            return self._expand_library_version_keys(key)
         if isinstance(key, tuple) and len(key) == 7 and key[0] == 'tv':
-            return self._aliased_tv_keys(
+            base_keys = self._aliased_tv_keys(
                 torrent, key, imported_seasons=imported_seasons,
                 deadline=deadline, verify_alias_dest=verify_alias_dest, fresh_alias=fresh_alias,
                 out_probe_error=out_probe_error,
             )
+            if not getattr(self, '_dedupe_tv_by_resolution', False):
+                return base_keys
+            seen = set()
+            expanded = []
+            for bk in base_keys:
+                for ek in self._expand_library_version_keys(bk):
+                    if ek not in seen:
+                        seen.add(ek)
+                        expanded.append(ek)
+            return tuple(expanded)
         return (key,)
 
     @staticmethod
@@ -18920,14 +19203,7 @@ class QbOptimizerPlus(_PluginBase):
             eff_fresh = (getattr(task, 'state', '') or '').lower() in self.CONTENT_ACTIVE_STATES
             owner_self = str(key or '').lower()
             for ver in versions:
-                if (isinstance(ver, tuple) and len(ver) == 5 and ver[0] == 'movie'
-                        and getattr(self, '_dedupe_movie_by_resolution', False)):
-                    cand_rank = self._MOVIE_EFFECT_RANK.get(ver[3], 0)
-                    lkeys = (ver, *(('movie', ver[1], ver[2], eff, ver[4])
-                                    for eff in ('DV', 'HDR', 'SDR')
-                                    if eff != ver[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank))
-                else:
-                    lkeys = (ver,)
+                lkeys = self._expand_library_version_keys(ver)
                 for lkey in lkeys:
                     for dest, owner in targets.get(lkey, ()):
                         if (owner == owner_self
@@ -19118,12 +19394,17 @@ class QbOptimizerPlus(_PluginBase):
 
     def _content_library_hit(self, torrent, targets, deadline, *, fresh=False, keys=None,
                              include_self=False, target_ts=None, imported_seasons=None,
-                             exact_keys=False, allowed_dests=None):
+                             exact_keys=False, allowed_dests=None, src_evidence=None):
         if keys is None:
             keys = self._content_keys.get(torrent.hash)
         if not keys:
             return False
         effective_fresh = fresh or (getattr(torrent, 'state', '') or '').lower() in self.CONTENT_ACTIVE_STATES
+        rescue_on = (not exact_keys) and getattr(self, '_enable_unkeyed_file_rescue', False)
+        src_ev_map = self.__dict__.get('_content_src_evidence', {}) if src_evidence is None else src_evidence
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
+        now_hit = time.time()
         uncertain = False
         for key in keys:
             missing = True
@@ -19152,6 +19433,86 @@ class QbOptimizerPlus(_PluginBase):
                         missing = False
                 if matched:
                     break
+            if not matched and rescue_on and isinstance(key, tuple) and len(key) >= 4:
+                tmdb_k, res_k, eff_k = key[1], key[2], key[3]
+                cand_rank = self._MOVIE_EFFECT_RANK.get(eff_k, 0)
+                is_tv_k = (key[0] == 'tv' and len(key) == 7)
+                is_mv_k = (key[0] == 'movie' and len(key) == 5)
+                ev_rows = src_ev_map.get(tmdb_k) or ()
+                has_kind_history = False
+                if is_tv_k:
+                    s_k, ep_k = key[5], key[6]
+                    for row in ev_rows:
+                        if len(row) < 10 or not row[8] or row[7] or row[9] or not row[1]:
+                            continue
+                        has_kind_history = True
+                        owner_r, dest_r, row_ts_r, src_s_r, src_e_r, tv_se_r, res_effs_r = row[:7]
+                        if allowed_dests is not None and dest_r not in allowed_dests:
+                            continue
+                        if (not include_self and owner_r == torrent.hash.lower()
+                                and not self._same_hash_target_prior(torrent, dest_r, owner_r, target_ts=target_ts)):
+                            continue
+                        res_ok = any(
+                            rr == res_k and (self._MOVIE_EFFECT_RANK.get(ee, 0) >= cand_rank if dedupe_tv else ee == eff_k)
+                            for rr, ee in res_effs_r
+                        )
+                        if not res_ok:
+                            continue
+                        src_se_match = (src_s_r == s_k and src_e_r == ep_k)
+                        mp_se_match = ((s_k, ep_k) in tv_se_r)
+                        # 若源文件名已明确标出另一 4 位年份季（如 S2025 vs S2026），严禁回落到被 MP 截断的 tv_se_r（S202）造成跨年误判（P0-4）
+                        if (1900 <= s_k <= 2099 and src_s_r is not None
+                                and 1900 <= src_s_r <= 2099 and src_s_r != s_k):
+                            continue
+                        recent_flag = (
+                            self._valid_epoch(row_ts_r)
+                            and 0 <= now_hit - row_ts_r <= self.UNKEYED_RECENT_EP_DAYS * 86400
+                        )
+                        compat_ep_match = (
+                            (src_e_r == ep_k and src_s_r is not None
+                             and self._rescue_season_compatible(s_k, src_s_r, recent=recent_flag, ep=ep_k))
+                            or any(
+                                e == ep_k and self._rescue_season_compatible(s_k, s_r, recent=recent_flag, ep=ep_k)
+                                for s_r, e in tv_se_r
+                            )
+                        )
+                        if not (src_se_match or mp_se_match or compat_ep_match):
+                            continue
+                        exists = self._content_dest_exists(dest_r, deadline, fresh=effective_fresh)
+                        if exists is True:
+                            matched = True
+                            break
+                        if exists is None:
+                            missing = False
+                elif is_mv_k:
+                    for row in ev_rows:
+                        if len(row) >= 10 and row[8] and row[7]:
+                            has_kind_history = True
+                            break
+                if not matched and not has_kind_history and allowed_dests is None and (is_tv_k or is_mv_k):
+                    dir_entries = self._scan_library_tmdb_dir(
+                        tmdb_k, MediaType.TV.value if is_tv_k else MediaType.MOVIE.value, deadline)
+                    if dir_entries is None:
+                        missing = False
+                    else:
+                        for fpath, f_res, f_eff, f_se in dir_entries:
+                            if f_res != res_k:
+                                continue
+                            if is_tv_k:
+                                if dedupe_tv and self._MOVIE_EFFECT_RANK.get(f_eff, 0) < cand_rank:
+                                    continue
+                                if not dedupe_tv and f_eff != eff_k:
+                                    continue
+                                if (key[5], key[6]) in f_se:
+                                    matched = True
+                                    break
+                            else:
+                                if dedupe_movie and self._MOVIE_EFFECT_RANK.get(f_eff, 0) < cand_rank:
+                                    continue
+                                if not dedupe_movie and f_eff != eff_k:
+                                    continue
+                                matched = True
+                                break
             if not matched:
                 if missing:
                     return False
@@ -19361,6 +19722,87 @@ class QbOptimizerPlus(_PluginBase):
         return (cls._valid_epoch(torrent.added_on) and cls._unfinished_pause(torrent)
                 and torrent.progress == 0 and torrent.downloaded == 0 and torrent.completed == 0)
 
+    @classmethod
+    def _dup_stopped_partial(cls, torrent):
+        prog = getattr(torrent, 'progress', None)
+        return (cls._valid_epoch(torrent.added_on) and cls._unfinished_pause(torrent)
+                and cls._valid_torrent_progress(torrent) and not cls._is_progress_complete(torrent)
+                and 0 < prog < 1)
+
+    def _verify_library_dup_partial_delete(self, downloader, torrent, deadline, *, expected_paths=None,
+                                           expected_file_id=None, expected_selected_idx=None):
+        """已入库防重半成品（0<progress<1）临删前逐项复核：满 24h、自动源、上传护栏无未闭合、全键实时 FUSE 实存。"""
+        from app.db.downloadhistory_oper import DownloadHistoryOper
+        key = torrent.hash
+        if expected_paths is None:
+            expected_paths = self._session_paths(torrent)
+        if (not self._enable_library_dup_guard or not self._enable_library_dup_auto_delete
+                or not self._enable_library_dup_partial_clean
+                or key not in self._library_dup_confirmed or key in self._content_dup_unknown
+                or not self._dup_stopped_partial(torrent) or self._session_paths(torrent) != expected_paths):
+            return False
+        state = (self.get_data('library_dup_state') or {}).get(self._current_downloader, {}).get(key, {})
+        first = state.get('first_seen')
+        if (state.get('added_on') != torrent.added_on or not self._valid_epoch(first)
+                or time.time() - first < self.LIBRARY_DUP_DELETE_GRACE_SECONDS):
+            return False
+        guard = self._schedule_entries('file_upload_guard').get(key, {})
+        if (guard.get('added_on') == torrent.added_on
+                and (guard.get('unresolved') or guard.get('side_blocked') or guard.get('receipt_errors')
+                     or guard.get('guard_paused') or guard.get('guard_pause_pending'))):
+            return False
+        expected_identity = expected_file_id if expected_file_id is not None else self._content_file_identities.get(key)
+        expected_selected = expected_selected_idx if expected_selected_idx is not None else self._content_selected_indexes.get(key)
+        known, files1 = self._files_ready_known(downloader, key, force_refresh=True)
+        if (not known or not files1
+                or any(not self._valid_file_evidence(f) for f in files1)
+                or (expected_identity is not None and self._file_identity(files1) != expected_identity)
+                or (expected_selected is not None and self._selected_indexes(files1) != expected_selected)
+                or (self._content_file_identities.get(key) is not None
+                    and self._file_identity(files1) != self._content_file_identities[key])
+                or (self._content_selected_indexes.get(key) is not None
+                    and self._selected_indexes(files1) != self._content_selected_indexes[key])
+                or (state.get('file_identity') and state['file_identity'] != self._shell_identity(files1))):
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        history = self._bounded_rpc(DownloadHistoryOper().get_by_hash, deadline, key)
+        if not self._auto_content_source(torrent, history):
+            return False
+        version = self._season_pack_version(history, torrent.name)
+        if version:
+            expanded = self._expand_season_pack(version, files1)
+            if not expanded or expanded[1] != self._content_selected_keys.get(key):
+                return False
+            keys = expanded[0]
+        else:
+            keys = self._content_version_keys(history, torrent.name)
+            if not keys and getattr(self, '_enable_unkeyed_file_rescue', False):
+                kind_r, val_r = self._rescue_unkeyed_task(downloader, torrent, history, deadline, files_override=files1)
+                if kind_r == 'keys':
+                    keys = val_r
+        if (not keys or keys != self._content_keys.get(key)
+                or (state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys))):
+            return False
+        ids = {v[1] for v in keys if self._valid_version_key(v)}
+        if not ids or time.monotonic() >= deadline:
+            return False
+        fresh_res = self._content_transfer_targets(ids, deadline)
+        local_ts = dict(getattr(self, '_last_transfer_target_ts', {}))
+        local_imp = dict(getattr(self, '_last_transfer_imported_seasons', {}))
+        local_src_ev = dict(getattr(self, '_last_transfer_src_evidence', {}))
+        if (fresh_res is None or time.monotonic() >= deadline
+                or self._content_library_hit(
+                    torrent, fresh_res[0], deadline, fresh=True, keys=keys, include_self=False,
+                    target_ts=local_ts, imported_seasons=local_imp, src_evidence=local_src_ev) is not True):
+            return False
+        if time.monotonic() >= deadline:
+            return False
+        live = self._session(downloader.qbc, key)
+        return (live is not None and self._dup_stopped_partial(live) and live.added_on == torrent.added_on
+                and live.name == torrent.name and self._session_paths(live) == expected_paths
+                and self._dup_eligible(live, self._pending_hashes()))
+
     @staticmethod
     def _keys_digest(keys):
         return hashlib.sha256(repr(sorted(keys)).encode()).hexdigest()
@@ -19426,15 +19868,21 @@ class QbOptimizerPlus(_PluginBase):
             keys = expanded[0]
         else:
             keys = self._content_version_keys(history, torrent.name)
+            if not keys and getattr(self, '_enable_unkeyed_file_rescue', False):
+                kind_r, val_r = self._rescue_unkeyed_task(downloader, torrent, history, deadline, files_override=files1)
+                if kind_r == 'keys':
+                    keys = val_r
         if (not keys or keys != self._content_keys.get(key)
                 or state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys)):
             return False
         result = self._content_transfer_targets({k[1] for k in keys}, deadline)
         local_ts = dict(getattr(self, '_last_transfer_target_ts', {}))
         local_imp = dict(getattr(self, '_last_transfer_imported_seasons', {}))
+        local_src_ev = dict(getattr(self, '_last_transfer_src_evidence', {}))
         if (result is None
                 or self._content_library_hit(torrent, result[0], deadline, fresh=True, keys=keys,
-                                             target_ts=local_ts, imported_seasons=local_imp) is not True):
+                                             target_ts=local_ts, imported_seasons=local_imp,
+                                             src_evidence=local_src_ev) is not True):
             return False
         if not zero_files() or time.monotonic() >= deadline:
             return False
@@ -19453,7 +19901,7 @@ class QbOptimizerPlus(_PluginBase):
         self._library_dup_deletes_this_run = getattr(self, '_library_dup_deletes_this_run', 0)
         dirty = False
         now = time.time()
-        stopped = removed = 0
+        stopped = removed = removed_partial = 0
         self._content_stops.clear()
         for task in sorted(torrents, key=lambda t: t.state.lower() not in self.CONTENT_ACTIVE_STATES):
             key = task.hash
@@ -19496,9 +19944,12 @@ class QbOptimizerPlus(_PluginBase):
                         self._content_stops.add(sig)
                         keep_paused[key] = task.added_on
                         stopped += 1
-                elif (self._enable_library_dup_auto_delete and not self._quick_mode
-                      and now - first >= self.LIBRARY_DUP_DELETE_GRACE_SECONDS and self._dup_stopped_empty(task)):
-                    delete_candidates.append((key, task))
+                elif self._enable_library_dup_auto_delete and not self._quick_mode and now - first >= self.LIBRARY_DUP_DELETE_GRACE_SECONDS:
+                    if self._dup_stopped_empty(task):
+                        delete_candidates.append((key, task, False))
+                    elif (self._enable_library_dup_partial_clean and self._dup_stopped_partial(task)
+                          and key not in self._recovering_hashes):
+                        delete_candidates.append((key, task, True))
             except Exception as error:
                 logger.warning(f'订阅在库防重暂缓处理 {key[:10]} ({type(error).__name__})')
         if delete_candidates:
@@ -19509,15 +19960,24 @@ class QbOptimizerPlus(_PluginBase):
             attempted = 0
             while (attempted < count and self._library_dup_deletes_this_run < self.MAX_LIBRARY_DUP_DELETE_PER_RUN
                    and time.monotonic() < deadline):
-                key, task = delete_candidates[(start + attempted) % count]
+                key, task, is_partial = delete_candidates[(start + attempted) % count]
                 attempted += 1
                 self._library_dup_deletes_this_run += 1
                 try:
-                    if self._delete_torrent(downloader, copy(task), torrents, '【订阅在库防重】',
-                                            record_only=True, library_dup=True, deadline=deadline):
+                    del_prefix = '【订阅在库防重-半成品清退】' if is_partial else '【订阅在库防重】'
+                    if self._delete_torrent(downloader, copy(task), torrents, del_prefix,
+                                            record_only=(not is_partial), library_dup=True,
+                                            library_dup_partial=is_partial, deadline=deadline):
                         retained.pop(key)
                         keep_paused.pop(key, None)
-                        removed += 1
+                        if is_partial:
+                            try:
+                                self._release_threshold_owner(task)
+                            except Exception:
+                                pass
+                            removed_partial += 1
+                        else:
+                            removed += 1
                 except Exception as error:
                     logger.warning(f'订阅在库防重暂缓处理 {key[:10]} ({type(error).__name__})')
             if attempted:
@@ -19538,9 +19998,19 @@ class QbOptimizerPlus(_PluginBase):
             for task in torrents:
                 if time.monotonic() >= deadline:
                     break
-                if task.hash in retained and task.hash in self._library_dup_confirmed:
+                key = task.hash
+                if key in retained and key in self._library_dup_confirmed:
                     self._add_torrent_tag(downloader, task)
-                elif task.hash in released:
+                elif key in released:
+                    self._remove_torrent_tag(downloader, task)
+                elif (key not in retained and key not in self._library_dup_confirmed
+                      and key not in self._content_dup_unknown and key not in pending
+                      and key not in self._protected_hashes and key in self._content_auto
+                      and bool(self._content_keys.get(key)) and not self._content_unexpanded_seasons.get(key)
+                      and not self._content_unknown_reason(task)
+                      and not self._is_content_completed(task)
+                      and self._content_dup_checked.get(key) == self._content_session_sig(task)
+                      and self.LIBRARY_DUP_TAG in [item.strip() for item in str(self._field(task, 'tags', '') or '').split(',') if item.strip()]):
                     self._remove_torrent_tag(downloader, task)
         for table, before, after in (('library_dup_paused', owned, keep_paused),
                                      ('library_dup_state', previous, retained)):
@@ -19550,7 +20020,8 @@ class QbOptimizerPlus(_PluginBase):
                 if self.save_data(table, data) is False:
                     raise RuntimeError(f'保存订阅防重状态失败 {table}')
         if self._library_dup_hashes:
-            logger.info(f'【订阅在库防重】{name} 命中 {len(self._library_dup_confirmed)}，暂停 {stopped}，仅删记录 {removed}')
+            partial_msg = f'，清退半成品 {removed_partial}' if removed_partial else ''
+            logger.info(f'【订阅在库防重】{name} 命中 {len(self._library_dup_confirmed)}，暂停 {stopped}，仅删记录 {removed}{partial_msg}')
 
     def _check_same_name_duplicate_fallback(self, downloader, torrents, *, deadline=math.inf):
         """兜底止损：自动多文件包有 >=2 个文件最新整理报同名失败时，暂停并重新核对剩余剧集。"""
@@ -19774,7 +20245,7 @@ class QbOptimizerPlus(_PluginBase):
             elif status == 'GONE':
                 unknown.add(key)
             elif (index >= len(priority) and status != 'READY'
-                  and (self._quick_mode or not any(s in interesting for s in self._aliased_tv_seasons(task, season)))):
+                  and (self._quick_mode or not self._season_in_interesting(task, season, interesting))):
                 unexpanded[key] = {season}
                 continue
             else:
@@ -19905,9 +20376,12 @@ class QbOptimizerPlus(_PluginBase):
             return
         dirty_keys = set()
         if dirty_tmdbs:
-            for k in self._content_dup_checked.keys() | self._library_dup_confirmed:
+            for k in self._content_dup_checked.keys() | self._library_dup_confirmed | self._content_rescued_specs.keys():
                 k_tmdbs = ({v[1] for v in self._content_keys.get(k, ())}
                            | {s[0] for s in self._content_unexpanded_seasons.get(k, ())})
+                r_tid = self._rescued_spec_tmdb(k)
+                if r_tid:
+                    k_tmdbs.add(r_tid)
                 if k_tmdbs & dirty_tmdbs:
                     dirty_keys.add(k)
         pos_cache = self.__dict__.setdefault('_dest_exists_positive_cache', {})
@@ -19928,6 +20402,14 @@ class QbOptimizerPlus(_PluginBase):
                 pair: set(vals) for pair, vals in getattr(self, '_content_own_evidence', {}).items()
                 if pair[1] not in dirty_tmdbs
             },
+            'cross_evidence': {
+                t_id: set(vals) for t_id, vals in getattr(self, '_content_cross_evidence', {}).items()
+                if t_id not in dirty_tmdbs
+            },
+            'src_evidence': {
+                t_id: set(vals) for t_id, vals in getattr(self, '_content_src_evidence', {}).items()
+                if t_id not in dirty_tmdbs
+            },
             'by_tmdb': {k: set(v) for k, v in self._content_targets_by_tmdb.items() if k not in dirty_tmdbs},
             'by_dest': {k: set(v) for k, v in self._content_targets_by_dest.items()},
             'dest_exists': dict(self._dest_exists_cache),
@@ -19936,6 +20418,7 @@ class QbOptimizerPlus(_PluginBase):
             'keys': {k: set(v) for k, v in self._content_keys.items() if k not in dirty_keys},
             'selected': {k: set(v) for k, v in self._content_selected_keys.items() if k not in dirty_keys},
             'unexpanded': {k: set(v) for k, v in self._content_unexpanded_seasons.items() if k not in dirty_keys},
+            'rescued_specs': {k: v for k, v in self._content_rescued_specs.items() if k not in dirty_keys},
             'confirmed': set(self._library_dup_confirmed) - dirty_keys,
         }
 
@@ -19972,9 +20455,13 @@ class QbOptimizerPlus(_PluginBase):
                 if any(d in expired_dests for d, _ in trows):
                     expired_tmdbs.add(tkey[1])
             if expired_tmdbs:
-                for k in warm['dup_checked'].keys() | warm['confirmed']:
+                warm_rescued = warm.get('rescued_specs') or {}
+                for k in warm['dup_checked'].keys() | warm['confirmed'] | warm_rescued.keys():
                     k_tmdbs = ({v[1] for v in warm['keys'].get(k, ())}
                                | {s[0] for s in warm['unexpanded'].get(k, ())})
+                    r_tid = self._rescued_spec_tmdb_of(warm_rescued.get(k))
+                    if r_tid:
+                        k_tmdbs.add(r_tid)
                     if k_tmdbs & expired_tmdbs:
                         expired_keys.add(k)
         self._content_targets = {k: list(v) for k, v in warm['targets'].items()}
@@ -19983,6 +20470,8 @@ class QbOptimizerPlus(_PluginBase):
         self._content_imported_seasons = {pair: set(vals) for pair, vals in (warm.get('imported_seasons') or {}).items()}
         self._content_own_targets = {pair: set(vals) for pair, vals in (warm.get('own_targets') or {}).items()}
         self._content_own_evidence = {pair: set(vals) for pair, vals in (warm.get('own_evidence') or {}).items()}
+        self._content_cross_evidence = {t_id: set(vals) for t_id, vals in (warm.get('cross_evidence') or {}).items()}
+        self._content_src_evidence = {t_id: set(vals) for t_id, vals in (warm.get('src_evidence') or {}).items()}
         self._content_targets_by_tmdb = defaultdict(set, {k: set(v) for k, v in warm['by_tmdb'].items()})
         self._content_targets_by_dest = defaultdict(set, {k: set(v) for k, v in warm['by_dest'].items()})
         self._dest_exists_cache = restored_dest_exists
@@ -19990,6 +20479,7 @@ class QbOptimizerPlus(_PluginBase):
         self._content_keys = {k: set(v) for k, v in warm['keys'].items()}
         self._content_selected_keys = {k: set(v) for k, v in warm['selected'].items()}
         self._content_unexpanded_seasons = {k: set(v) for k, v in warm['unexpanded'].items()}
+        self._content_rescued_specs = {k: v for k, v in (warm.get('rescued_specs') or {}).items() if k not in expired_keys}
         self._library_dup_confirmed = set(warm['confirmed']) - expired_keys
 
     def _prepare_content_dup_guard(self, downloader_obj, torrents, *, incremental=False, deadline=math.inf):
@@ -20160,6 +20650,7 @@ class QbOptimizerPlus(_PluginBase):
                 or key in self._content_holder_ranks or key in pending or key in moved_pending
                 or key in self._confirmed_dead or self._deferred(task)
                 or self._hard_cooling(task) or self._trial_cooling(task)
+                or self._first_int_attr(task, ['size']) <= 0
                 or not (self._unfinished_pause(task) or task.state.lower() == 'queueddl')):
             return False
         if dead.get(key, {}).get('added_on') == getattr(task, 'added_on', None) and dead[key].get('until', 0) > now:
@@ -20214,7 +20705,10 @@ class QbOptimizerPlus(_PluginBase):
             rank = self._content_holder_rank(task, active_or_started=active or started)
             self._set_content_holder(key, keys, seasons, rank, active or started)
         self._movie_best_queued = {}
-        if getattr(self, '_dedupe_movie_by_resolution', False):
+        self._tv_best_queued = {}
+        dedupe_movie = getattr(self, '_dedupe_movie_by_resolution', False)
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        if dedupe_movie or dedupe_tv:
             now = time.time()
             dead = self._schedule_entries('recent_dead')
             guards = self._schedule_entries('file_upload_guard')
@@ -20229,10 +20723,22 @@ class QbOptimizerPlus(_PluginBase):
                         moved_pending=moved_pending, tp_paused=tp_paused, tp_owners=tp_owners):
                     continue
                 for ver in self._content_selected_keys.get(key, ()):
-                    if isinstance(ver, tuple) and len(ver) == 5 and ver[0] == 'movie':
+                    if dedupe_movie and isinstance(ver, tuple) and len(ver) == 5 and ver[0] == 'movie':
                         group = (ver[1], ver[2], ver[4])
                         eff_rank = self._MOVIE_EFFECT_RANK.get(ver[3], 0)
                         self._movie_best_queued.setdefault(group, []).append((eff_rank, key))
+                    elif dedupe_tv and isinstance(ver, tuple) and len(ver) == 7 and ver[0] == 'tv':
+                        eff_rank = self._MOVIE_EFFECT_RANK.get(ver[3], 0)
+                        self._tv_best_queued.setdefault(('ep', ver[1], ver[2], ver[4], ver[5], ver[6]), []).append((eff_rank, key))
+                if dedupe_tv:
+                    pack_ver = self._season_pack_version(self._content_histories.get(key), task.name)
+                    if pack_ver is not None and self._content_selected_keys.get(key):
+                        eff_rank_p = self._MOVIE_EFFECT_RANK.get(pack_ver[3], 0)
+                        self._tv_best_queued.setdefault(('expanded_season', pack_ver[1], pack_ver[2], pack_ver[5]), []).append((eff_rank_p, key))
+                    for s in self._content_unexpanded_seasons.get(key, ()):
+                        if isinstance(s, tuple) and len(s) == 4:
+                            eff_rank = self._MOVIE_EFFECT_RANK.get(s[2], 0)
+                            self._tv_best_queued.setdefault(('season', s[0], s[1], s[3]), []).append((eff_rank, key))
         self._sync_content_compat_views()
 
     def _content_key_in_library(self, torrent, key, targets, deadline, *, fresh=False):
@@ -20250,7 +20756,10 @@ class QbOptimizerPlus(_PluginBase):
     def _content_tmdbs_for(self, torrent):
         key = torrent.hash
         ids = self._content_key_tmdbs(key)
-        if self._content_history_sessions.get(key) == self._content_session_sig(torrent):
+        cached_sig = self._content_history_sessions.get(key)
+        cur_sig = self._content_session_sig(torrent)
+        if (cached_sig and cached_sig[:4] == cur_sig[:4]
+                and (len(cached_sig) <= 4 or cached_sig[4] is None or cached_sig[4] == cur_sig[4])):
             tmdb = self._strict_nonneg_int(self._field(self._content_histories.get(key), 'tmdbid'))
             if tmdb:
                 ids.add(tmdb)
@@ -20978,6 +21487,12 @@ class QbOptimizerPlus(_PluginBase):
                         continue
                     bucket_0a.append(((0, tier, 0, -(ema or 0), -total_seeds, -torrent.added_on, key), key))
                 else:
+                    if self._zero_byte_managed_fresh(torrent, managed, switches, now):
+                        if size > 0 and size <= budget:
+                            bucket_0a.append(((0, 1, 0, 0, 0, -torrent.added_on, key), key))
+                        else:
+                            bucket_1.append(key)
+                        continue
                     if probe.get('speed') == 0:
                         bucket_1.append(key)
                         continue
@@ -21244,7 +21759,10 @@ class QbOptimizerPlus(_PluginBase):
                     and key not in completed and not self._potential_content_holder(self._current_downloader, task)):
                 continue
             history = self._content_histories.get(key)
-            matched = self._content_history_sessions.get(key) == self._content_session_sig(task)
+            cached_hs = self._content_history_sessions.get(key)
+            cur_hs = self._content_session_sig(task)
+            matched = bool(cached_hs and cached_hs[:4] == cur_hs[:4]
+                           and (len(cached_hs) <= 4 or cached_hs[4] is None or cached_hs[4] == cur_hs[4]))
             source = self._content_source_state(task, history, matched)
             if source == 'confirmed_manual' and key not in reservations:
                 continue
@@ -21361,6 +21879,7 @@ class QbOptimizerPlus(_PluginBase):
         prev_keys = self._content_keys
         prev_selected = self._content_selected_keys
         prev_unexpanded = self._content_unexpanded_seasons
+        prev_rescued = dict(self._content_rescued_specs)
         quick_warm = bool(self._quick_mode and not single and not incremental
                           and self._content_targets_ids and not self._pending_full_library_refresh)
         if not single:
@@ -21369,6 +21888,7 @@ class QbOptimizerPlus(_PluginBase):
         refresh_ids = set()
 
         def parse_task(key):
+            self._content_rescued_specs.pop(key, None)
             task = eligible[key]
             sig = self._content_session_sig(task)
             history = self._content_histories.get(key)
@@ -21395,7 +21915,31 @@ class QbOptimizerPlus(_PluginBase):
                 if seg_spec:
                     seg_packs[key] = seg_spec
                     self._sync_segmented_pack_selection(key, task, history, selected)
+                if not keys[key] and getattr(self, '_enable_unkeyed_file_rescue', False):
+                    dup_sig_w = self._content_dup_checked.get(key)
+                    warm_sig_ok = bool(quick_warm and dup_sig_w and dup_sig_w[:4] == sig[:4]
+                                       and (len(sig) <= 4 or sig[4] is None or dup_sig_w[4] == sig[4]))
+                    if warm_sig_ok and prev_keys.get(key):
+                        keys[key] = set(prev_keys[key])
+                        selected[key] = set(prev_selected.get(key, prev_keys[key]))
+                    elif warm_sig_ok and key in prev_rescued:
+                        self._content_rescued_specs[key] = prev_rescued[key]
+                    else:
+                        r_kind, r_val = self._rescue_unkeyed_task(downloader, task, history, deadline)
+                        if r_kind == 'keys' and r_val:
+                            keys[key] = selected[key] = r_val
+                            self._content_rescued_specs.pop(key, None)
+                        elif r_kind is not None:
+                            self._content_rescued_specs[key] = (r_kind, r_val)
+                        else:
+                            self._content_rescued_specs.pop(key, None)
+                else:
+                    self._content_rescued_specs.pop(key, None)
                 ids = {v[1] for v in keys[key]}
+                if not ids and key in self._content_rescued_specs:
+                    r_tmdb_i = self._rescued_spec_tmdb(key)
+                    if r_tmdb_i:
+                        ids = {r_tmdb_i}
             if (quick_warm and self._content_dup_checked.get(key) == sig
                     and task.state.lower() not in self.CONTENT_ACTIVE_STATES):
                 refresh_ids.update(ids - self._content_targets_ids)
@@ -21483,6 +22027,11 @@ class QbOptimizerPlus(_PluginBase):
             interesting.update(self._tv_seasons(versions))
         counts = Counter((v[1], v[2], v[3], v[5]) for v in packs.values())
         interesting.update(season for season, count in counts.items() if count >= 2)
+        if getattr(self, '_dedupe_tv_by_resolution', False):
+            merged_counts = Counter((v[1], v[2], v[5]) for v in packs.values())
+            for v_p in packs.values():
+                if merged_counts[(v_p[1], v_p[2], v_p[5])] >= 2:
+                    interesting.add((v_p[1], v_p[2], v_p[3], v_p[5]))
         interesting.update((v[1], v[2], v[3], v[5]) for k, v in packs.items()
                            if tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES)
         # 活跃保护项和旧签名占位可能属于同一个任务，只预留一次。
@@ -21575,7 +22124,9 @@ class QbOptimizerPlus(_PluginBase):
                     unknown.add(key)
 
         for key in auto | protected_holders.keys():
-            if (not keys.get(key) and not selected.get(key) and not unexpanded.get(key)
+            r_spec_k = self._content_rescued_specs.get(key)
+            rescued_valid = bool(r_spec_k and r_spec_k[0] in ('no_res_movie', 'no_res_tv', 'tv_special_ep0'))
+            if (not keys.get(key) and not selected.get(key) and not unexpanded.get(key) and not rescued_valid
                     and (key in active_res or self._potential_content_holder(name, tasks[key]))
                     and self._auto_content_source(tasks[key], self._content_histories.get(key))):
                 unknown.add(key)
@@ -21690,6 +22241,23 @@ class QbOptimizerPlus(_PluginBase):
                             own_ev_map[ev_pair] = set(items_set)
                         else:
                             own_ev_map.setdefault(ev_pair, set()).update(items_set)
+                src_ev_map = self.__dict__.setdefault('_content_src_evidence', {})
+                for s_tid in list(src_ev_map):
+                    if s_tid in refresh_ids:
+                        src_ev_map.pop(s_tid, None)
+                        continue
+                    kept_se = {item for item in src_ev_map[s_tid] if item[1] not in affected_dests}
+                    if kept_se:
+                        src_ev_map[s_tid] = kept_se
+                    else:
+                        src_ev_map.pop(s_tid, None)
+                for s_tid, items_set in (getattr(self, '_last_transfer_src_evidence', None) or {}).items():
+                    if s_tid in refresh_ids or s_tid in self._content_targets_ids:
+                        if s_tid in refresh_ids:
+                            src_ev_map[s_tid] = set(items_set)
+                        else:
+                            src_ev_map.setdefault(s_tid, set()).update(items_set)
+                self._content_targets_ids.update(refresh_ids)
                 if stale_ids or affected_dests:
                     self._content_target_epoch = getattr(self, '_content_target_epoch', 0) + 1
                 self._evict_guard_extra_targets(stale_ids, affected_dests)
@@ -21740,8 +22308,7 @@ class QbOptimizerPlus(_PluginBase):
                 # 首次查库后才发现有同季（含别名季）入库记录的冷季包，沿用原本的按需展开策略。
                 all_target_seasons = self._tv_seasons(targets)
                 deferred = {k: v for k, v in packs.items() if k in unexpanded and k not in unknown
-                            and any(s in all_target_seasons
-                                    for s in self._aliased_tv_seasons(tasks[k], (v[1], v[2], v[3], v[5])))
+                            and self._season_in_interesting(tasks[k], (v[1], v[2], v[3], v[5]), all_target_seasons)
                             and self._files_cache.get(k, (None,))[0] != 'READY'}
                 if deferred and not self._quick_mode:
                     extra, _, failed = self._expand_content_packs(
@@ -21953,6 +22520,8 @@ class QbOptimizerPlus(_PluginBase):
                                        bool(flag_causes), flag_causes=flag_causes)
         self._stop_library_duplicates(downloader, [t for t in torrents if not self._is_content_completed(t)],
                                       deadline, previous, owned, pending)
+        if not self._quick_mode and not single and getattr(self, '_enable_unkeyed_file_rescue', False):
+            self._notify_unkeyed_no_ep(tasks)
         if not self._quick_mode:
             self._restore_content_packs(downloader, tasks, targets, tail_deadline)
         self._remember_local_holders(tasks)
@@ -22124,6 +22693,9 @@ class QbOptimizerPlus(_PluginBase):
                     stage_a.append(key)
                 else:
                     item_tmdbs = ({pack_est[1]} if pack_est else {v[1] for v in vers_est}) | known_tmdbs
+                    r_tid_sa = self._rescued_spec_tmdb(key)
+                    if r_tid_sa:
+                        item_tmdbs.add(r_tid_sa)
                     if pack_est is not None:
                         _, files_cached = self._files_cache.get(key, (None, ()))
                         exp_est = self._expand_season_pack(pack_est, files_cached) if files_cached else None
@@ -22197,6 +22769,9 @@ class QbOptimizerPlus(_PluginBase):
             res = {v[1] for v in keys.get(ck, ())}
             if ck in packs:
                 res.add(packs[ck][1])
+            r_tid_ck = self._rescued_spec_tmdb(ck)
+            if r_tid_ck:
+                res.add(r_tid_ck)
             return res
 
         def cross_recheck(sub_affected, recheck_dl):
@@ -22249,6 +22824,11 @@ class QbOptimizerPlus(_PluginBase):
                     interesting.update(self._tv_seasons(versions))
                 counts = Counter((v[1], v[2], v[3], v[5]) for v in packs.values())
                 interesting.update(season for season, count in counts.items() if count >= 2)
+                if getattr(self, '_dedupe_tv_by_resolution', False):
+                    merged_counts = Counter((v[1], v[2], v[5]) for v in packs.values())
+                    for v_p in packs.values():
+                        if merged_counts[(v_p[1], v_p[2], v_p[5])] >= 2:
+                            interesting.add((v_p[1], v_p[2], v_p[3], v_p[5]))
                 interesting.update((v[1], v[2], v[3], v[5]) for k, v in packs.items()
                                    if tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES)
                 expanded, batch_unexp, failed = self._expand_content_packs(
@@ -22300,8 +22880,7 @@ class QbOptimizerPlus(_PluginBase):
                     if batch_packs:
                         new_seasons = self._tv_seasons(self._content_targets)
                         deferred = {k: v for k, v in batch_packs.items() if k in unexpanded and k not in unknown
-                                    and any(s in new_seasons
-                                            for s in self._aliased_tv_seasons(tasks[k], (v[1], v[2], v[3], v[5])))
+                                    and self._season_in_interesting(tasks[k], (v[1], v[2], v[3], v[5]), new_seasons)
                                     and self._files_cache.get(k, (None,))[0] != 'READY'}
                         if deferred:
                             extra, _, failed = self._expand_content_packs(
@@ -22330,7 +22909,7 @@ class QbOptimizerPlus(_PluginBase):
                         task = tasks[bk]
                         sig = self._content_session_sig(task)
                         versions = keys[bk]
-                        bk_tmdbs = {v[1] for v in versions} | ({packs[bk][1]} if bk in packs else set())
+                        bk_tmdbs = item_tmdbs_of(bk)
                         if bk_tmdbs & all_failed_tmdbs:
                             continue
                         if (allow_reuse and prev_checked.get(bk) == sig and bk in prev_keys
@@ -22349,7 +22928,7 @@ class QbOptimizerPlus(_PluginBase):
                     sig = self._content_session_sig(task)
                     item_dl = deadline if (use_full_deadline_for_head and bk in head_set) else batch_dl
                     versions = keys[bk]
-                    bk_tmdbs = {v[1] for v in versions} | ({packs[bk][1]} if bk in packs else set())
+                    bk_tmdbs = item_tmdbs_of(bk)
                     if bk in unknown or sub_query_failed or time.monotonic() >= item_dl or (bk_tmdbs & all_failed_tmdbs):
                         unknown.add(bk)
                         checked.pop(bk, None)
@@ -22379,6 +22958,7 @@ class QbOptimizerPlus(_PluginBase):
             return not sub_query_failed
 
         def parse_inc_key(key, target_packs, target_refresh_ids, *, defer_to_b2b=None):
+            self._content_rescued_specs.pop(key, None)
             task = eligible[key]
             sig = self._content_session_sig(task)
             history = self._content_histories.get(key)
@@ -22408,7 +22988,23 @@ class QbOptimizerPlus(_PluginBase):
             else:
                 keys[key] = selected[key] = parsed_versions
                 self._sync_segmented_pack_selection(key, task, history, selected)
+                if not keys[key] and getattr(self, '_enable_unkeyed_file_rescue', False):
+                    r_kind, r_val = self._rescue_unkeyed_task(downloader, task, history, deadline)
+                    if r_kind == 'keys' and r_val:
+                        keys[key] = selected[key] = r_val
+                        self._content_rescued_specs.pop(key, None)
+                    elif r_kind is not None:
+                        self._content_rescued_specs[key] = (r_kind, r_val)
+                    else:
+                        self._content_rescued_specs.pop(key, None)
+                else:
+                    self._content_rescued_specs.pop(key, None)
                 ids = {v[1] for v in keys[key]}
+                if not ids and key in self._content_rescued_specs:
+                    r_kind_i, r_val_i = self._content_rescued_specs[key]
+                    r_tmdb_i = r_val_i[0] if isinstance(r_val_i, tuple) else r_val_i
+                    if isinstance(r_tmdb_i, int) and r_tmdb_i > 0:
+                        ids = {r_tmdb_i}
             if prev_checked.get(key) != sig or full_refresh_active:
                 target_refresh_ids.update(ids)
             else:
@@ -22427,10 +23023,14 @@ class QbOptimizerPlus(_PluginBase):
                     keys[key] = set(prev_keys.get(key, ()))
                     selected[key] = set(prev_selected.get(key, ()))
                 else:
-                    keys[key] = set(vers_est)
-                    selected[key] = (set(prev_selected[key])
-                                     if key in prev_selected and key in self._content_pack_checked
-                                     else set(vers_est))
+                    if not vers_est and getattr(self, '_enable_unkeyed_file_rescue', False) and prev_keys.get(key):
+                        keys[key] = set(prev_keys[key])
+                        selected[key] = set(prev_selected.get(key, prev_keys[key]))
+                    else:
+                        keys[key] = set(vers_est)
+                        selected[key] = (set(prev_selected[key])
+                                         if key in prev_selected and key in self._content_pack_checked
+                                         else set(vers_est))
                 if key in prev_confirmed:
                     confirmed.add(key)
                     record_confirmed_identity(key)
@@ -22716,6 +23316,11 @@ class QbOptimizerPlus(_PluginBase):
                         interesting.update(self._tv_seasons(versions))
                     counts = Counter((v[1], v[2], v[3], v[5]) for v in packs.values())
                     interesting.update(season for season, count in counts.items() if count >= 2)
+                    if getattr(self, '_dedupe_tv_by_resolution', False):
+                        merged_counts = Counter((v[1], v[2], v[5]) for v in packs.values())
+                        for v_p in packs.values():
+                            if merged_counts[(v_p[1], v_p[2], v_p[5])] >= 2:
+                                interesting.add((v_p[1], v_p[2], v_p[3], v_p[5]))
                     interesting.update((v[1], v[2], v[3], v[5]) for k, v in packs.items()
                                        if tasks[k].state.lower() in self.CONTENT_ACTIVE_STATES)
                     expanded, b2a_unexp, failed = self._expand_content_packs(
@@ -22821,7 +23426,9 @@ class QbOptimizerPlus(_PluginBase):
             self._pending_full_library_refresh = False
 
         for key in auto | protected_holders.keys():
-            if (not keys.get(key) and not selected.get(key) and not unexpanded.get(key)
+            r_spec_k = self._content_rescued_specs.get(key)
+            rescued_valid = bool(r_spec_k and r_spec_k[0] in ('no_res_movie', 'no_res_tv', 'tv_special_ep0'))
+            if (not keys.get(key) and not selected.get(key) and not unexpanded.get(key) and not rescued_valid
                     and (key in active_res or self._potential_content_holder(name, tasks[key]))
                     and self._auto_content_source(tasks[key], self._content_histories.get(key))):
                 unknown.add(key)
@@ -22902,6 +23509,8 @@ class QbOptimizerPlus(_PluginBase):
             bool(flag_causes), flag_causes=flag_causes)
         self._stop_library_duplicates(downloader, [t for t in torrents if not self._is_content_completed(t)],
                                       deadline, previous, owned, pending)
+        if not self._quick_mode and getattr(self, '_enable_unkeyed_file_rescue', False):
+            self._notify_unkeyed_no_ep(tasks)
         self._restore_content_packs(downloader, tasks, self._content_targets, tail_deadline)
         self._remember_local_holders(tasks)
         self._save_quick_content_warm_cache(name)
@@ -22914,14 +23523,537 @@ class QbOptimizerPlus(_PluginBase):
             f'global_unknown={self._local_content_unknown} unknown_tmdbs={len(self._local_unknown_tmdbs)} '
             f'full_refresh={self._pending_full_library_refresh}{cause_txt}')
 
+    @staticmethod
+    def _rescue_season_compatible(s_a, s_b, *, recent=False, ep=0, allow_abs_ep=False) -> bool:
+        """判断两个季号是否可能指代同一季（兼容 MP 截断年季 S202↔S2026 及长篇绝对集号，绝不把 S01 与 S02 混判）。"""
+        if s_a == s_b:
+            return True
+        if 1900 <= s_a <= 2099 and 1900 <= s_b <= 2099:
+            return False
+        lo, hi = (s_a, s_b) if s_a < s_b else (s_b, s_a)
+        if 190 <= lo <= 209 and 1900 <= hi <= 2099:
+            return hi // 10 == lo and (recent or allow_abs_ep)
+        if recent and (hi >= 190 and lo < 100):
+            return True
+        if allow_abs_ep and ep >= 50:
+            return True
+        if recent and ep >= 100:
+            return True
+        return False
+
+    @classmethod
+    def _extract_rescue_tv_eps(cls, text, history=None, *, default_season=1):
+        """从真实文件名或标题提取 (season, ep) 集合：支持 S06E00、S2026E121、S01E01E02、EP533-537、第14集，严禁吞并 ' - 2160p/10bit/60fps/5.1/2026'。"""
+        raw = str(text or '')
+        if not raw:
+            return set()
+        norm = cls._normalize_pack_name(raw)
+        eps = set()
+        _TECH_NUMS = frozenset({480, 576, 720, 1080, 2160, 4320})
+
+        def _add_ep_range(s_v, e1, e2_explicit, e2_bare):
+            if not (0 <= s_v <= 9999 and 0 <= e1 <= 9999):
+                return
+            if e2_explicit is not None:
+                e2 = int(e2_explicit)
+                if e1 <= e2 <= 9999 and (e2 - e1) < 200:
+                    for ep in range(e1, e2 + 1):
+                        eps.add((s_v, ep))
+                else:
+                    eps.add((s_v, e1))
+            elif e2_bare is not None:
+                e2 = int(e2_bare)
+                is_tech_or_year = (e2 in _TECH_NUMS or (1900 <= e2 <= 2099 and e1 < 1900))
+                if not is_tech_or_year and e1 <= e2 <= 9999 and (e2 - e1) < 200:
+                    for ep in range(e1, e2 + 1):
+                        eps.add((s_v, ep))
+                else:
+                    eps.add((s_v, e1))
+            else:
+                eps.add((s_v, e1))
+
+        # SxxExx（可选显式 -Eyy 范围，或紧凑 -yy 范围且右侧非字母/数字及声道小数 .0/.1，或串联 E01E02）
+        _EP_UNIT = (
+            r'E(?:P)?0*\d{1,4}'
+            r'(?:(?:[ ._-]*[-~–—到至][ ._-]*E(?:P)?0*\d{1,4}(?![0-9]))|(?:[-~–—到至]0*\d{1,4}(?![a-z0-9]|\.[01](?![0-9]))))?'
+        )
+        for m in re.finditer(
+                rf'(?i)(?<![a-z0-9])S0*(\d{{1,4}})[ ._-]*((?:{_EP_UNIT})(?:[ ._-]*{_EP_UNIT})*)(?![0-9])',
+                norm):
+            s_val = int(m.group(1))
+            if not (0 <= s_val <= 9999):
+                continue
+            tail = m.group(2)
+            for em in re.finditer(
+                    r'(?i)E(?:P)?0*(\d{1,4})(?:(?:[ ._-]*[-~–—到至][ ._-]*E(?:P)?0*(\d{1,4})(?![0-9]))|(?:[-~–—到至]0*(\d{1,4})(?![a-z0-9]|\.[01](?![0-9]))))?',
+                    tail):
+                _add_ep_range(s_val, int(em.group(1)), em.group(2), em.group(3))
+        if eps:
+            return eps
+        s_from_text = [int(x) for x in re.findall(r'(?i)(?<![a-z0-9])S0*(\d{1,4})(?![a-z0-9])', norm)]
+        s_from_hist = None
+        if history is not None:
+            hs = str(cls._field(history, 'seasons') or cls._field(history, 'season') or '').strip()
+            hm = re.search(r'(?i)S?0*(\d{1,4})', hs)
+            if hm:
+                s_from_hist = int(hm.group(1))
+        if len(set(s_from_text)) == 1:
+            season_val = s_from_text[0]
+        elif s_from_hist is not None:
+            season_val = s_from_hist
+        else:
+            season_val = default_season if isinstance(default_season, int) and 0 <= default_season <= 9999 else 1
+        for m in re.finditer(
+                r'(?i)(?<![a-z0-9])(?:EP|E)0*(\d{1,4})(?:(?:[ ._-]*[-~–—到至][ ._-]*(?:EP|E)0*(\d{1,4})(?![a-z0-9]))|(?:[-~–—到至]0*(\d{1,4})(?![a-z0-9]|\.[01](?![0-9]))))?(?![a-z0-9])|第\s*0*(\d{1,4})\s*(?:[-~–—到至]\s*0*(\d{1,4})\s*)?[集话話]',
+                norm):
+            if m.group(1) is not None:
+                _add_ep_range(season_val, int(m.group(1)), m.group(2), m.group(3))
+            else:
+                e1 = int(m.group(4))
+                e2 = int(m.group(5)) if m.group(5) is not None else e1
+                if 0 <= e1 <= e2 <= 9999 and (e2 - e1) < 200:
+                    for ep in range(e1, e2 + 1):
+                        eps.add((season_val, ep))
+                else:
+                    eps.add((season_val, e1))
+        return eps
+
+    def _get_library_tmdb_dir_index(self, deadline):
+        """构建 DISKLESS_TARGET_ROOTS 下 [tmdbid-N] 媒体目录的轻量缓存索引（最多扫描两层、受 deadline 保护、任一二级目录异常 fail-closed）。"""
+        roots = tuple(self.DISKLESS_TARGET_ROOTS or ())
+        now_m = time.monotonic()
+        cache = getattr(self, '_library_tmdb_dir_index_cache', None)
+        if cache and cache.get('roots') == roots and 0 <= now_m - cache.get('ts', 0) < self.LIBRARY_DIR_INDEX_TTL:
+            return cache['index']
+        index = defaultdict(list)
+        tmdb_re = re.compile(r'\[tmdbid-(\d+)\]', re.I)
+
+        def _list_subdirs(path):
+            with os.scandir(path) as it:
+                return [(e.name, e.path) for e in it if e.is_dir(follow_symlinks=False)]
+
+        for root in roots:
+            if time.monotonic() >= deadline:
+                return None
+            try:
+                if not self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root):
+                    return None
+                lvl1 = self._bounded_rpc(_list_subdirs, deadline, root)
+                if lvl1 is None:
+                    return None
+                for name1, path1 in lvl1:
+                    if time.monotonic() >= deadline:
+                        return None
+                    m1 = tmdb_re.search(name1)
+                    if m1:
+                        index[int(m1.group(1))].append(path1)
+                        continue
+                    lvl2 = self._bounded_rpc(_list_subdirs, deadline, path1)
+                    if lvl2 is None:
+                        return None
+                    for name2, path2 in lvl2:
+                        m2 = tmdb_re.search(name2)
+                        if m2:
+                            index[int(m2.group(1))].append(path2)
+            except Exception:
+                return None
+        frozen = {k: tuple(v) for k, v in index.items()}
+        self._library_tmdb_dir_index_cache = {'roots': roots, 'ts': time.monotonic(), 'index': frozen}
+        return frozen
+
+    def _scan_library_tmdb_dir(self, tmdb, kind, deadline):
+        """按 [tmdbid-N] 查库目录兜底，严格按目录内是否含 Season/SxxExx 区分剧集与电影，防止电影与剧集 TMDB 撞号误判。"""
+        idx = self._get_library_tmdb_dir_index(deadline)
+        if idx is None:
+            return None
+        dirs = idx.get(tmdb) or ()
+        if not dirs:
+            return []
+        want_tv = (kind == MediaType.TV.value)
+        results = []
+
+        def _scan_one_dir(dpath):
+            has_s = False
+            out_vids = []
+            with os.scandir(dpath) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        if re.match(r'(?i)^season(?:\b|\d)|^specials$|^第\s*\d+\s*季', entry.name):
+                            has_s = True
+                            sm = re.search(r'(?i)(?:season[ ._-]*|第\s*)0*(\d{1,4})', entry.name)
+                            dir_s = 0 if entry.name.lower() == 'specials' else (int(sm.group(1)) if sm else 1)
+                            with os.scandir(entry.path) as sit:
+                                for se in sit:
+                                    if se.is_file(follow_symlinks=False) and se.name.lower().endswith(self.MEDIA_EXTS):
+                                        out_vids.append((se.path, se.name, dir_s))
+                    elif entry.is_file(follow_symlinks=False) and entry.name.lower().endswith(self.MEDIA_EXTS):
+                        out_vids.append((entry.path, entry.name, 1))
+            return has_s, out_vids
+
+        for dpath in dirs:
+            if time.monotonic() >= deadline:
+                return None
+            try:
+                scanned = self._bounded_rpc(_scan_one_dir, deadline, dpath)
+            except Exception:
+                return None
+            if scanned is None:
+                return None
+            has_season_dir, vids = scanned
+            if not vids:
+                continue
+            parsed_vids = []
+            any_ep = False
+            for fpath, fname, dir_s in vids:
+                f_se = self._extract_rescue_tv_eps(fname, default_season=dir_s)
+                if f_se:
+                    any_ep = True
+                r_set, has_dv, has_hdr, _, unk_px, amb_eff = self._extract_media_tech_flags(fname, include_pixel_dims=False)
+                f_res = next(iter(r_set)) if (not unk_px and len(r_set) == 1) else None
+                f_eff = 'DV' if has_dv else 'HDR' if has_hdr else 'SDR'
+                if amb_eff and not has_dv:
+                    f_eff = 'SDR'
+                parsed_vids.append((fpath, f_res, f_eff, f_se))
+            folder_is_tv = has_season_dir or any_ep
+            if folder_is_tv != want_tv:
+                continue
+            results.extend(parsed_vids)
+        return results
+
+    def _rescue_unkeyed_task(self, downloader, task, history, deadline, *, files_override=None):
+        """对未生成标准版本键的自动任务按真实文件名+标题互补解析。返回 ('keys'|'tv_special_ep0'|'no_res_movie'|'no_res_tv'|'no_ep_tv'|None, val)。"""
+        if not getattr(self, '_enable_unkeyed_file_rescue', False) or self._first_int_attr(task, ['size']) <= 0:
+            return None, None
+        tmdb = self._strict_nonneg_int(self._field(history, 'tmdbid'))
+        kind = self._audit_media_type(self._field(history, 'type'))
+        if not tmdb or kind not in (MediaType.MOVIE.value, MediaType.TV.value):
+            return None, None
+        files = files_override
+        if files is None:
+            status, cached_files = self._files_cache.get(task.hash, (None, ()))
+            if status == 'READY' and cached_files:
+                files = cached_files
+            elif not self._quick_mode and downloader is not None and time.monotonic() < deadline:
+                st, fetched = self._pack_files(downloader, task, deadline)
+                if st == 'READY' and fetched:
+                    files = fetched
+                    # 同步刷新历史会话签名中的文件指纹位，防止后续 _classify_content_unknown 误升 global_unknown（P0-2）
+                    old_sig = self._content_history_sessions.get(task.hash)
+                    cur_sig = self._content_session_sig(task)
+                    if old_sig and old_sig[:4] == cur_sig[:4]:
+                        self._content_history_sessions[task.hash] = cur_sig
+        vid_names = []
+        has_skipped_vid = False
+        extra_movie_vids = False
+        if files:
+            all_vids = [f for f in files if str(getattr(f, 'name', '')).lower().endswith(self.MEDIA_EXTS)]
+            sample_re = re.compile(r'(?i)(?:^|[/ ._-])(?:sample|trailer|featurette|ncop|nced|pv|cm)(?:[/ ._-]|\d|\.)')
+            non_sample = [f for f in all_vids if not sample_re.search(str(getattr(f, 'name', '')))]
+            use_vids = non_sample or all_vids
+            has_skipped_vid = any(getattr(f, 'priority', 1) <= 0 for f in use_vids)
+            if kind == MediaType.MOVIE.value:
+                extra_movie_vids = len(use_vids) > 1
+                use_vids = sorted(use_vids, key=lambda f: -(getattr(f, 'size', 0) or 0))
+            vid_names = [str(getattr(f, 'name', '')) for f in use_vids if getattr(f, 'name', '')]
+        tname = str(getattr(task, 'name', '') or '')
+        hist_tech = ' '.join(str(self._field(history, f) or '') for f in (
+            'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality', 'title'))
+
+        def _parse_res_eff(primary_text, fallback_text):
+            for txt in (primary_text, f'{primary_text} {fallback_text}'):
+                r_set, has_dv, has_hdr, _, unk_px, amb_eff = self._extract_media_tech_flags(txt, include_pixel_dims=False)
+                if unk_px or len(r_set) > 1 or (amb_eff and not has_dv):
+                    return 'CONFLICT', 'SDR'
+                if len(r_set) == 1:
+                    eff = 'DV' if has_dv else 'HDR' if has_hdr else 'SDR'
+                    return next(iter(r_set)), eff
+            return None, 'SDR'
+
+        part = self._field(history, 'part')
+        if part is None or part == '':
+            pm = re.search(r'(?i)(?<![a-z0-9])(?:part|cd|pt)[ ._-]*(\d+)(?![a-z0-9])', tname)
+            part = pm[1] if pm else ''
+        part = re.sub(r'(?i)^(?:part|cd|pt)[ ._-]*', '', str(part).strip()).casefold()
+        if part.isdecimal():
+            part = str(int(part))
+
+        if kind == MediaType.MOVIE.value:
+            if extra_movie_vids or has_skipped_vid:
+                return None, None
+            primary = posixpath.basename(vid_names[0]) if vid_names else tname
+            res, eff = _parse_res_eff(primary, f'{tname} {hist_tech}')
+            if res == 'CONFLICT':
+                return None, None
+            if res:
+                k = ('movie', tmdb, res, eff, part)
+                return ('keys', {k}) if self._valid_version_key(k) else (None, None)
+            return 'no_res_movie', tmdb
+
+        valid_keys = set()
+        ep0_items = set()
+        no_res_eps = set()
+        unparsed_media = False
+        candidates_txt = vid_names if vid_names else [tname]
+        single_cand = len(candidates_txt) == 1
+        for vpath in candidates_txt:
+            base = posixpath.basename(vpath)
+            eps = self._extract_rescue_tv_eps(base, history=history)
+            if not eps and '/' in vpath:
+                eps = self._extract_rescue_tv_eps(vpath, history=history)
+            if not eps and single_cand:
+                eps = self._extract_rescue_tv_eps(tname, history=history)
+            if not eps and single_cand:
+                hs = str(self._field(history, 'seasons') or '')
+                he = str(self._field(history, 'episodes') or '')
+                if hs or he:
+                    eps = self._extract_rescue_tv_eps(f'{hs}{he}', history=history)
+            if not eps:
+                unparsed_media = True
+                continue
+            res, eff = _parse_res_eff(base, f'{vpath} {tname} {hist_tech}')
+            if res == 'CONFLICT':
+                return None, None
+            if res:
+                for s_v, e_v in eps:
+                    if e_v == 0:
+                        ep0_items.add((res, eff, s_v, 0))
+                    else:
+                        vk = ('tv', tmdb, res, eff, part, s_v, e_v)
+                        if self._valid_version_key(vk):
+                            valid_keys.add(vk)
+            else:
+                no_res_eps.update(eps)
+        # 多文件包存在未解析媒体文件或未勾选媒体文件时严禁返回 'keys'，防止整包误判在库引发 delete_files=True 数据丢失（P0-3）
+        if unparsed_media:
+            if not valid_keys and not ep0_items and not no_res_eps:
+                return 'no_ep_tv', tmdb
+            return None, None
+        if has_skipped_vid:
+            return None, None
+        if valid_keys and not ep0_items and not no_res_eps:
+            return 'keys', valid_keys
+        if ep0_items and not valid_keys and not no_res_eps:
+            res_set = {x[0] for x in ep0_items}
+            if len(res_set) == 1:
+                eff_best = max((x[1] for x in ep0_items), key=lambda e: self._MOVIE_EFFECT_RANK.get(e, 0))
+                return 'tv_special_ep0', (tmdb, next(iter(res_set)), eff_best, frozenset((x[2], x[3]) for x in ep0_items))
+            return None, None
+        if no_res_eps and not valid_keys and not ep0_items:
+            return 'no_res_tv', (tmdb, frozenset(no_res_eps))
+        return None, None
+
+    def _unkeyed_rescue_start_allowed(self, torrent, deadline) -> bool:
+        """评估无标准版本键但经文件名/目录兜底识别（tv_special_ep0 / no_res_movie / no_res_tv）的任务是否允许启动；无集号剧集严禁启动。"""
+        if not getattr(self, '_enable_unkeyed_file_rescue', False):
+            return False
+        key = torrent.hash
+        if (key not in self._content_auto or self._content_selected_keys.get(key)
+                or self._content_unexpanded_seasons.get(key)
+                or key in self._content_dup_unknown or key in self._library_dup_hashes
+                or self._local_content_unknown or self._cross_downloader_unknown):
+            return False
+        if self._first_int_attr(torrent, ['size']) <= 0:
+            return False
+        cached_sig = self._content_history_sessions.get(key)
+        cur_sig = self._content_session_sig(torrent)
+        if (not cached_sig or cached_sig[:4] != cur_sig[:4]
+                or (len(cached_sig) > 4 and cached_sig[4] is not None and cached_sig[4] != cur_sig[4])):
+            return False
+        spec = self._content_rescued_specs.get(key)
+        if not spec:
+            return False
+        r_kind, r_val = spec
+        if r_kind == 'no_ep_tv':
+            return False
+        tmdb = r_val[0] if isinstance(r_val, tuple) else r_val
+        if not isinstance(tmdb, int) or tmdb <= 0 or tmdb in self._unknown_content_tmdbs or tmdb not in self._content_targets_ids:
+            return False
+        now_r = time.time()
+        src_rows = self.__dict__.get('_content_src_evidence', {}).get(tmdb) or ()
+        dedupe_tv = getattr(self, '_dedupe_tv_by_resolution', False)
+        ranks = self._content_holder_ranks
+        all_holders = set(ranks) | self._local_active_holders
+
+        def _holder_beats_me(holder):
+            return (holder in self._local_active_holders or key not in ranks
+                    or holder not in ranks or ranks[holder] > ranks[key])
+
+        if r_kind == 'no_res_movie':
+            for holder in all_holders:
+                if holder != key and _holder_beats_me(holder):
+                    h_spec = self._content_rescued_specs.get(holder)
+                    if h_spec and h_spec[0] == 'no_res_movie' and h_spec[1] == tmdb:
+                        return False
+                    ht = self._content_tasks.get(holder)
+                    if ht is not None and tmdb in self._content_tmdbs_for(ht):
+                        return False
+            for ck, owners in self._local_content_owners.items():
+                if isinstance(ck, tuple) and len(ck) == 5 and ck[0] == 'movie' and ck[1] == tmdb and any(o != key and _holder_beats_me(o) for o in owners):
+                    return False
+            for ck in self._other_active_keys:
+                if isinstance(ck, tuple) and len(ck) == 5 and ck[0] == 'movie' and ck[1] == tmdb:
+                    return False
+            has_mv_hist = False
+            for row in src_rows:
+                if len(row) < 10 or not row[8] or not row[7]:
+                    continue
+                has_mv_hist = True
+                if not row[1]:
+                    return False
+                exists = self._content_dest_exists(row[1], deadline, fresh=False)
+                if exists is True or exists is None:
+                    return False
+            if not has_mv_hist:
+                dir_entries = self._scan_library_tmdb_dir(tmdb, MediaType.MOVIE.value, deadline)
+                if dir_entries is None or len(dir_entries) > 0:
+                    return False
+            return True
+
+        if r_kind in ('no_res_tv', 'tv_special_ep0'):
+            if r_kind == 'tv_special_ep0':
+                _, res_k, eff_k, ep_pairs = r_val
+            else:
+                res_k, eff_k = None, 'SDR'
+                _, ep_pairs = r_val
+            ep_seasons = {s for s, _ in ep_pairs}
+            allow_abs = (r_kind == 'no_res_tv')
+            for holder in all_holders:
+                if holder == key or not _holder_beats_me(holder):
+                    continue
+                h_spec = self._content_rescued_specs.get(holder)
+                if h_spec and h_spec[0] in ('no_res_tv', 'tv_special_ep0'):
+                    h_val = h_spec[1]
+                    h_tmdb = h_val[0]
+                    if h_tmdb != tmdb:
+                        continue
+                    h_res = h_val[1] if h_spec[0] == 'tv_special_ep0' else None
+                    h_eps = h_val[3] if h_spec[0] == 'tv_special_ep0' else h_val[1]
+                    if res_k is None or h_res is None or res_k == h_res:
+                        if any((hs, he) in ep_pairs or any(
+                                he == ce and self._rescue_season_compatible(cs, hs, recent=True, ep=he, allow_abs_ep=allow_abs or h_spec[0] == 'no_res_tv')
+                                for cs, ce in ep_pairs) for hs, he in h_eps):
+                            return False
+            for ck, owners in self._local_content_owners.items():
+                if (isinstance(ck, tuple) and len(ck) == 7 and ck[0] == 'tv' and ck[1] == tmdb
+                        and (res_k is None or ck[2] == res_k)
+                        and any((ck[5], ck[6]) == (cs, ce) or (ck[6] == ce and self._rescue_season_compatible(cs, ck[5], recent=True, ep=ce, allow_abs_ep=allow_abs))
+                                for cs, ce in ep_pairs)
+                        and any(o != key and _holder_beats_me(o) for o in owners)):
+                    return False
+            for ck in self._other_active_keys:
+                if (isinstance(ck, tuple) and len(ck) == 7 and ck[0] == 'tv' and ck[1] == tmdb
+                        and (res_k is None or ck[2] == res_k)
+                        and any((ck[5], ck[6]) == (cs, ce) or (ck[6] == ce and self._rescue_season_compatible(cs, ck[5], recent=True, ep=ce, allow_abs_ep=allow_abs))
+                                for cs, ce in ep_pairs)):
+                    return False
+            for s_key, owners in self._local_season_owners.items():
+                if (isinstance(s_key, tuple) and len(s_key) == 4 and s_key[0] == tmdb
+                        and (res_k is None or s_key[1] == res_k)
+                        and s_key[3] in ep_seasons and any(o != key and _holder_beats_me(o) for o in owners)):
+                    return False
+            for s_key in self._other_unexpanded_seasons:
+                if (isinstance(s_key, tuple) and len(s_key) == 4 and s_key[0] == tmdb
+                        and (res_k is None or s_key[1] == res_k) and s_key[3] in ep_seasons):
+                    return False
+            cand_rank = self._MOVIE_EFFECT_RANK.get(eff_k, 0)
+            has_tv_hist = False
+            for row in src_rows:
+                if len(row) < 10 or not row[8] or row[7]:
+                    continue
+                has_tv_hist = True
+                owner_r, dest_r, row_ts_r, src_s_r, src_e_r, tv_se_r, res_effs_r = row[:7]
+                if not dest_r:
+                    return False
+                if res_k is not None and res_effs_r:
+                    res_ok = any(
+                        rr == res_k and (self._MOVIE_EFFECT_RANK.get(ee, 0) >= cand_rank if dedupe_tv else ee == eff_k)
+                        for rr, ee in res_effs_r
+                    )
+                    if not res_ok:
+                        continue
+                row_eps = set(tv_se_r or ())
+                if src_s_r is not None and src_e_r is not None:
+                    row_eps.add((src_s_r, src_e_r))
+                if not row_eps:
+                    return False
+                recent = self._valid_epoch(row_ts_r) and 0 <= now_r - row_ts_r <= self.UNKEYED_RECENT_EP_DAYS * 86400
+                explicit_src_year = (src_s_r is not None and 1900 <= src_s_r <= 2099)
+                hit_ep = any(
+                    not (explicit_src_year and 1900 <= cs <= 2099 and cs != src_s_r)
+                    and ((s, e) == (cs, ce)
+                         or (e == ce and self._rescue_season_compatible(cs, s, recent=recent, ep=ce, allow_abs_ep=allow_abs)))
+                    for cs, ce in ep_pairs for s, e in row_eps
+                )
+                if not hit_ep:
+                    continue
+                exists = self._content_dest_exists(dest_r, deadline, fresh=False)
+                if exists is True or exists is None:
+                    return False
+            if not has_tv_hist:
+                dir_entries = self._scan_library_tmdb_dir(tmdb, MediaType.TV.value, deadline)
+                if dir_entries is None:
+                    return False
+                for _, f_res, f_eff, f_se in dir_entries:
+                    if res_k is not None and f_res != res_k:
+                        continue
+                    if res_k is not None and dedupe_tv and self._MOVIE_EFFECT_RANK.get(f_eff, 0) < cand_rank:
+                        continue
+                    if res_k is not None and not dedupe_tv and f_eff != eff_k:
+                        continue
+                    if any(
+                        (s, e) in ep_pairs
+                        or any(e == ce and self._rescue_season_compatible(cs, s, recent=False, ep=ce, allow_abs_ep=allow_abs)
+                               for cs, ce in ep_pairs)
+                        for s, e in f_se
+                    ):
+                        return False
+            return True
+        return False
+
+    def _notify_unkeyed_no_ep(self, tasks):
+        """对未提取到集号的剧集（如综艺特辑）仅发 24h 去重提醒，不自动启动。"""
+        no_ep = []
+        for k, spec in list(self._content_rescued_specs.items()):
+            if spec and spec[0] == 'no_ep_tv' and k in tasks:
+                task = tasks[k]
+                if not self._is_content_completed(task) and self._unfinished_pause(task):
+                    no_ep.append(task)
+        if not no_ep:
+            return
+        name = self._current_downloader
+        now = time.time()
+        table = dict(self.get_data('unkeyed_no_ep_notified') or {})
+        bucket = dict(table.get(name) or {})
+        to_notify = []
+        for t in sorted(no_ep, key=lambda x: x.hash):
+            prev = bucket.get(t.hash)
+            if (isinstance(prev, Mapping) and prev.get('added_on') == t.added_on
+                    and self._valid_epoch(prev.get('ts')) and 0 <= now - prev['ts'] < self.UNKEYED_NO_EP_NOTIFY_SECONDS):
+                continue
+            to_notify.append(t)
+            bucket[t.hash] = {'added_on': t.added_on, 'ts': now}
+        live_keys = {t.hash for t in no_ep}
+        bucket = {k: v for k, v in bucket.items() if k in live_keys or (isinstance(v, Mapping) and now - (v.get('ts') or 0) < 7 * 86400)}
+        if to_notify:
+            table[name] = bucket
+            self.save_data('unkeyed_no_ep_notified', table)
+            lines = [f"• {self._name(t.name)}（{StringUtils.str_filesize(self._first_int_attr(t, ['size']))}）" for t in to_notify[:10]]
+            logger.info(f"【订阅防重】{name} {len(to_notify)} 个剧集任务无集号，保持暂停并提醒人工确认")
+            self._send(
+                'unkeyed_no_ep',
+                f"⚠️ {self._notify_prefix}｜{len(to_notify)} 个剧集任务无集号待人工确认",
+                self._section("未识别到集号，已保持暂停（不自动启动）", lines) + "\n如确认库里缺失，请在 qB 中手动启动",
+            )
+
     def _content_start_allowed(self, downloader, torrent, deadline):
         key = torrent.hash
         status, files = self._files_cache.get(key, (None, ()))
         checked = self._content_pack_checked.get(key)
+        unkeyed_ok = self._unkeyed_rescue_start_allowed(torrent, deadline)
         if (key in getattr(self, '_quick_warm_reused', ())
                 or self._content_dup_checked.get(key) != self._content_session_sig(torrent)
-                or key in self._content_auto and not self._content_selected_keys.get(key)
-                and not self._content_unexpanded_seasons.get(key)
+                or (key in self._content_auto and not self._content_selected_keys.get(key)
+                    and not self._content_unexpanded_seasons.get(key) and not unkeyed_ok)
                 or key in self._content_dup_unknown
                 or key in self._content_unexpanded_seasons and (
                     status == 'READY' and self._file_identity(files) != checked
@@ -22929,9 +24061,10 @@ class QbOptimizerPlus(_PluginBase):
             if hasattr(self, '_quick_warm_reused'):
                 self._quick_warm_reused.discard(key)
             self._refresh_single_content_dup(downloader, torrent, deadline)
+            unkeyed_ok = self._unkeyed_rescue_start_allowed(torrent, deadline)
         reason = self._content_unknown_reason(torrent)
         if (key in self._content_auto and not self._content_selected_keys.get(key)
-                and not self._content_unexpanded_seasons.get(key)):
+                and not self._content_unexpanded_seasons.get(key) and not unkeyed_ok):
             self._last_start_reason = 'local_tmdb_unknown'
         elif key in self._content_dup_unknown:
             self._last_start_reason = 'library_dup_unknown'
@@ -23827,6 +24960,16 @@ class QbOptimizerPlus(_PluginBase):
             priority = waiting[:min(quota, 2 if overdue else 1)]
             if overdue or reserve_checks or any(item not in ordered[:quota] for item in priority):
                 ordered = priority + [item for item in ordered if item not in priority]
+        if getattr(self, '_enable_big_task_reservation', False) and quota:
+            bstate = (self.get_data('big_task_reserve_state') or {}).get(self._current_downloader, {})
+            bh = bstate.get('hash')
+            b_added = bstate.get('added_on')
+            if bh and bh not in self._checked_new | self._attempted_starts:
+                sticky = next((item for item in ordered if item.hash == bh
+                               and item.added_on == b_added and ranks[item.hash][0] == 1
+                               and not self._deferred(item)), None)
+                if sticky is not None and ordered and ordered[0].hash != bh:
+                    ordered = [sticky] + [item for item in ordered if item.hash != bh]
         return ordered
 
     def _new_window(self, downloader_obj, candidates, wait_credit, occupied, budget, quota, backlog_drain=False,
@@ -24169,12 +25312,67 @@ class QbOptimizerPlus(_PluginBase):
             return self._content_selected_keys.get(key, ()), self._content_unexpanded_seasons.get(key, ())
 
         planned_keys, planned_seasons = set(), set()
+        planned_unkeyed = []
+
+        def _unkeyed_sig(key_u):
+            spec = self._content_rescued_specs.get(key_u)
+            if not spec or spec[0] == 'no_ep_tv':
+                return None
+            r_kind, r_val = spec
+            if r_kind == 'no_res_movie':
+                return ('movie', r_val, None, frozenset())
+            if r_kind == 'tv_special_ep0':
+                return ('tv', r_val[0], r_val[1], r_val[3])
+            if r_kind == 'no_res_tv':
+                return ('tv', r_val[0], None, r_val[1])
+            return None
+
+        def _unkeyed_conflicts_planned(sig, p_keys, p_seasons, p_unkeyed):
+            if sig is None:
+                return False
+            kind_u, tmdb, res_u, eps = sig
+            ep_nums = {e for _, e in eps}
+            ep_seasons = {s for s, _ in eps}
+            for pk_u, pt, pres, peps in p_unkeyed:
+                if pt != tmdb or pk_u != kind_u:
+                    continue
+                if res_u is not None and pres is not None and res_u != pres:
+                    continue
+                if kind_u == 'movie' or not eps or not peps:
+                    return True
+                if (eps & peps) or (ep_nums & {e for _, e in peps}):
+                    return True
+            for ck in p_keys:
+                if not (isinstance(ck, tuple) and len(ck) >= 2 and ck[0] == kind_u and ck[1] == tmdb):
+                    continue
+                if res_u is not None and len(ck) >= 3 and ck[2] != res_u:
+                    continue
+                if kind_u == 'movie':
+                    return True
+                if len(ck) == 7 and ((ck[5], ck[6]) in eps or ck[6] in ep_nums):
+                    return True
+            if kind_u == 'tv':
+                for s in p_seasons:
+                    if isinstance(s, tuple) and len(s) == 4 and s[0] == tmdb:
+                        if res_u is not None and s[1] != res_u:
+                            continue
+                        if not eps or s[3] in ep_seasons:
+                            return True
+            return False
+
         claimed = _PathIndex()
-        for key in chosen & start_paths.keys():
+        for key in chosen:
             versions, seasons = planned_content(key)
-            planned_keys.update(versions)
-            planned_seasons.update(seasons)
-            claimed.update(start_paths[key])
+            if versions or seasons:
+                if key in start_paths:
+                    planned_keys.update(versions)
+                    planned_seasons.update(seasons)
+            else:
+                sig_u = _unkeyed_sig(key)
+                if sig_u is not None:
+                    planned_unkeyed.append(sig_u)
+            if key in start_paths:
+                claimed.update(start_paths[key])
         thaw = self._spool_thaw_slots
         if thaw is not None:
             thaw -= len(chosen & start_paths.keys())
@@ -24194,18 +25392,26 @@ class QbOptimizerPlus(_PluginBase):
                     paths = start_paths[key]
                     versions, seasons = planned_content(key)
                     task = self._content_tasks.get(key)
+                    unkeyed_sig = None if (versions or seasons) else _unkeyed_sig(key)
                     if (self._is_content_dup_isolated(key)
-                            or key in self._content_auto and (not (versions or seasons) or task is None
-                                                              or self._content_unknown_reason(task))
+                            or key in self._content_auto and (
+                                (not (versions or seasons) and not (task is not None and self._unkeyed_rescue_start_allowed(task, self._round_deadline)))
+                                or task is None or self._content_unknown_reason(task))
                             or task is not None and self._owners_block_content(
                                 task, versions, seasons, break_paused_cycles=True)
-                            or self._sibling_conflict(versions, seasons, planned_keys, planned_seasons)
+                            or self._sibling_conflict(
+                                self._expand_movie_keys(versions), self._expand_tv_seasons(seasons),
+                                self._expand_movie_keys(planned_keys), self._expand_tv_seasons(planned_seasons))
+                            or _unkeyed_conflicts_planned(unkeyed_sig, planned_keys, planned_seasons, planned_unkeyed)
+                            or any(_unkeyed_conflicts_planned(pu, versions, seasons, ()) for pu in planned_unkeyed)
                             or (thaw is not None and thaw <= 0)
                             or claimed.conflicts(paths) or (can_resume and not can_resume(key))):
                         rejected = True
                         continue
                     planned_keys.update(versions)
                     planned_seasons.update(seasons)
+                    if unkeyed_sig is not None:
+                        planned_unkeyed.append(unkeyed_sig)
                     claimed.update(paths)
                     if thaw is not None:
                         thaw -= 1
@@ -24542,13 +25748,140 @@ class QbOptimizerPlus(_PluginBase):
                     self._plan_group([candidate], remaining(), chosen, admit_new_hashes, slots, start_paths,
                                      can_resume, cap_hashes=recovery_new_hashes, cap_slots=cap_slots)
 
+    def _pick_big_task_reservation(self, info, running_hashes, start_paths, excluded, admit_cap,
+                                   can_resume, *, new_hashes, quota, recovery_mode, high_sunk,
+                                   block_new, unknown, free_gb, now):
+        """正常模式（空盘 >=80G 且非高沉没）下为满 24h 的 >15GiB 大任务维护 1 个粘性预留位（最长 6h，超时冷却 6h）。"""
+        if (not getattr(self, '_enable_big_task_reservation', False)
+                or recovery_mode != 'normal' or high_sunk or block_new or unknown
+                or free_gb < 80.0 or self._emergency_low_disk
+                or self._spool_blocked() or self._spool_thaw_slots is not None
+                or admit_cap <= self.LARGE_TASK_BYTES):
+            return None, None, False
+        name = self._current_downloader
+        raw_table = self.get_data('big_task_reserve_state') or {}
+        prev = raw_table.get(name) if isinstance(raw_table.get(name), Mapping) else {}
+        state = {
+            'hash': prev.get('hash'),
+            'added_on': prev.get('added_on'),
+            'started_at': prev.get('started_at'),
+            'cooldowns': dict(prev.get('cooldowns') or {}) if isinstance(prev.get('cooldowns'), Mapping) else {},
+        }
+        dirty = False
+        # 清理已过期冷却
+        for ck in [k for k, v in state['cooldowns'].items()
+                   if not isinstance(v, Mapping) or not self._valid_epoch(v.get('until')) or v['until'] <= now]:
+            state['cooldowns'].pop(ck, None)
+            dirty = True
+
+        def _in_cooldown(h, added_on):
+            row = state['cooldowns'].get(h)
+            return (isinstance(row, Mapping) and row.get('added_on') == added_on
+                    and self._valid_epoch(row.get('until')) and row['until'] > now)
+
+        def _eligible(h):
+            if h not in info or h not in start_paths or h in excluded or h in running_hashes:
+                return False
+            task, _, _, is_run, weight, _ = info[h]
+            if is_run or weight <= self.LARGE_TASK_BYTES or weight > admit_cap:
+                return False
+            if not (self._valid_epoch(task.added_on) and task.added_on <= now - self.BIG_TASK_RESERVE_WAIT_SECONDS):
+                return False
+            if h in new_hashes and quota <= 0:
+                return False
+            if _in_cooldown(h, task.added_on):
+                return False
+            if self._enable_library_dup_guard:
+                if self._is_content_dup_isolated(h):
+                    return False
+                if h in self._content_auto:
+                    if h in self._content_pack_checked and h in self._content_tasks:
+                        vers_h, seas_h = self._predict_post_trim_keys(self._content_tasks[h])
+                    else:
+                        vers_h = self._content_selected_keys.get(h, ())
+                        seas_h = self._content_unexpanded_seasons.get(h, ())
+                    if (not (vers_h or seas_h)
+                            and not self._unkeyed_rescue_start_allowed(task, self._round_deadline)):
+                        return False
+                    if self._content_unknown_reason(task):
+                        return False
+                    if self._owners_block_content(task, vers_h, seas_h, break_paused_cycles=True):
+                        return False
+            return can_resume(h)
+
+        cur_h = state.get('hash')
+        if cur_h:
+            if cur_h in running_hashes:
+                state['hash'] = state['added_on'] = state['started_at'] = None
+                dirty = True
+            elif _eligible(cur_h) and info[cur_h][0].added_on == state.get('added_on'):
+                started_at = state.get('started_at')
+                if self._valid_epoch(started_at) and now - started_at >= self.BIG_TASK_RESERVE_MAX_HOLD_SECONDS:
+                    state['cooldowns'][cur_h] = {
+                        'added_on': state['added_on'],
+                        'until': now + self.BIG_TASK_RESERVE_COOLDOWN_SECONDS,
+                    }
+                    logger.info(f"【下载调度】大包预留满 6h 未获足额空档，转入 6h 冷却: {info[cur_h][0].name}")
+                    state['hash'] = state['added_on'] = state['started_at'] = None
+                    dirty = True
+                else:
+                    if not self._valid_epoch(started_at):
+                        state['started_at'] = now
+                        dirty = True
+                    return cur_h, state, dirty
+            else:
+                state['hash'] = state['added_on'] = state['started_at'] = None
+                dirty = True
+
+        candidates = [h for h in info if _eligible(h)]
+        if not candidates:
+            return None, state, dirty
+        picked = min(candidates, key=lambda h: (info[h][0].added_on, h))
+        state['hash'] = picked
+        state['added_on'] = info[picked][0].added_on
+        state['started_at'] = now
+        dirty = True
+        return picked, state, dirty
+
+    def _finalize_big_task_reservation(self, big_reserve_key, pending_state, state_dirty, *,
+                                       actually_started, to_resume, info, now, pause_failed=False,
+                                       failed_resume=frozenset()):
+        """在恢复阶段结束后落盘大包预留状态：已启动则清零，本轮真正尝试启动却失败则转冷却。"""
+        if pending_state is None:
+            return
+        dirty = bool(state_dirty)
+        if big_reserve_key and pending_state.get('hash') == big_reserve_key:
+            if big_reserve_key in actually_started:
+                pending_state['hash'] = pending_state['added_on'] = pending_state['started_at'] = None
+                dirty = True
+            elif (not pause_failed and big_reserve_key in to_resume
+                  and big_reserve_key in failed_resume and big_reserve_key in info):
+                pending_state.setdefault('cooldowns', {})[big_reserve_key] = {
+                    'added_on': info[big_reserve_key][0].added_on,
+                    'until': now + self.BIG_TASK_RESERVE_COOLDOWN_SECONDS,
+                }
+                pending_state['hash'] = pending_state['added_on'] = pending_state['started_at'] = None
+                dirty = True
+        if not dirty:
+            return
+        try:
+            table = dict(self.get_data('big_task_reserve_state') or {})
+            if pending_state.get('hash') or pending_state.get('cooldowns'):
+                table[self._current_downloader] = pending_state
+            else:
+                table.pop(self._current_downloader, None)
+            self.save_data('big_task_reserve_state', table)
+        except Exception:
+            pass
+
     def _drain_select(self, items, budget, forced, slow, blocked, wait_credit, switch_ts, probe_candidates,
                       new_hashes, waiting_slow, *, hot=(), sprint_weight=0, long_wait=(), dead=frozenset(),
                       start_paths=None, can_resume=None, sunk=frozenset(), active_slow=frozenset(),
                       recovery_mode='normal', block_new=False, max_new_slots=None,
                       recovery_new_hashes=None, admit_new_hashes=None,
                       fresh_lane=frozenset(), finisher=frozenset(), zombie=frozenset(),
-                      slow_probe_old=frozenset(), unstartable=frozenset()):
+                      slow_probe_old=frozenset(), unstartable=frozenset(),
+                      big_reserve_key=None, running_hashes=frozenset()):
         """按冲刺/冷却、公平轮转、实测热种、试速、普通任务和慢速软配额分配。"""
         weights = {key: weight for key, weight, _ in items}
         chosen = set(forced)
@@ -24566,18 +25899,23 @@ class QbOptimizerPlus(_PluginBase):
             if ts is None or now_sel - ts < 300:
                 recent.add(key)
         slots = self._admission_slots()
-        reserve = reserve_slots = 0
+        reserve = reserve_slots = big_hold_reserve = 0
         recovery_new_hashes = new_hashes if recovery_new_hashes is None else recovery_new_hashes
         admit_new_hashes = new_hashes if admit_new_hashes is None else admit_new_hashes
 
         def remaining():
-            return max(0, budget - sum(weights[h] for h in chosen) - reserve)
+            return max(0, budget - sum(weights[h] for h in chosen) - reserve - big_hold_reserve)
 
         def select(group, limit):
             cap_slots = None if max_new_slots is None else max(0, max_new_slots - reserve_slots)
             self._plan_group([i for i in group if i[0] not in recent], limit, chosen, admit_new_hashes,
                              slots - reserve_slots, start_paths, can_resume,
                              cap_hashes=recovery_new_hashes, cap_slots=cap_slots)
+
+        def has_slot(key):
+            return ((key not in admit_new_hashes or len(chosen & admit_new_hashes) < slots)
+                    and (max_new_slots is None or key not in recovery_new_hashes
+                         or len(chosen & recovery_new_hashes) < max_new_slots))
 
         if recovery_mode != 'normal':
             pool_items = [i for i in items if i[0] not in recovery_new_hashes or i[0] in forced] if block_new else items
@@ -24623,11 +25961,21 @@ class QbOptimizerPlus(_PluginBase):
                 for cooling in (False, True):
                     select([i for i in norm_fast if i[0] in hot and (i[0] in blocked) == cooling], remaining())
                 select([i for i in norm_fast if i[0] in fresh_lane and i[0] not in blocked], remaining())
-
-        def has_slot(key):
-            return ((key not in admit_new_hashes or len(chosen & admit_new_hashes) < slots)
-                    and (max_new_slots is None or key not in recovery_new_hashes
-                         or len(chosen & recovery_new_hashes) < max_new_slots))
+            if (big_reserve_key and big_reserve_key in pool_weights
+                    and big_reserve_key not in chosen | recent | blocked | slow | dead
+                    and has_slot(big_reserve_key)):
+                # 先保留预算内所有非死种在跑任务（含健康慢速在跑），绝不为大包预留而暂停在跑任务（P1-1）
+                norm_run = [i for i in pool_items if i[0] in running_hashes and i[0] not in slow | chosen | dead]
+                slow_run = [i for i in pool_items if i[0] in running_hashes and i[0] in slow and i[0] not in chosen | dead]
+                for grp_run in (norm_run, slow_run):
+                    for cooling in (False, True):
+                        select([i for i in grp_run if (i[0] in blocked) == cooling], remaining())
+                big_w = pool_weights[big_reserve_key]
+                rem_now = remaining()
+                if big_w <= rem_now:
+                    select([by_key[big_reserve_key]], rem_now)
+                elif big_w <= non_sprint_budget and len(chosen & running_hashes) >= 2 and rem_now > 0:
+                    big_hold_reserve = rem_now
 
         competition = any(h in pool_weights and h not in chosen | blocked | slow | dead
                           and pool_weights[h] <= remaining() and has_slot(h) for h in hot)
@@ -24701,7 +26049,8 @@ class QbOptimizerPlus(_PluginBase):
                                  admit_new_hashes, slots - reserve_slots, start_paths, can_resume,
                                  recovery_new_hashes, cap_slots)
         return dict(chosen=chosen, probe_hashes=probes, probe_reserve_bytes=reserve,
-                    probe_reserve_slots=reserve_slots, probe_reserve_checks=checks)
+                    probe_reserve_slots=reserve_slots, probe_reserve_checks=checks,
+                    big_reserve_bytes=big_hold_reserve)
 
     def _recheck_identity(self, torrent, files):
         return (torrent.added_on, torrent.name, self._session_paths(torrent),
@@ -25403,6 +26752,52 @@ class QbOptimizerPlus(_PluginBase):
                 items = [item for item in items if item[0] not in waiting_large]
                 hard_unstartable.update(waiting_large)
 
+        raw_total_running = sum(running_weights.get(h, info[h][4]) for h in info if info[h][3])
+        slow_projected = {}
+        if (getattr(self, '_enable_big_task_reservation', False) and recovery_mode == 'normal'
+                and not recovery.get('high_sunk') and free_gb >= 80.0
+                and not self._emergency_low_disk and not unknown
+                and not self._spool_blocked() and self._spool_thaw_slots is None and not download_limited):
+            floor_b = max(self.MIN_DISK_FLOOR_GB, self._min_disk_space_threshold) * 1024 ** 3
+            max_discount = max(0, free_bytes - floor_b - 20 * 1024 ** 3)
+            if self._enable_spool_guard and math.isfinite(spool_budget):
+                max_discount = min(max_discount, max(0, int(spool_budget)))
+            used_discount = 0
+            resumed_set = set(resumed)
+            for key in sorted(running_hashes, key=lambda h: (-(info[h][4] if h in info else 0), h)):
+                if used_discount >= max_discount or key not in info:
+                    break
+                task, rem_b, spd_val, is_run, orig_w, keep_r = info[key]
+                if (not is_run or key in completing or keep_r or key in fresh_keep or key in resumed_set
+                        or orig_w <= self.SLOW_RUNNING_PROJ_MIN_BYTES):
+                    continue
+                if self._first_int_attr(task, ['time_active']) < self.SLOW_RUNNING_PROJ_MIN_ACTIVE_SECONDS:
+                    continue
+                raw_spd = getattr(task, 'dlspeed', None)
+                if not self._valid_counter(raw_spd) or raw_spd >= self.SLOW_RUNNING_PROJ_MAX_MBPS * 1024 ** 2:
+                    continue
+                if spd_val >= self.SLOW_RUNNING_PROJ_MAX_MBPS:
+                    continue
+                eff_bps = max(raw_spd, max(spd_val, 0.0) * 1024 ** 2)
+                proj_1h = max(self.SLOW_RUNNING_PROJ_MIN_BYTES, min(orig_w, int(eff_bps * 3600)))
+                saving = min(orig_w - proj_1h, max_discount - used_discount)
+                if saving > 0:
+                    new_w = orig_w - saving
+                    info[key] = (task, rem_b, spd_val, is_run, new_w, keep_r)
+                    used_discount += saving
+                    slow_projected[key] = (orig_w, new_w)
+            if slow_projected:
+                items = [(h, info[h][4], v) for h, _, v in items]
+                logger.info(f"{prefix}慢速在跑按 1h 预测折算 {len(slow_projected)} 个（释放准入预算 {StringUtils.str_filesize(used_discount)}）")
+
+        big_reserve_excluded = (hard_unstartable | blocked | slow | dead_hashes | zombie_hashes
+                                | slow_probe_old | ultra_slow_waiting | finisher_hashes | fresh_lane)
+        big_reserve_key, big_reserve_pending, big_reserve_dirty = self._pick_big_task_reservation(
+            info, running_hashes, start_paths, big_reserve_excluded, admit_cap, can_resume,
+            new_hashes=new_hashes, quota=quota, recovery_mode=recovery_mode,
+            high_sunk=bool(recovery.get('high_sunk')), block_new=effective_block_new,
+            unknown=unknown, free_gb=free_gb, now=now)
+
         def protect_magnets():
             self._run_deferred_metadata_starts(downloader_obj, inventory_tasks, block_auto_payload=True)
 
@@ -25519,7 +26914,8 @@ class QbOptimizerPlus(_PluginBase):
                                       max_new_slots=max_new_slots, recovery_new_hashes=recovery_new_hashes,
                                       admit_new_hashes=admit_new_hashes, fresh_lane=fresh_lane,
                                       finisher=finisher_hashes, zombie=zombie_hashes,
-                                      slow_probe_old=slow_probe_old, unstartable=hard_unstartable)
+                                      slow_probe_old=slow_probe_old, unstartable=hard_unstartable,
+                                      big_reserve_key=big_reserve_key, running_hashes=running_hashes)
             if not yielding or plan['chosen'] - running_hashes - selected_slow - dead_hashes - guarded - blocked:
                 break
         base_slow_before_update = set(slow)
@@ -25583,7 +26979,7 @@ class QbOptimizerPlus(_PluginBase):
                                for t, r in new_oversize])
                            + "\n建议清理磁盘空间；要优先下载的种子可打上 keep 标签")
 
-        if unknown and total_running <= raw_budget_bytes and not self._emergency_low_disk:
+        if unknown and raw_total_running <= raw_budget_bytes and not self._emergency_low_disk:
             self._skip_probe('weight_unknown')
             return False
         if not items and not backlog_drain and not (running_hashes & fresh_slow_cooling):
@@ -25592,7 +26988,7 @@ class QbOptimizerPlus(_PluginBase):
             report_budget()
             return False
 
-        if (not trial_failures and not backlog_drain and total_running - sprint_weight <= budget_bytes and not paused and not window
+        if (not trial_failures and not backlog_drain and raw_total_running - sprint_weight <= budget_bytes and not paused and not window
                 and completing.keys() <= sprint and not (effective_block_new and running_hashes & recovery_new_hashes)
                 and not (running_hashes & fresh_slow_cooling)):
             release_running_escapes(running_hashes)
@@ -25609,7 +27005,7 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f"{prefix}保持下载的种子共需{StringUtils.str_filesize(forced_weight)}，已超过可用预算，其它种子将全部暂停")
 
         probe_hashes = set()
-        reserve_bytes = reserve_slots = reserve_checks = 0
+        reserve_bytes = reserve_slots = reserve_checks = big_hold_bytes = 0
         recent_pauses = set()
         for h in blocked:
             h_ts = self._safe_switch_ts(switch_ts.get(h), now)
@@ -25620,12 +27016,15 @@ class QbOptimizerPlus(_PluginBase):
         low_yield_valid_subs = []
         invalidated_subs = set()
         winning_plan_reserved = base_plan_reserved_ref[0]
+        low_big_hold_ref = [0]
 
         def _plan_low_backlog_selection(plan_items, plan_forced, plan_sprint, plan_budget, plan_can_resume, *, log_refill=True):
             sel_chosen = plan_forced.copy()
+            low_big_hold_ref[0] = 0
             plan_forced_w = sum(info[h][4] for h in plan_forced - plan_sprint)
             elig = [i for i in plan_items if i[0] not in recovery_new_hashes] if effective_block_new else plan_items
             pool_it = [i for i in elig if i[0] not in slow_probe_old] if slow_probe_old else elig
+            big_hold_local = 0
             if recovery_mode != 'normal':
                 sunk_pool = [i for i in pool_it if i[0] in sunk_hashes and i[0] not in dead_hashes]
                 rest_pool = [i for i in pool_it if i[0] not in sunk_hashes or i[0] in dead_hashes]
@@ -25655,45 +27054,69 @@ class QbOptimizerPlus(_PluginBase):
                             if refill:
                                 logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
                                             f"{len(refill)}个暂停冷却中的种子提前恢复")
-            elif finisher_hashes or fresh_lane or zombie_hashes:
-                groups = (
-                    [i for i in pool_it if i[0] in finisher_hashes and i[0] not in dead_hashes],
-                    [i for i in pool_it if i[0] in fresh_lane and i[0] not in finisher_hashes],
-                    [i for i in pool_it if i[0] not in finisher_hashes | fresh_lane | zombie_hashes],
-                    [i for i in pool_it if i[0] in zombie_hashes and i[0] not in finisher_hashes],
-                )
-                for cooling_flag in (False, True):
-                    if cooling_flag and not blocked:
-                        continue
-                    before_refill = sel_chosen.copy()
-                    for group in groups:
-                        leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
-                        if leftover <= 0:
-                            break
-                        self._plan_group([i for i in group if (i[0] in blocked) == cooling_flag], leftover,
-                                         sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
-                                         cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
-                    if cooling_flag and log_refill:
-                        refill = sel_chosen - before_refill
-                        if refill:
-                            leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
-                            logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
-                                        f"{len(refill)}个暂停冷却中的种子提前恢复")
             else:
-                self._plan_group([i for i in pool_it if i[0] not in blocked], plan_budget - plan_forced_w,
-                                 sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
-                                 cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
-                leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
-                before_refill = sel_chosen.copy()
-                if blocked:
-                    self._plan_group([i for i in pool_it if i[0] in blocked], leftover, sel_chosen,
-                                     admit_new_hashes, quota, start_paths, plan_can_resume,
+                if (big_reserve_key and big_reserve_key not in sel_chosen | blocked | slow | dead_hashes
+                        and any(i[0] == big_reserve_key for i in pool_it)):
+                    # 先保留所有非死种在跑（含健康慢速在跑）及收尾/快车道，再接纳或为粘性大包预留余量（P1-1）
+                    for grp in (
+                        [i for i in pool_it if i[0] in finisher_hashes and i[0] not in dead_hashes | blocked],
+                        [i for i in pool_it if i[0] in fresh_lane and i[0] not in finisher_hashes | blocked],
+                        [i for i in pool_it if i[0] in running_hashes and i[0] not in slow | dead_hashes | blocked],
+                        [i for i in pool_it if i[0] in running_hashes and i[0] in slow and i[0] not in dead_hashes | blocked],
+                    ):
+                        left_b = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
+                        if left_b > 0 and grp:
+                            self._plan_group(grp, left_b, sel_chosen, admit_new_hashes, quota, start_paths,
+                                             plan_can_resume, cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
+                    left_b = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
+                    big_item = next((i for i in pool_it if i[0] == big_reserve_key), None)
+                    if big_item is not None and big_item[0] not in sel_chosen:
+                        if big_item[1] <= left_b:
+                            self._plan_group([big_item], left_b, sel_chosen, admit_new_hashes, quota, start_paths,
+                                             plan_can_resume, cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
+                        elif big_item[1] <= plan_budget and len(sel_chosen & running_hashes) >= 2 and left_b > 0:
+                            big_hold_local = left_b
+                            low_big_hold_ref[0] = big_hold_local
+                if big_hold_local == 0 and (finisher_hashes or fresh_lane or zombie_hashes):
+                    groups = (
+                        [i for i in pool_it if i[0] in finisher_hashes and i[0] not in dead_hashes],
+                        [i for i in pool_it if i[0] in fresh_lane and i[0] not in finisher_hashes],
+                        [i for i in pool_it if i[0] not in finisher_hashes | fresh_lane | zombie_hashes],
+                        [i for i in pool_it if i[0] in zombie_hashes and i[0] not in finisher_hashes],
+                    )
+                    for cooling_flag in (False, True):
+                        if cooling_flag and not blocked:
+                            continue
+                        before_refill = sel_chosen.copy()
+                        for group in groups:
+                            leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
+                            if leftover <= 0:
+                                break
+                            self._plan_group([i for i in group if (i[0] in blocked) == cooling_flag], leftover,
+                                             sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
+                                             cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
+                        if cooling_flag and log_refill:
+                            refill = sel_chosen - before_refill
+                            if refill:
+                                leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
+                                logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
+                                            f"{len(refill)}个暂停冷却中的种子提前恢复")
+                elif big_hold_local == 0:
+                    plan_used = sum(info[h][4] for h in sel_chosen - plan_sprint)
+                    self._plan_group([i for i in pool_it if i[0] not in blocked], max(0, plan_budget - plan_used),
+                                     sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
                                      cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
-                refill = sel_chosen - before_refill
-                if refill and log_refill:
-                    logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
-                                f"{len(refill)}个暂停冷却中的种子提前恢复")
-            if slow_probe_old:
+                    leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
+                    before_refill = sel_chosen.copy()
+                    if blocked:
+                        self._plan_group([i for i in pool_it if i[0] in blocked], leftover, sel_chosen,
+                                         admit_new_hashes, quota, start_paths, plan_can_resume,
+                                         cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
+                    refill = sel_chosen - before_refill
+                    if refill and log_refill:
+                        logger.info(f"{prefix}预算还剩{StringUtils.str_filesize(max(leftover, 0))}，"
+                                    f"{len(refill)}个暂停冷却中的种子提前恢复")
+            if slow_probe_old and big_hold_local == 0:
                 def remaining_budget():
                     return plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
 
@@ -25717,9 +27140,11 @@ class QbOptimizerPlus(_PluginBase):
             reserve_bytes = plan['probe_reserve_bytes']
             reserve_slots = plan['probe_reserve_slots']
             reserve_checks = plan['probe_reserve_checks']
+            big_hold_bytes = plan.get('big_reserve_bytes', 0)
             winning_plan_reserved = base_plan_reserved_ref[0]
         else:
             chosen = _plan_low_backlog_selection(items, forced, sprint, budget_bytes, can_resume, log_refill=True)
+            big_hold_bytes = low_big_hold_ref[0]
             base_plan_reserved = base_plan_reserved_ref[0]
             winning_plan_reserved = base_plan_reserved
             # 低积压下已确认持续停滞的冲刺/慢任务按最小让位、零连带停种和只读预检安全让位（Spec v7 P1-C/E/F/G）
@@ -25767,6 +27192,7 @@ class QbOptimizerPlus(_PluginBase):
                         yield_set=set(yield_set), chosen=t_chosen, sprint=t_sprint, sprint_weight=t_sprint_w,
                         budget_bytes=t_budget, forced=t_forced, forced_weight=t_forced_w,
                         extra_subs=valid_extra, plan_reserved=t_res_ref[0],
+                        big_hold_bytes=low_big_hold_ref[0],
                     )
 
                 best_trial = eval_low_backlog_yield(set(low_yield_pool), floor=max(base_plan_reserved, incumbent_reserved))
@@ -25866,6 +27292,7 @@ class QbOptimizerPlus(_PluginBase):
                         low_yield_extra_subs = set(pre_valid_subs)
                         low_yield_valid_subs = list(pre_valid_subs)
                         winning_plan_reserved = best_trial['plan_reserved']
+                        big_hold_bytes = best_trial.get('big_hold_bytes', 0)
                     else:
                         # 预检不通过，彻底回退基线（零停种）并过滤已失效基线替补
                         chosen = base_snapshot['chosen'] - invalidated_subs
@@ -25878,7 +27305,7 @@ class QbOptimizerPlus(_PluginBase):
                         slow = base_snapshot['slow']
                         winning_plan_reserved = base_snapshot['plan_reserved']
         self._resume_reserved_reads = winning_plan_reserved
-        spare = budget_bytes - sum(info[h][4] for h in chosen - sprint) - reserve_bytes
+        spare = max(0, budget_bytes - sum(info[h][4] for h in chosen - sprint) - reserve_bytes - big_hold_bytes)
         swap = self._low_replacement(low_throughput - stalled - sprint, chosen, items, info, spare,
                                      slow | dead_hashes | guarded | blocked | probe_hashes, hot, new_hashes,
                                      reserve_slots, start_paths, can_resume,
@@ -25914,8 +27341,11 @@ class QbOptimizerPlus(_PluginBase):
             self._inc_metric('admission', 'chosen', len(chosen))
             self._update_metric('probe', reserve_bytes=reserve_bytes, reserve_slots=reserve_slots,
                                           reserve_checks=reserve_checks)
+        if big_hold_bytes > 0 and big_reserve_key and big_reserve_key in info:
+            logger.info(f"{prefix}为满 24h 大包预留余量 {StringUtils.str_filesize(big_hold_bytes)}，"
+                        f"等待空档: {info[big_reserve_key][0].name}（还需 {StringUtils.str_filesize(info[big_reserve_key][4])}）")
         if (to_pause and not self._emergency_low_disk and not self._spool_frozen
-                and budget_bytes > 0 and total_running - sprint_weight <= budget_bytes
+                and budget_bytes > 0 and raw_total_running - sprint_weight <= budget_bytes
                 and time.monotonic() >= self._round_deadline - self.MIN_REBALANCE_COMMIT_SECONDS):
             if recovery_mode == 'tight':
                 protect_magnets()
@@ -26071,7 +27501,7 @@ class QbOptimizerPlus(_PluginBase):
             if run_sp_s is None:
                 return 0
             started_now = sum(started_reserved_bytes.values())
-            return max(0, min(admit_budget, raw_budget_bytes - run_sp_s) - run_non_s - started_now - reserve_bytes)
+            return max(0, min(admit_budget, raw_budget_bytes - run_sp_s) - run_non_s - started_now - reserve_bytes - big_hold_bytes)
 
         if active_low_yield_set and not pause_failed:
             for yh in active_low_yield_set:
@@ -26159,7 +27589,7 @@ class QbOptimizerPlus(_PluginBase):
                     yield_paused = release in confirmed_paused
         # 为尚未执行的背包选择保留空间，真实核验后的增量只能占用剩余预算。
         self._phase('resume')
-        spare = 0 if unknown else max(0, budget_bytes - chosen_size - reserve_bytes)
+        spare = 0 if unknown else max(0, budget_bytes - chosen_size - reserve_bytes - big_hold_bytes)
         refill_needed = False
         actually_started = set()
         started_reserved_bytes = {}
@@ -26187,6 +27617,7 @@ class QbOptimizerPlus(_PluginBase):
             return True
 
         priority_started_this_round = set()
+        failed_resume = set()
         for torrent_hash in ([] if pause_failed else to_resume):
             if time.monotonic() >= self._round_deadline:
                 break
@@ -26229,6 +27660,9 @@ class QbOptimizerPlus(_PluginBase):
                     resumed_names.append(f"• {self._name(torrent.name)}\n  {speed_text} · 还需 {StringUtils.str_filesize(remaining)}")
                     logger.info(f"{prefix}恢复: {torrent.name}（{speed_text}，剩余{StringUtils.str_filesize(remaining)}）")
                 else:
+                    if (self._last_start_status != 'uncertain'
+                            and self._last_start_reason not in ('deadline', 'disk_recovery')):
+                        failed_resume.add(torrent_hash)
                     if torrent_hash not in paused_by_plugin and self._last_start_reason != 'disk_recovery':
                         self._defer_new(torrent, self._last_start_reason)
                     if self._last_start_status == 'uncertain':
@@ -26457,6 +27891,10 @@ class QbOptimizerPlus(_PluginBase):
                 elif self._last_start_reason != 'disk_recovery':
                     self._defer_new(torrent, self._last_start_reason)
 
+        self._finalize_big_task_reservation(
+            big_reserve_key, big_reserve_pending, big_reserve_dirty,
+            actually_started=actually_started, to_resume=to_resume, info=info, now=now,
+            pause_failed=pause_failed, failed_resume=failed_resume)
         try:
             self.save_data('threshold_switch', switch_ts)
         except Exception:
@@ -29821,7 +31259,11 @@ class QbOptimizerPlus(_PluginBase):
                                 ('enable_spool_freeze_limit', '上传缓存冻结时全局下载限速 1 KB/s'),
                                 ('enable_library_dup_guard', '拦截自动订阅同版本已入库任务并限制并发重复下载'),
                                 ('enable_library_dup_auto_delete', '默认暂停并标记「已入库防重」。开启后，持续命中 24 小时的零载荷任务仅删除记录，保留文件'),
+                                ('enable_library_dup_partial_clean', '已入库防重半成品清理（持续命中 24 小时且经四重 FUSE/邻居核验后连文件清退）'),
                                 ('dedupe_movie_by_resolution', '电影同分辨率合并画质防重（4K/1080p 各仅保留最佳一版，优先 DV > HDR > SDR）'),
+                                ('dedupe_tv_by_resolution', '剧集同分辨率合并画质防重（4K/1080p 各仅保留最佳一版，优先 DV > HDR > SDR）'),
+                                ('enable_unkeyed_file_rescue', '未识别任务按真实文件名/60天同集/媒体库目录补全判重（无集号剧集仅提醒不自启）'),
+                                ('enable_big_task_reservation', '大任务防饥饿（慢速在跑按 1 小时占预算，等满 24 小时大包单席预留）'),
                                 ('spool_status_file', '上传水位采样文件'),
                                 ('spool_receipts_file', '上传回执文件'),
                                 ('spool_account_id', '目标账户 ID（整理记录未提供时使用）'),

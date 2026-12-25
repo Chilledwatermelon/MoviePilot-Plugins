@@ -55,7 +55,7 @@ class V11245PostgresUnionQueryTests(ContentCase):
         pkg = json.loads((ROOT / 'package.v2.json').read_text(encoding='utf-8'))
         plugin = pkg['QbOptimizerPlus']
         self.assertEqual(plugin['version'], self.p.plugin_version)
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.45')
+        self.assertIn('v1.12.45', plugin['history'])
         self.assertIn('v1.12.44', plugin['history'])
 
     def test_pg_jsonb_uses_single_statement_union_join_for_index_scans(self):

@@ -3,11 +3,12 @@
         "name": "QB种子优化Plus",
         "description": "基于 leG09 的QB种子优化改进：做种数多重复核防误删、按关键字/分类/标签排除、排队种子探测做种数、按TMDB精确重新下载、下载阈值控制只恢复本插件暂停的种子",
         "labels": "下载管理,Qbittorrent",
-        "version": "1.12.45",
+        "version": "1.12.46",
         "icon": "Qbittorrent_A.png",
         "author": "Chilledwatermelon",
         "level": 1,
         "history": {
+            "v1.12.46": "修复 4 项实盘算法缺陷（4 个新开关默认关闭保持向后兼容）：(1) 新增剧集同分辨率合并画质防重 dedupe_tv_by_resolution（DV > HDR > SDR，保持 4K/1080p 各留一版、不跨分辨率拦截）；(2) 新增未识别任务真实文件名补全判重开关 enable_unkeyed_file_rescue（从真实文件名提取分辨率/季集并用标题补齐、支持同分辨率原文件名季集/MP 季集/近 60 天同集号三联判重、MP 无记录时按 [tmdbid-N] 媒体库目录兜底，无集号剧集仅提醒不自启）；(3) 新增大任务防饥饿开关 enable_big_task_reservation（正常盘余模式下慢速/0速在跑任务按 1 小时预计量占预算，等满 24h 的 >15 GiB 大任务单席预留）并纳入 0% 托管新种快补；(4) 新增已入库防重半成品清理开关 enable_library_dup_partial_clean（满 24h 且经四重 FUSE/上传护栏/邻居路径与双快照 TOCTOU 复核后安全连文件清退）与残留「已入库防重」标签自动清理。",
             "v1.12.45": "优化 PostgreSQL JSONB 下 _query_content_transfers 查询计划：改用单条原子 UNION+JOIN 写法（分别命中 tmdbid、norm_dest 表达式索引与异常路径局部索引），消除 OR+SubPlan 强制双全表扫描瓶颈，将 19 万行表小批次查询压低约 6 倍并打通每分钟 8s 快速补位。",
             "v1.12.44": "修复大队列（500+ 种子）下主轮防重因 _parse_transfer_src_se 重复无缓存解析与巨型嵌套正则冷编译导致 _content_transfer_targets 超时、冷 FUSE 串行阻塞及最新 add_stopped 新种长期饿死在 unknown 的问题：引入纯解析组件级/路径级有界缓存与 ASCII 快路径、补全后处理循环 deadline 校验、独立 8 路并发冷 FUSE 预热（严守 fresh 轮内隔离与 fail-closed），并优先核验最新 add_stopped 新种与提速 B3 分块；拆分嵌套正则并消除 _MA_MOD_TAIL_PAT/size_rate_re 指数回溯（ReDoS），同步修复换种季号尾部容量单位、平台二级后缀/tv+DV 跨季漏检、4K 平台误判与 NFHD-Camdv/MAdve01/MAedrWEB/MAdvddv 降级 SDR 等边界。",
             "v1.12.43": "修复换种季号范围被小数容量/码率吞掉（如 S01-02.10GB/10Mbps）、全大写标题粘连中文罗马季集号（KNOTXXI季/集）与平台+技术标签连续粘连（2x02NFWEB-DL/02of12NFWEB-DL）漏检；修复平台前缀粘连 DV/HDR（NFDVWEB-DL/AMZNHDRWEB-DL）降级 SDR 及未全消费分辨率/像素尺寸串（2160pNF/3840x2160NF）丢失导致的跨分辨率误跳集；修复本会话 RUNNING 回执、跨哈希缺失/零字节目标 FAILED/RUNNING 回执及结构损坏回执清单（[null]/字符串）绕过 WAL 保护的问题。",
