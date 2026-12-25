@@ -13,11 +13,10 @@ class V11247FuseDirIndexOptimizationTests(ContentCase):
     """验证 v1.12.47 在 FUSE（DT_UNKNOWN）下 [tmdbid-N] 索引与扫描的零 lstat、缓存复用、fresh 实时绕过及 fail-closed 契约。"""
 
     def test_v11247_version_and_manifest(self):
-        self.assertEqual(self.p.plugin_version, '1.12.47')
         pkg = json.loads((ROOT / 'package.v2.json').read_text(encoding='utf-8'))
         plugin = pkg['QbOptimizerPlus']
-        self.assertEqual(plugin['version'], '1.12.47')
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.47')
+        self.assertEqual(self.p.plugin_version, plugin['version'])
+        self.assertIn('v1.12.47', plugin['history'])
 
     def test_l2_index_and_scan_zero_lstat_and_non_dir_resilience(self):
         media_root = self.root / 'fuse_zero_lstat'

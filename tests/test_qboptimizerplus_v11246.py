@@ -376,7 +376,7 @@ class V11246ProductionAlignedTests(ContentCase):
             self.assertFalse(self.allowed(op_dup))
             self.assertTrue(self.allowed(op_miss))
             self.assertFalse(self.allowed(iqiyi))
-            self.assertEqual(self.p._last_start_reason, 'local_tmdb_unknown')
+            self.assertEqual(self.p._last_start_reason, 'no_episode')
             self.assertFalse(self.allowed(empty_mag))
 
             # 验证无集号剧集 24h 去重提醒：首轮发 1 条，次轮不重发
