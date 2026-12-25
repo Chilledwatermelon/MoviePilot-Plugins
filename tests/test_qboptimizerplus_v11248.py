@@ -261,6 +261,26 @@ class SharedFolderResumeTests(SchedulingReplay):
                 self.plugin._files_cache.pop('fresh')
                 self.assertFalse(self.plugin._resume_path_clear(self.downloader, self.single, paths, index, {'single'}))
 
+    def test_single_episode_final_check_works_without_cached_conflict_files(self):
+        self.torrents.pop('pack')
+        (self.folder / 'E07.mkv.!qB').unlink()
+        self.new('fresh', name='Show', content_path=str(self.folder), tags='',
+                 files=[self.file('Show/E01.mkv'), self.file('Show/E02.mkv')])
+        self.downloads.get_by_hash.side_effect = None
+        self.own('single')
+        with patch.object(self.plugin, '_is_add_stopped_new', side_effect=lambda task, **_: task.hash == 'fresh'):
+            index = self.plugin._occupied_paths(self.downloader, self.snapshot())
+            self.plugin._get_torrent_files(self.downloader, 'single')
+            paths = self.plugin._episode_paths(self.single)
+            self.plugin._files_cache.pop('fresh', None)
+            self.assertTrue(self.plugin._resume_path_clear(
+                self.downloader, self.single, paths, index, {'single'}, final=True))
+            # 未缓存且实时清单含同一集时仍必须拦截。
+            self.files['fresh'][0] = self.file('Show/E13.mkv', size=1000)
+            self.plugin._files_cache.pop('fresh', None)
+            self.assertFalse(self.plugin._resume_path_clear(
+                self.downloader, self.single, paths, index, {'single'}, final=True))
+
 
 class SubPieceTests(DuplicateCase):
     """只收到不足一个分块的任务，qB 报的文件进度全是 0，不能因此不认自己的本地碎片。"""
@@ -361,6 +381,22 @@ class OwnerlessPauseTests(SchedulingReplay):
         self.plugin.data['threshold_switch'] = {'orphan': dict(self.paused)}
         self.assertEqual(self.plugin._readopt_ownerless_pauses([self.task], {'orphan'}), set())
         self.assertEqual(self.plugin._readopt_ownerless_pauses([self.task], set()), {'orphan'})
+
+    def test_manually_resumed_then_manually_paused_task_is_not_readopted(self):
+        self.plugin._save_threshold_paused({'orphan'}, [self.task])
+        # 用户手动恢复任务（仍在 0 字节），下一轮观测到其运行后应清除旧 pause 切换记录。
+        self.task.state = 'stalledDL'
+        self.budget(5)
+        self.schedule()
+        self.assertNotIn('orphan', self.plugin.data.get('threshold_switch') or {})
+        self.assertNotIn('orphan', (self.plugin.data.get('threshold_paused_owners') or {}).get('qb', {}))
+        # 用户随后再次手动暂停在 0 字节，插件绝不能接回启动。
+        self.next_round()
+        self.downloader.start_torrents.reset_mock()
+        self.task.state = 'stoppedDL'
+        self.schedule()
+        self.assertNotIn('orphan', (self.plugin.data.get('threshold_paused_owners') or {}).get('qb', {}))
+        self.downloader.start_torrents.assert_not_called()
 
 
 class LibraryFolderCase(ContentCase):
@@ -466,6 +502,47 @@ class LibraryFolderFallbackTests(LibraryFolderCase):
         with patch.object(self.p, '_read_library_dirs', return_value=None):
             self.p._evict_library_tmdb_dir_scan(None)
             self.assertIsNone(self.hit(task, self.episodes(1)))
+
+    def test_unkeyed_rescue_falls_back_to_folder_when_records_incomplete(self):
+        names = [f'Season 1/Show (2025) - S01E{n:02d} - 1080p.mkv' for n in (1, 2)]
+        self.put(self.show, *names)
+        self.put(self.film, 'Film (1991) - 1080p.mkv')
+        self.imported(self.show / names[0], seasons='S01', episodes='E01')
+        task = self.auto('nores_tv', name='Show.S01E02.WEB-DL', kind='tv',
+                         files=[self.file('Show.S01E02.WEB-DL.mkv')])
+        self.records['nores_tv'].seasons, self.records['nores_tv'].episodes = 'S01', 'E02'
+        self.prepare()
+        self.assertFalse(self.p._unkeyed_rescue_start_allowed(task, self.clock.monotonic() + 30))
+        (self.show / names[1]).unlink()
+        self.advance(self.p.LIBRARY_DIR_ACTIVE_SCAN_TTL + 1)
+        self.prepare()
+        self.assertTrue(self.p._unkeyed_rescue_start_allowed(task, self.clock.monotonic() + 30))
+        # 电影记录指向已删旧路径但实际目录里已有新版文件时，无分辨率电影兜底也应拦截。
+        self.imported(self.film / 'gone.mkv', kind='movie', tmdb=43)
+        mv = self.auto('nores_mv', name='Film.1991.BluRay', kind='movie', tmdb=43,
+                       files=[self.file('Film.1991.BluRay.mkv')])
+        self.prepare()
+        self.assertFalse(self.p._unkeyed_rescue_start_allowed(mv, self.clock.monotonic() + 30))
+
+    def test_extract_media_tech_flags_thread_safe(self):
+        errors = []
+
+        def worker(idx):
+            try:
+                for i in range(40):
+                    res, dv, hdr, *_ = self.p._extract_media_tech_flags(
+                        f'Show.{idx}.{i}.2160p.DV.HDR10.WEB-DL.H265.mkv')
+                    if res != {'2160p'} or not dv or not hdr:
+                        errors.append((idx, i, res, dv, hdr))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
 
 
 class LibraryFolderCacheTests(LibraryFolderCase):

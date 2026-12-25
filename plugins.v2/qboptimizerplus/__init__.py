@@ -53,6 +53,7 @@ _CONTENT_LOCK = threading.RLock()
 _SEARCH_LOCK = threading.Lock()
 _TRACKER_RPC_SEM = threading.BoundedSemaphore(2)
 _FUSE_PREWARM_SEM = threading.BoundedSemaphore(8)
+_EXTRACT_MEDIA_TECH_LOCK = threading.Lock()
 _REAL_MONOTONIC = time.monotonic
 _REAL_OS_ISFILE = os.path.isfile
 _TRANSFER_COLUMN_TYPES = {}
@@ -16028,21 +16029,38 @@ class QbOptimizerPlus(_PluginBase):
         """接回归属丢失的 0 字节任务。跑过的任务不算“添加即停止的新种”，一旦不在暂停归属里就再也没人调度。
         只认插件自己最后一次动作是暂停的任务；人工启动或人工停下的任务没有这条记录，始终不碰。"""
         switches = self._load_switch_table()
+        pause_pending = self._schedule_entries('threshold_pause_pending')
         now = time.time()
         found = {}
+        switches_dirty = False
         for task in torrents:
             switch = switches.get(task.hash)
-            if (not switch or switch.get('action') != 'pause' or task.hash in paused_by_plugin
-                    or not self._unfinished_pause(task) or not self._valid_epoch(getattr(task, 'added_on', None))):
+            if not switch or switch.get('action') != 'pause' or not self._valid_epoch(getattr(task, 'added_on', None)):
                 continue
             stamp = self._safe_switch_ts(switch, now)
-            counters = [self._field(task, field) for field in ('progress', 'downloaded', 'completed', 'time_active')]
             if (stamp is None or stamp < task.added_on or switch.get('added_on', task.added_on) != task.added_on
-                    or switch.get('downloader', self._current_downloader) != self._current_downloader
-                    or any(type(value) not in (int, float) for value in counters)
+                    or switch.get('downloader', self._current_downloader) != self._current_downloader):
+                continue
+            state_lower = (getattr(task, 'state', '') or '').lower()
+            if (self._is_downloading_state(task) and not state_lower.startswith('checking')
+                    and pause_pending.get(task.hash, {}).get('added_on') != task.added_on
+                    and not self._probe_owned(task)
+                    and task.hash not in self._recovering_hashes and task.hash not in self._rebuild_slots
+                    and task.hash not in self._rechecked_this_run):
+                # 曾被插件暂停但当前已在下载：说明外部人工恢复过，清除旧 pause 切换记录与暂停归属，避免之后人工再停时被接回。
+                switches.pop(task.hash, None)
+                paused_by_plugin.discard(task.hash)
+                switches_dirty = True
+                continue
+            if task.hash in paused_by_plugin or not self._unfinished_pause(task):
+                continue
+            counters = [self._field(task, field) for field in ('progress', 'downloaded', 'completed', 'time_active')]
+            if (any(type(value) not in (int, float) for value in counters)
                     or any(value != 0 for value in counters[:3]) or not counters[3] > 0):
                 continue
             found[task.hash] = task
+        if switches_dirty:
+            self.save_data('threshold_switch', switches)
         if not found:
             return set()
         guards = self._schedule_entries('file_upload_guard')
@@ -16598,14 +16616,15 @@ class QbOptimizerPlus(_PluginBase):
     def _extract_media_tech_flags(cls, text: str, *, include_pixel_dims: bool = False):
         """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。"""
         raw_text = str(text or '')
-        tech_cache = getattr(cls, '_EXTRACT_MEDIA_TECH_CACHE', None)
-        if tech_cache is None:
-            tech_cache = {}
-            cls._EXTRACT_MEDIA_TECH_CACHE = tech_cache
-        elif len(tech_cache) >= 8192:
-            tech_cache.clear()
         cache_key = (raw_text, bool(include_pixel_dims))
-        cached_val = tech_cache.get(cache_key)
+        with _EXTRACT_MEDIA_TECH_LOCK:
+            tech_cache = getattr(cls, '_EXTRACT_MEDIA_TECH_CACHE', None)
+            if tech_cache is None:
+                tech_cache = {}
+                cls._EXTRACT_MEDIA_TECH_CACHE = tech_cache
+            elif len(tech_cache) >= 8192:
+                tech_cache.clear()
+            cached_val = tech_cache.get(cache_key)
         if cached_val is not None:
             return set(cached_val[0]), cached_val[1], cached_val[2], cached_val[3], cached_val[4], cached_val[5]
         pre = cls._normalize_media_tech_text(raw_text)
@@ -17027,7 +17046,8 @@ class QbOptimizerPlus(_PluginBase):
                     has_hdr = True
                 elif kind == 'sdr':
                     has_sdr = True
-        tech_cache[cache_key] = (frozenset(resolutions), has_dv, has_hdr, has_sdr, unknown_pixel, ambiguous_effect)
+        with _EXTRACT_MEDIA_TECH_LOCK:
+            tech_cache[cache_key] = (frozenset(resolutions), has_dv, has_hdr, has_sdr, unknown_pixel, ambiguous_effect)
         return resolutions, has_dv, has_hdr, has_sdr, unknown_pixel, ambiguous_effect
 
     @classmethod
@@ -24175,17 +24195,19 @@ class QbOptimizerPlus(_PluginBase):
             for ck in self._other_active_keys:
                 if isinstance(ck, tuple) and len(ck) == 5 and ck[0] == 'movie' and ck[1] == tmdb:
                     return False
-            has_mv_hist = False
+            own_mv_imported = False
             for row in src_rows:
                 if len(row) < 10 or not row[8] or not row[7]:
                     continue
-                has_mv_hist = True
+                if row[0] == key.lower() and not self._same_hash_target_prior(torrent, row[1], row[0]):
+                    own_mv_imported = True
+                    continue
                 if not row[1]:
                     return False
                 exists = self._content_dest_exists(row[1], deadline, fresh=False)
                 if exists is True or exists is None:
                     return False
-            if not has_mv_hist:
+            if not own_mv_imported:
                 dir_entries = self._scan_library_tmdb_dir(tmdb, MediaType.MOVIE.value, deadline,
                                                           max_age=self.LIBRARY_DIR_ACTIVE_SCAN_TTL)
                 if dir_entries is None or len(dir_entries) > 0:
@@ -24239,12 +24261,19 @@ class QbOptimizerPlus(_PluginBase):
                         and (res_k is None or s_key[1] == res_k) and s_key[3] in ep_seasons):
                     return False
             cand_rank = self._MOVIE_EFFECT_RANK.get(eff_k, 0)
-            has_tv_hist = False
+            own_all_imported = False
+            own_imported_eps = set()
             for row in src_rows:
                 if len(row) < 10 or not row[8] or row[7]:
                     continue
-                has_tv_hist = True
                 owner_r, dest_r, row_ts_r, src_s_r, src_e_r, tv_se_r, res_effs_r = row[:7]
+                if owner_r == key.lower() and not self._same_hash_target_prior(torrent, dest_r, owner_r):
+                    own_eps = set(tv_se_r or ()) | ({(src_s_r, src_e_r)} if src_e_r is not None else set())
+                    if not own_eps:
+                        own_all_imported = True
+                    else:
+                        own_imported_eps.update(own_eps)
+                    continue
                 if not dest_r:
                     return False
                 if res_k is not None and res_effs_r:
@@ -24272,7 +24301,13 @@ class QbOptimizerPlus(_PluginBase):
                 exists = self._content_dest_exists(dest_r, deadline, fresh=False)
                 if exists is True or exists is None:
                     return False
-            if not has_tv_hist:
+            remaining_ep_pairs = (
+                frozenset() if own_all_imported else frozenset(
+                    (cs, ce) for cs, ce in ep_pairs
+                    if not any(e == ce and s in (None, cs) for s, e in own_imported_eps)
+                )
+            )
+            if remaining_ep_pairs:
                 dir_entries = self._scan_library_tmdb_dir(tmdb, MediaType.TV.value, deadline,
                                                           max_age=self.LIBRARY_DIR_ACTIVE_SCAN_TTL)
                 if dir_entries is None:
@@ -24285,9 +24320,9 @@ class QbOptimizerPlus(_PluginBase):
                     if res_k is not None and not dedupe_tv and f_eff != eff_k:
                         continue
                     if any(
-                        (s, e) in ep_pairs
+                        (s, e) in remaining_ep_pairs
                         or any(e == ce and self._rescue_season_compatible(cs, s, recent=False, ep=ce, allow_abs_ep=allow_abs)
-                               for cs, ce in ep_pairs)
+                               for cs, ce in remaining_ep_pairs)
                         for s, e in f_se
                     ):
                         return False
@@ -24785,7 +24820,7 @@ class QbOptimizerPlus(_PluginBase):
                 self._completed_diagnostic(self._completed_owners[owner], 'completed_owner_conflict', 'admission')
         return True
 
-    def _resume_owner_safe(self, downloader_obj, owner, roots, local, *, final):
+    def _resume_owner_safe(self, downloader_obj, owner, roots, local, *, final, files_out=None):
         guard = self._unstarted_guard(owner)
         if (guard is None or not self._known_roots(owner) <= roots or guard.get('confirmed_files')
                 or guard.get('prior_moved') or guard.get('unresolved') or guard.get('unresolved_reasons')
@@ -24808,8 +24843,11 @@ class QbOptimizerPlus(_PluginBase):
         if not files or any(not self._valid_file_evidence(f) or f.progress != 0 for f in files):
             return False
         present, _ = self._local_files(owner, files, strict=True)
-        return (recorded <= present and
-                all((self._alias(f.name), f.size) in local for f in files if f.index in present))
+        ok = (recorded <= present and
+              all((self._alias(f.name), f.size) in local for f in files if f.index in present))
+        if ok and files_out is not None:
+            files_out.extend(files)
+        return ok
 
     def _exclusive_file_paths(self, torrent, files):
         """任务在全部下载根目录下的完整文件路径（统一大小写与 Unicode 写法）。有符号链接、硬链接或不规范路径时抛错。"""
@@ -24919,13 +24957,15 @@ class QbOptimizerPlus(_PluginBase):
             # 单集任务只放行“同文件夹、不同文件”；同一集的重复任务仍交给功能9处理，不在这里绕过。
             episode, main_index = bool(self._episode_paths(torrent)), None
             for h in sorted(conflicts):
-                safe = self._resume_owner_safe(downloader_obj, owners[h], roots, local, final=final)
+                owner_files = []
+                safe = self._resume_owner_safe(downloader_obj, owners[h], roots, local, final=final,
+                                               files_out=owner_files)
                 if safe and not episode:
                     continue
                 if main_index is None:
                     main_index = _PathIndex(self._exclusive_file_paths(torrent, files))
                 if safe:
-                    if main_index.conflicts(self._exclusive_file_paths(owners[h], self._files_cache[h][1])):
+                    if not owner_files or main_index.conflicts(self._exclusive_file_paths(owners[h], owner_files)):
                         return False
                 elif not self._resume_owner_disjoint(downloader_obj, owners[h], planned[h], main_index, final=final):
                     return False
