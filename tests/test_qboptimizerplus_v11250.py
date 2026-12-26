@@ -115,6 +115,125 @@ class TakeoverStartTests(TakeoverCase, SchedulingReplay):
         self.assertEqual(set(self.torrents), {'new'})
         self.assertTrue(self.paths[0].exists())
 
+    def test_takeover_aborts_when_old_moves_in_initial_or_final_snapshot(self):
+        for when in ('initial', 'final'):
+            with self.subTest(when=when):
+                self.setUp()
+                self.snapshot()
+                method = '_deletion_snapshot' if when == 'final' else '_zombie_verify_old'
+                orig = getattr(self.p, method)
+
+                def mutate(*args, **kwargs):
+                    if when == 'final':
+                        self.old.last_activity = self.clock.now
+                    ret = orig(*args, **kwargs)
+                    if when == 'initial':
+                        self.old.state = 'downloading'
+                        self.old.dlspeed = MIB
+                        self.old.last_activity = self.clock.now
+                    return ret
+
+                with patch.object(self.p, method, side_effect=mutate):
+                    result = self.reconcile()
+                self.assertEqual(result['status'], 'pending')
+                self.qbc.torrents_delete.assert_not_called()
+                self.assertTrue(self.paths[0].exists())
+
+    def test_takeover_rejects_unselected_or_renamed_new_files(self):
+        self.files['new'][0].priority = 0
+        self.files['new'].append(self.file('old/Knot.2021.alt.mkv', size=8 * GIB))
+        self.snapshot()
+        self.assertEqual(self.reconcile()['status'], 'pending')
+        self.qbc.torrents_delete.assert_not_called()
+        self.setUp()
+        self.snapshot()
+        orig = self.p._zombie_verify_old
+
+        def rename_after(*args, **kwargs):
+            ret = orig(*args, **kwargs)
+            self.files['new'][0].name = 'old/Knot.2021.renamed.mkv'
+            return ret
+
+        with patch.object(self.p, '_zombie_verify_old', side_effect=rename_after):
+            self.assertEqual(self.reconcile()['status'], 'pending')
+        self.qbc.torrents_delete.assert_not_called()
+
+    def test_takeover_requires_startable_new_and_starts_in_shared_folder_and_cleans_state(self):
+        for mutate in (
+            lambda: setattr(self.new, 'tags', ''),
+            lambda: setattr(self.new, 'time_active', 50),
+            lambda: setattr(self.new, 'state', 'checkingDL'),
+            lambda: self.p._protected_hashes.add('new'),
+        ):
+            self.setUp()
+            mutate()
+            self.snapshot()
+            self.assertEqual(self.reconcile()['status'], 'pending')
+            self.qbc.torrents_delete.assert_not_called()
+
+        self.setUp()
+        self.torrent('done', name='Other', files=[self.file('old/other.mkv', progress=1)],
+                     state='stoppedUP', tags='MoviePilot,已整理', progress=1, downloaded=1000,
+                     completed=1000, completion_on=1, time_active=900)
+        (self.root / 'old' / 'other.mkv').write_bytes(bytes(1000))
+        self.p.data['content_in_flight_reservations'] = {'qb': {'old': dict(sig=['old', self.old.added_on], gen=1)}}
+        self.snapshot()
+        self.assertEqual(self.reconcile()['status'], 'replaced')
+        self.qbc.torrents_delete.assert_called_once_with(delete_files=False, torrent_hashes='old')
+        self.assertNotIn('old', self.p.data.get('content_in_flight_reservations', {}).get('qb', {}))
+        self.assertNotIn('old', self.p.data.get('zombie_stall_state', {}).get('qb', {}))
+        self.metrics()
+        self.schedule()
+        self.assertEqual(self.new.state, 'downloading')
+        self.assertNotIn('new', self.p._backoff_entries())
+
+    def test_takeover_blocks_late_peer_migration_rename_priority_change_and_corrupt_receipt(self):
+        for mode in ('move-existing', 'rename-idle', 'new-priority'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                other = self.root / 'Else'
+                other.mkdir()
+                (other / 'old').mkdir()
+                moved = mode == 'move-existing'
+                peer_root = other if moved else self.root
+                peer = self.torrent(
+                    'peer', name='Other', save_path=str(peer_root), content_path=str(peer_root / 'old'),
+                    files=[self.file(self.files['new'][0].name if moved else 'old/other.mkv', progress=.5, size=8 * GIB)],
+                    state='downloading' if moved else 'stoppedDL', tags='MoviePilot', progress=.5,
+                    downloaded=4 * GIB, completed=4 * GIB, dlspeed=MIB if moved else 0, time_active=900, size=8 * GIB)
+                self.snapshot()
+                orig = self.p._deletion_snapshot
+
+                def mutate(*args, **kwargs):
+                    if mode == 'move-existing':
+                        peer.save_path = str(self.root)
+                        peer.content_path = self.new.content_path
+                    elif mode == 'rename-idle':
+                        self.files['peer'][0].name = self.files['new'][0].name
+                    elif mode == 'new-priority':
+                        self.files['new'][0].priority = 0
+                    return orig(*args, **kwargs)
+
+                with patch.object(self.p, '_deletion_snapshot', side_effect=mutate):
+                    self.assertEqual(self.reconcile()['status'], 'pending')
+                self.qbc.torrents_delete.assert_not_called()
+
+        # 残缺接手凭证（缺少 old_hash / old_added_on / ts）不得放行未启动新种认领本地文件
+        self.setUp()
+        self.torrent('done', name='Other', files=[self.file('old/other.mkv', progress=1)],
+                     state='stoppedUP', tags='MoviePilot,已整理', progress=1, downloaded=1000,
+                     completed=1000, completion_on=1, time_active=900)
+        (self.root / 'old' / 'other.mkv').write_bytes(bytes(1000))
+        self.snapshot()
+        self.assertEqual(self.reconcile()['status'], 'replaced')
+        row = self.p._schedule_entries('replacement_takeover_receipts')['new']
+        for k in ('old_hash', 'old_added_on', 'ts'):
+            row.pop(k, None)
+        self.metrics()
+        self.schedule()
+        self.assertEqual(self.new.state, 'stoppedDL')
+        self.assertEqual(self.p._backoff_entries().get('new', {}).get('reason'), 'path_conflict')
+
 
 class HigherResolutionTests(LibraryFolderCase):
     """库里有更清晰的同一集或同一部电影时，720p 也算已有。其他分辨率之间仍各留各的。"""
@@ -196,7 +315,7 @@ class HigherResolutionTests(LibraryFolderCase):
                 own = self.p._expand_library_version_keys(key, higher_res=False)
                 self.assertEqual({k[2] for k in own}, {'720p'})
                 self.assertEqual({k[2] for k in self.p._expand_library_version_keys(key)},
-                                 {'720p', '1080p', '1080i', '2160p', '4320p'})
+                                 {'720p', '1080p', '1080i', '2160p', '2160i', '4320p', '4320i'})
                 self.assertEqual({k[2] for k in self.p._lookup_target_keys(None, key, higher_res=False)}, {'720p'})
 
 
@@ -411,6 +530,34 @@ class SlowKeepTests(PlanCase):
         self.assertEqual(night.state, 'downloading')
         self.assertEqual((self.admission['waiting'], self.admission['waiting_episode']), (1, 0))
 
+    def test_moving_slow_runs_before_motionless_slow_quota(self):
+        self.running_slow(.3, 'moving', 30)
+        self.running_slow(0, 'still', 14)
+        self.assertEqual(self.states_after(budget=40), dict(moving=True, still=False))
+
+    def test_held_uses_remaining_budget_and_slots_not_gross_budget(self):
+        self.running_slow(0, 'still', 22)
+        self.p._spare_started = {'still'}
+        self.running_slow(.4, 'other', 12, slow=False)
+        self.fresh_new('new', 32, num_seeds=50, num_complete=50)
+        self.assertEqual(self.states_after('still', 'other', budget=40), dict(still=True, other=True, new=False))
+
+    def test_frozen_stale_ema_does_not_hold_moving_slot(self):
+        self.running_slow(.3, 'ghost', 30, dlspeed=0, num_seeds=0, num_complete=0)
+        self.p._schedule_entries('speed_ema_meta')['ghost']['ts'] -= 24 * 3600
+        self.downloader.get_speed_limit.return_value = (1024, 1024)
+        self.fresh_new('real', 20, num_seeds=50, num_complete=50)
+        self.p._spare_started = {'ghost'}
+        self.assertEqual(self.states_after('ghost', budget=40), dict(ghost=False, real=True))
+
+    def test_refused_records_path_conflicts_even_above_remaining_limit(self):
+        items = [('a', 35), ('x', 26), ('slow', 25)]
+        self.assertEqual(
+            self.plan(items, slow={'slow'}, hot={'a'}, start_paths={'a': ['/same'], 'x': ['/same']}),
+            {'a', 'slow'},
+        )
+        self.assertEqual(self.plan(items, slow={'slow'}, hot={'a'}, refuse={'x'}), {'a', 'slow'})
+
 
 class OldLargeRotationTests(PlanCase):
     """下过一部分的大慢种按多久没试轮流来，空位多就多试几个。"""
@@ -562,6 +709,81 @@ class OldLargeRotationTests(PlanCase):
         options = dict(slow={'old'}, running=(), slow_probe_old={'old'})
         self.assertEqual(self.plan(items, **options), {'new'})
         self.assertEqual(self.plan(items, refuse={'new'}, **options), {'old'})
+
+    def test_twenty_gib_reserve_is_not_consumed_by_dead_tasks(self):
+        for high in (True, False):
+            with self.subTest(high=high):
+                self.setUp()
+                if high:
+                    self.p.BACKLOG_DRAIN_EXIT = -1
+                self.budget(45)
+                a, b = self.olds('a', 'b', tried=dict(a=300, b=200))
+                d = self.old('dead', left=9, ema=0, num_seeds=0, num_complete=0,
+                             added_on=self.clock.time() - 500 * HOUR)
+                self.owned(a, b, d)
+                self.schedule()
+                self.assertEqual(self.started(), ['a', 'b'])
+                # 跨轮继续试跑两个老大包时，20 GiB 预留仍持续生效，死种不能在下一轮偷跑。
+                self.assertEqual(self.later(), [])
+                self.assertEqual(d.state, 'stoppedDL')
+
+    def test_fair_rotation_and_recovery_mode_never_evict_moving_slow_task(self):
+        for mode in ('fair', 'soft', 'tight'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.p.BACKLOG_DRAIN_EXIT = -1
+                self.set_free_gb(90)
+                if mode == 'fair':
+                    self.p.data['slow_fair_counter'] = {'qb': self.p.SLOW_FAIR_INTERVAL - 1}
+                    self.budget(40)
+                    a = self.old('moving', left=34, resident=4, ema=.3, state='downloading', dlspeed=int(.3 * MIB))
+                    b = self.old('still', left=9, resident=4, ema=0)
+                else:
+                    a = self.old('moving', left=34, resident=4, ema=.3, state='downloading', dlspeed=int(.3 * MIB))
+                    b = self.old('still', left=9, resident=45 if mode == 'soft' else 100, ema=0)
+                self.owned(b)
+                self.schedule()
+                self.assertEqual(a.state, 'downloading')
+                self.assertEqual(b.state, 'stoppedDL')
+
+    def test_spare_started_does_not_mark_already_running_or_leak_across_downloaders(self):
+        self.budget(45)
+        t = self.old('a', left=12, ema=0, num_seeds=0, num_complete=0, added_on=self.clock.time() - 500 * HOUR)
+        t.state = 'downloading'
+        self.owned()
+        self.schedule()
+        self.assertEqual(self.downloader.start_torrents.call_args_list, [])
+        self.assertEqual(self.p._spare_started, set())
+        # 另一个下载器上的同 hash spare 记录不得误伤当前下载器的保护期任务。
+        self.p._spare_started = {'still'}
+        self.p._spare_started_sessions = {('qb2', 'still'): 100}
+        s = self.old('still', left=22, ema=0, state='downloading', dlspeed=0)
+        self.p.data['threshold_switch'] = {'still': dict(action='resume', ts=self.clock.time())}
+        n = self.fresh_new('new', 32, num_seeds=50, num_complete=50)
+        self.budget(40)
+        self.schedule()
+        self.assertEqual(s.state, 'downloading')
+        self.assertEqual(n.state, 'stoppedDL')
+
+    def test_sunk_refill_uses_longest_untried_order_and_records_failures(self):
+        self.set_free_gb(90)
+        self.olds('a', 'b', 'c', 'd', left=11, resident=15, tried=dict(a=300, b=10, c=20, d=200))
+        self.downloader.refused.update('abcd')
+        self.schedule()
+        self.assertEqual(self.started(), ['a', 'd', 'c', 'b'])
+        self.assertEqual(set(self.p._old_large_failed), {'a', 'b', 'c', 'd'})
+        self.assertEqual(self.p._spare_started, set())
+
+    def test_spare_started_cleans_on_finish_cooling_and_low_backlog_yield(self):
+        self.budget(40)
+        self.olds('a', tried=dict(a=100))
+        self.schedule()
+        self.assertEqual(self.p._spare_started, {'a'})
+        self.fresh_new('new', 32, num_seeds=50, num_complete=50)
+        self.later()
+        self.assertEqual(self.torrents['a'].state, 'stoppedDL')
+        self.assertEqual(self.torrents['new'].state, 'downloading')
+        self.assertEqual(self.p._spare_started, set())
 
 
 class SharedFolderStartTests(SchedulingReplay):
@@ -794,3 +1016,384 @@ class SharedFolderStartTests(SchedulingReplay):
         self.again()
         self.schedule()
         self.assertEqual(self.started(), ['fresh'])
+
+
+    def test_eleven_and_twenty_one_siblings_do_not_starve_folder(self):
+        for count, expected_ticks in ((11, 1), (21, 2)):
+            with self.subTest(count=count):
+                self.setUp()
+                for i in range(1, count):
+                    self.task(f'fresh{i}', i * 2 + 3, i * 2 + 4)
+                started = []
+                for tick in range(expected_ticks):
+                    self.schedule()
+                    self.assertLessEqual(self.plugin._window_owner_reads, self.plugin.MAX_RESUME_OWNER_READS)
+                    expected_resume_cap = (self.plugin.MAX_RESUME_OWNER_READS if count <= self.plugin.MAX_RESUME_OWNER_READS
+                                           else self.plugin.MAX_RESUME_OWNER_READS * 2)
+                    self.assertLessEqual(self.plugin._resume_owner_reads, expected_resume_cap)
+                    started = self.started()
+                    if started:
+                        break
+                    self.assertEqual(self.deferred(), {})
+                    self.again(180)
+                self.assertEqual(started, ['fresh'])
+
+    def test_large_shared_folder_final_check_catches_late_file_rename(self):
+        for count in (21, 22):
+            with self.subTest(count=count):
+                self.setUp()
+                for i in range(1, count):
+                    self.task(f'fresh{i:02}', i * 2 + 3, i * 2 + 4)
+                self.schedule()
+                self.assertEqual(self.started(), [])
+                self.again(180)
+                with self.changed(lambda: setattr(self.files['done'][0], 'name', 'Show/E03.mkv')):
+                    self.schedule()
+                self.assertEqual(self.started(), [])
+                self.assertIn('fresh', self.deferred())
+
+    def test_unstarted_new_blocks_overlapping_multi_file_sibling_and_keep_completed_owner(self):
+        for mutate in (
+            lambda: self.task('twin', 3, 5),
+            lambda: (self.task('twin', 3, 5), setattr(self.files['twin'][0], 'size', 2000)),
+            lambda: (self.task('twin', 3, 5), setattr(self.files['twin'][0], 'name', 'Show/E03.mkv/part.mkv')),
+        ):
+            self.setUp()
+            mutate()
+            self.schedule()
+            self.assertEqual(self.started(), [])
+
+        self.setUp()
+        self.done.tags = 'MoviePilot,已整理,keep'
+        self.done.state = 'uploading'
+        self.schedule()
+        self.assertEqual(self.started(), [])
+
+    def test_partial_resumes_past_isolated_zero_percent_library_dup_shell(self):
+        self.torrents.clear()
+        self.files.clear()
+        ep_path = self.folder / 'E07.mkv'
+        (self.folder / 'E07.mkv.!qB').write_bytes(bytes(500))
+        partial = self.new('partial', name='Show.E07', content_path=str(ep_path), progress=0.5,
+                           downloaded=500, completed=500, time_active=900,
+                           files=[self.file('Show/E07.mkv', size=1000, progress=0.5)])
+        self.new('shell', name='Show.E07', content_path=str(ep_path), progress=0,
+                 downloaded=0, completed=0, time_active=0, tags='MoviePilot,已入库防重',
+                 files=[self.file('Show/E07.mkv', size=1000, progress=0)])
+        self.own('partial')
+        self.plugin._library_dup_confirmed = {'shell'}
+        self.plugin._library_dup_hashes = {'shell'}
+        occupied = self.plugin._occupied_paths(self.downloader, self.snapshot())
+        self.assertTrue(self.plugin._resume_path_clear(
+            self.downloader, partial, self.plugin._main_paths(partial), occupied, {'partial'}))
+
+
+class CriticalBacklogAuditTests(ContentCase):
+    """既往 4 路 Codex 6.3 急修回归：identity_known、library_dup first_seen 升级保活、[毛家] 0% 仅删记录。"""
+
+    def test_piece_neighbor_indexes_rejects_unknown_identity_files(self):
+        files = [
+            SimpleNamespace(index=0, priority=0, size=1000, progress=0.0005, identity_known=True, progress_known=True),
+            SimpleNamespace(index=1, priority=1, size=1000, progress=0.0, identity_known=False, progress_known=True),
+            SimpleNamespace(index=2, priority=0, size=1000, progress=1.0, identity_known=False, progress_known=True),
+            SimpleNamespace(index=3, priority=1, size=1000, progress=0.0, identity_known=True, progress_known=True),
+        ]
+        self.assertEqual(self.p._piece_neighbor_indexes(files), {3})
+
+    def test_library_dup_keys_digest_upgrade_preserves_first_seen_with_one_round_delay(self):
+        self.p._enable_library_dup_auto_delete = True
+        self.library_file()
+        task = self.auto('dup', name='Knot.2021.2160p', state='stoppedDL', progress=0, downloaded=0, completed=0)
+        old_first = self.clock.time() - (self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS + 3600)
+        media_id = self.p._media_identity_digest({('movie', 42, '2160p', 'SDR', '')})
+        self.p.data['library_dup_state'] = {
+            'qb': {
+                'dup': dict(
+                    added_on=task.added_on,
+                    first_seen=old_first,
+                    last_seen=self.clock.time() - 600,
+                    file_identity=self.p._shell_identity(self.files['dup']),
+                    keys_digest='legacy-digest-before-upgrade',
+                    media_identity=media_id,
+                )
+            }
+        }
+        # 同媒体身份仅识别键升级：首轮保留原 first_seen、更新 keys_digest 且延后一轮删除
+        self.prepare()
+        row = self.p.data['library_dup_state']['qb']['dup']
+        self.assertEqual(row['first_seen'], old_first)
+        self.assertEqual(row['media_identity'], media_id)
+        self.assertNotEqual(row['keys_digest'], 'legacy-digest-before-upgrade')
+        self.qbc.torrents_delete.assert_not_called()
+        # 下一轮复核稳定后立即执行 record_only 删除
+        self.advance(180)
+        self.prepare()
+        self.qbc.torrents_delete.assert_called_once_with(delete_files=False, torrent_hashes='dup')
+
+    def test_library_dup_media_identity_change_resets_grace_for_empty_and_partial(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                self.setUp()
+                self.p._enable_library_dup_auto_delete = True
+                self.p._enable_library_dup_partial_clean = True
+                self.library_file('Knot.2021.4K.mkv', tmdbid=42)
+                if not partial:
+                    task = self.auto('dup', state='stoppedDL', progress=0, downloaded=0, completed=0)
+                else:
+                    folder = self.root / 'dup'
+                    folder.mkdir()
+                    fname = 'Knot.2021.2160p.mkv'
+                    (folder / fname).write_bytes(b'part')
+                    task = self.auto('dup', name='Knot.2021.2160p', kind='电影', state='stoppedDL', progress=.35,
+                                     size=10 * GIB, amount_left=6 * GIB, save_path=str(folder),
+                                     content_path=str(folder / fname), added_on=self.clock.now - 3000)
+                    self.files['dup'] = [self.file(fname, size=10 * GIB, progress=.35)]
+                    self.p.save_data('threshold_paused', {'qb': ['dup']})
+                    self.p.save_data('threshold_paused_owners', {'qb': {'dup': task.added_on}})
+                self.prepare()
+                first_t0 = self.p.data['library_dup_state']['qb']['dup']['first_seen']
+                self.advance(25 * HOUR)
+                self.records['dup'].tmdbid = 99
+                self.library_file('Other.2021.4K.mkv', tmdbid=99, id=2)
+                self.prepare()
+                self.assertGreater(self.p.data['library_dup_state']['qb']['dup']['first_seen'], first_t0)
+                self.qbc.torrents_delete.assert_not_called()
+                self.advance(180)
+                self.prepare()
+                self.qbc.torrents_delete.assert_not_called()
+
+    def test_zero_percent_library_dup_shell_deletes_record_when_local_owned_by_active_peer(self):
+        for mode, expected in (('valid', True), ('unselected', False), ('oversize', False),
+                               ('double', False), ('stale', False)):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.p._enable_library_dup_auto_delete = True
+                self.library_file()
+                folder = self.root / 'SharedMovie'
+                folder.mkdir()
+                fname = 'SharedMovie/Knot.2021.2160p.mkv'
+                (self.root / (fname + '.!qB')).write_bytes(bytes(2500 if mode == 'oversize' else 500))
+                if mode == 'double':
+                    (self.root / fname).write_bytes(bytes(500))
+                peer = self.auto('peer', name='Knot.2021.2160p', state='stoppedDL', progress=0.25,
+                                 downloaded=500, completed=500, save_path=str(self.root),
+                                 content_path=str(self.root / fname),
+                                 files=[self.file(fname, size=2000, progress=0.25,
+                                                  priority=0 if mode == 'unselected' else 1)])
+                shell = self.auto('shell', name='Knot.2021.2160p', state='stoppedDL', progress=0,
+                                  downloaded=0, completed=0, save_path=str(self.root),
+                                  content_path=str(self.root / fname),
+                                  files=[self.file(fname, size=2000, progress=0)])
+                self.p._ownership_torrents = [peer, shell]
+                self.p.data['library_dup_state'] = {
+                    'qb': {'shell': dict(added_on=shell.added_on,
+                                         first_seen=self.clock.time() - (self.p.LIBRARY_DUP_DELETE_GRACE_SECONDS + 60))}
+                }
+                self.p._content_keys['shell'] = {('movie', 42, '2160p', 'SDR', '')}
+                self.p._library_dup_confirmed = {'shell'}
+                self.p._library_dup_hashes = {'shell'}
+                if mode == 'stale':
+                    self.torrents.pop('peer')
+                self.assertIs(self.p._verify_library_dup_delete(self.downloader, shell, self.clock.now + 5), expected)
+
+    def test_library_dup_movie_part_change_resets_grace_for_empty_and_partial(self):
+        for partial in (False, True):
+            with self.subTest(partial=partial):
+                self.setUp()
+                self.p._enable_library_dup_auto_delete = True
+                self.p._enable_library_dup_partial_clean = True
+                self.library_file('Knot.2021.4K.Part1.mkv', part='1')
+                folder = self.root / 'dup_part'
+                folder.mkdir()
+                fname = 'Knot.2021.2160p.Part1.mkv'
+                if partial:
+                    (folder / fname).write_bytes(b'part')
+                task = self.auto('dup', name=fname[:-4], kind='电影', progress=.35 if partial else 0,
+                                 size=10 * GIB, amount_left=6 * GIB if partial else 10 * GIB,
+                                 save_path=str(folder), content_path=str(folder / fname),
+                                 added_on=self.clock.now - 3000,
+                                 **({} if partial else dict(downloaded=0, completed=0)))
+                self.files['dup'] = [self.file(fname, size=10 * GIB, progress=task.progress)]
+                self.p.save_data('threshold_paused', {'qb': ['dup']})
+                self.p.save_data('threshold_paused_owners', {'qb': {'dup': task.added_on}})
+                self.records['dup'].part = '1'
+                self.prepare()
+                first_t0 = self.p.data['library_dup_state']['qb']['dup']['first_seen']
+                self.advance(25 * HOUR)
+                self.records['dup'].part = '2'
+                self.rows.clear()
+                self.library_file('Knot.2021.4K.Part2.mkv', id=2, part='2')
+                self.p._get_torrent_files(self.downloader, 'dup', force_refresh=True)
+                self.prepare()
+                self.assertGreater(self.p.data['library_dup_state']['qb']['dup']['first_seen'], first_t0)
+                self.qbc.torrents_delete.assert_not_called()
+                self.advance(180)
+                self.prepare()
+                self.qbc.torrents_delete.assert_not_called()
+
+
+class Round3AuditRegressionTests(TakeoverStartTests):
+    """三轮终审新增回归：接手大小写/双载荷/损坏凭证、tight 预留、低积压移动慢种、跨下载器补位清理。"""
+
+    def test_takeover_rejects_case_mismatch_late_double_and_bad_receipts(self):
+        for mode in ('control', 'case', 'double', 'ts', 'self', 'future', 'invalid'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                self.torrent('done', name='Other', files=[self.file('old/other.mkv', progress=1)],
+                             state='stoppedUP', tags='MoviePilot,已整理', progress=1,
+                             downloaded=1000, completed=1000, completion_on=1, time_active=900)
+                (self.root / 'old' / 'other.mkv').write_bytes(bytes(1000))
+                if mode == 'case':
+                    self.files['new'][0].name = self.files['new'][0].name.replace('.mkv', '.MKV')
+                self.snapshot()
+                orig = self.p._deletion_snapshot
+
+                def mutate(*args, **kwargs):
+                    if mode == 'double':
+                        (self.root / self.files['old'][0].name).write_bytes(bytes(400))
+                    return orig(*args, **kwargs)
+
+                with patch.object(self.p, '_deletion_snapshot', side_effect=mutate):
+                    result = self.reconcile()
+                if mode in ('case', 'double'):
+                    self.assertEqual(result['status'], 'pending')
+                    self.qbc.torrents_delete.assert_not_called()
+                    continue
+                self.assertEqual(result['status'], 'replaced')
+                row = self.p._schedule_entries('replacement_takeover_receipts')['new']
+                if mode == 'ts':
+                    row['ts'] = 1
+                elif mode == 'self':
+                    row['old_hash'] = 'new'
+                elif mode == 'future':
+                    row['old_added_on'] = self.clock.time() + 3600
+                elif mode == 'invalid':
+                    self.p.data['replacement_takeover_receipts']['qb']['new'] = None
+                    self.p._prune_downloader_state('qb', self.snapshot())
+                    continue
+                self.metrics()
+                self.schedule()
+                if mode == 'control':
+                    self.assertEqual(self.new.state, 'downloading')
+                else:
+                    self.assertEqual(self.new.state, 'stoppedDL')
+                    self.assertEqual(self.p._backoff_entries().get('new', {}).get('reason'), 'path_conflict')
+
+    def test_takeover_aborts_on_final_snapshot_local_payload_or_progress_mutation(self):
+        import os as _os
+        for mode in ('hardlink_neighbor', 'hardlink_solo', 'append_data', 'replace_inode',
+                     'move_away', 'progress_bump'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                if mode == 'hardlink_neighbor':
+                    self.torrent('done', name='Other', files=[self.file('old/other.mkv', progress=1)],
+                                 state='stoppedUP', tags='MoviePilot,已整理', progress=1,
+                                 downloaded=1000, completed=1000, completion_on=1, time_active=900)
+                    (self.root / 'old' / 'other.mkv').write_bytes(bytes(1000))
+                self.snapshot()
+                orig = self.p._deletion_snapshot
+                payload = self.paths[0]
+                link_target = self.root / 'outside_hardlink.mkv'
+                moved_target = self.root / 'moved_payload.mkv'
+
+                def mutate(*args, **kwargs):
+                    if mode in ('hardlink_neighbor', 'hardlink_solo'):
+                        _os.link(payload, link_target)
+                    elif mode == 'append_data':
+                        with open(payload, 'ab') as fh:
+                            fh.write(b'extra-bytes')
+                    elif mode == 'replace_inode':
+                        tmp_copy = self.root / 'replacement_inode.tmp'
+                        st = payload.stat()
+                        tmp_copy.write_bytes(payload.read_bytes())
+                        _os.utime(tmp_copy, ns=(st.st_atime_ns, st.st_mtime_ns))
+                        _os.replace(tmp_copy, payload)
+                    elif mode == 'move_away':
+                        _os.replace(payload, moved_target)
+                    elif mode == 'progress_bump':
+                        self.files['old'][0].progress = min(0.8, self.files['old'][0].progress + 0.05)
+                    return orig(*args, **kwargs)
+
+                with patch.object(self.p, '_deletion_snapshot', side_effect=mutate):
+                    result = self.reconcile()
+                self.assertEqual(result['status'], 'pending', (mode, result))
+                self.qbc.torrents_delete.assert_not_called()
+                expected_torrents = {'old', 'new', 'done'} if mode == 'hardlink_neighbor' else {'old', 'new'}
+                self.assertEqual(set(self.torrents), expected_torrents)
+                self.assertNotIn('new', self.p._schedule_entries('replacement_takeover_receipts'))
+
+
+class Round3ScheduleAuditTests(OldLargeRotationTests):
+    """三轮终审调度回归：tight 模式 20 GiB 预留、低积压移动慢种保护、跨下载器 _spare_started 隔离。"""
+
+    def test_old_large_reserve_holds_in_tight_and_soft_modes_across_backlogs(self):
+        for high in (True, False):
+            for kind in ('dead', 'paused_slow', 'soft', 'tight', 'brand_new'):
+                with self.subTest(high=high, kind=kind):
+                    self.setUp()
+                    if high:
+                        self.p.BACKLOG_DRAIN_EXIT = -1
+                    self.set_free_gb(95)
+                    a, b = self.olds('a', 'b', tried={'a': 300, 'b': 200})
+                    self.schedule()
+                    self.assertEqual(self.started(), ['a', 'b'])
+                    self.next_round(180)
+                    for task in (a, b):
+                        task.time_active += 180
+                    if kind == 'brand_new':
+                        d = self.fresh_new('d', 9, num_seeds=50, num_complete=50)
+                    else:
+                        seeds = 0 if kind == 'dead' else 2
+                        d = self.old('d', left=9, resident={'soft': 45, 'tight': 100}.get(kind, 4),
+                                     ema=0, num_seeds=seeds, num_complete=seeds,
+                                     added_on=self.clock.time() - 500 * HOUR)
+                        self.owned(d)
+                    self.downloader.start_torrents.reset_mock()
+                    self.schedule()
+                    if kind == 'brand_new':
+                        self.assertEqual(self.started(), ['d'])
+                        self.assertEqual(d.state, 'downloading')
+                    else:
+                        self.assertEqual(self.started(), [])
+                        self.assertEqual(d.state, 'stoppedDL')
+
+    def test_low_backlog_soft_recovery_keeps_moving_slow_over_idle_sunk_slow(self):
+        for high in (True, False):
+            with self.subTest(high=high):
+                self.setUp()
+                if high:
+                    self.p.BACKLOG_DRAIN_EXIT = -1
+                self.set_free_gb(90)
+                a = self.old('moving', left=34, resident=4, ema=.3, state='downloading', dlspeed=int(.3 * MIB))
+                b = self.old('still', left=9, resident=45, ema=0, num_seeds=2, num_complete=2)
+                self.owned(b)
+                self.schedule()
+                self.assertEqual(a.state, 'downloading')
+                self.assertEqual(b.state, 'stoppedDL')
+
+    def test_prune_other_downloader_preserves_spare_started_for_active_downloader(self):
+        self.p.BACKLOG_DRAIN_EXIT = -1
+        task = self.partial('still', 4 * GIB, 22 * GIB, state='downloading', time_active=3600,
+                            dlspeed=0, num_seeds=2, added_on=self.clock.time() - 36 * HOUR)
+        self.mark_slow(task, 0)
+        for key in list(self.p._schedule_tables):
+            self.p._save_schedule_entries(key)
+        self.fresh_new('new', 32, num_seeds=50, num_complete=50)
+        self.p._spare_started = {'still'}
+        self.p._spare_started_sessions = {('qb', 'still'): task.added_on, ('qb2', 'still'): 100}
+        self.p._current_downloader = 'qb2'
+        self.p._prune_downloader_state('qb2', [])
+        self.p._current_downloader = 'qb'
+        self.assertIn('still', self.p._spare_started)
+        self.assertIn(('qb', 'still'), self.p._spare_started_sessions)
+        middle = self.partial('middle', 10 * GIB, 5 * GIB)
+        self.owned(middle)
+        now = self.clock.time()
+        self.p.data['threshold_switch'] = {
+            'middle': dict(action='pause', ts=now - 100),
+            'still': dict(action='resume', ts=now - 600),
+        }
+        self.budget(40)
+        self.schedule()
+        self.assertEqual(task.state, 'stoppedDL')
+        self.assertEqual(self.torrents['new'].state, 'downloading')
