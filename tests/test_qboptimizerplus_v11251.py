@@ -319,7 +319,7 @@ class SlowFreshTests(RoundCase):
 
 
 class SunkInventoryTests(RoundCase):
-    """“半成品太多”只算真会恢复的：库里已有、等着删的不算。"""
+    """“半成品太多”只算真会恢复的：仅已确认且真正满足自动清理条件的在库重复任务不计入。"""
 
     def test_library_copies_are_left_out_and_unknown_ones_still_count(self):
         for key, name in (('dup', 'Knot.2021.2160p'), ('plain', 'Other.2021.2160p')):
@@ -328,13 +328,59 @@ class SunkInventoryTests(RoundCase):
         self.owned(*self.torrents.values())
         count = lambda: self.p._owned_paused_sunk_inventory(self.snapshot())[:2]
         self.assertEqual(count(), (60 * GIB, 60 * GIB))
+
+        # 满足自动清理全部前置条件且文件清单 READY 无手动挑文件时排除。
+        self.p._enable_library_dup_guard = True
+        self.p._enable_library_dup_auto_delete = True
+        self.p._enable_library_dup_partial_clean = True
+        self.p._content_auto = {'dup'}
+        self.p._library_dup_confirmed = {'dup'}
         self.p._library_dup_hashes = {'dup'}
+        self.p._files_cache['dup'] = ('READY', [self.file('Knot.2021.2160p.mkv', index=0, size=35 * GIB, progress=0.85)])
+        self.p.save_data('library_dup_state', {
+            'qb': {'dup': {'added_on': self.torrents['dup'].added_on, 'first_seen': self.clock.time() - 60}}
+        })
         self.assertEqual(count(), (30 * GIB, 30 * GIB))
-        self.p._library_dup_hashes = set()
-        self.p._content_dup_unknown = {'dup'}
-        self.assertEqual(count(), (60 * GIB, 60 * GIB))
-        # 不在暂停名单里的库里已有任务也一样。
-        self.p._library_dup_hashes = {'dup'}
+
+        # 清理开关关闭、同时处于 unknown、带 keep 标签、护栏阻断、缺失宽限期、文件清单冷缓存或手动挑文件时，必须继续计入。
+        for label, setup in (
+            ('partial_clean_off', lambda: setattr(self.p, '_enable_library_dup_partial_clean', False)),
+            ('auto_delete_off', lambda: setattr(self.p, '_enable_library_dup_auto_delete', False)),
+            ('content_unknown', lambda: setattr(self.p, '_content_dup_unknown', {'dup'})),
+            ('unconfirmed_only', lambda: setattr(self.p, '_library_dup_confirmed', set())),
+            ('keep_excluded', lambda: setattr(self.torrents['dup'], 'tags', 'MoviePilot,keep')),
+            ('guard_blocked', lambda: self.p._schedule_entries('file_upload_guard').__setitem__(
+                'dup', {'added_on': self.torrents['dup'].added_on, 'guard_paused': True})),
+            ('no_dup_state', lambda: self.p.save_data('library_dup_state', {'qb': {}})),
+            ('cold_files_cache', lambda: self.p._files_cache.pop('dup', None)),
+            ('error_files_cache', lambda: self.p._files_cache.__setitem__('dup', ('ERROR', []))),
+            ('manual_unselected', lambda: setattr(self.p._files_cache['dup'][1][0], 'priority', 0)),
+        ):
+            with self.subTest(label=label):
+                self.p._enable_library_dup_auto_delete = True
+                self.p._enable_library_dup_partial_clean = True
+                self.p._content_dup_unknown = set()
+                self.p._library_dup_confirmed = {'dup'}
+                self.torrents['dup'].tags = 'MoviePilot'
+                self.p._files_cache['dup'] = ('READY', [self.file('Knot.2021.2160p.mkv', index=0, size=35 * GIB, progress=0.85)])
+                self.p._schedule_entries('file_upload_guard').clear()
+                self.p.save_data('library_dup_state', {
+                    'qb': {'dup': {'added_on': self.torrents['dup'].added_on, 'first_seen': self.clock.time() - 60}}
+                })
+                setup()
+                self.assertEqual(count(), (60 * GIB, 60 * GIB))
+
+        # 不在暂停名单里的已确认可清理在库重复任务也一样排除。
+        self.p._enable_library_dup_auto_delete = True
+        self.p._enable_library_dup_partial_clean = True
+        self.p._content_dup_unknown = set()
+        self.p._library_dup_confirmed = {'dup'}
+        self.torrents['dup'].tags = 'MoviePilot'
+        self.p._files_cache['dup'] = ('READY', [self.file('Knot.2021.2160p.mkv', index=0, size=35 * GIB, progress=0.85)])
+        self.p._schedule_entries('file_upload_guard').clear()
+        self.p.save_data('library_dup_state', {
+            'qb': {'dup': {'added_on': self.torrents['dup'].added_on, 'first_seen': self.clock.time() - 60}}
+        })
         self.p._save_threshold_paused({'plain'}, self.snapshot())
         self.assertEqual(count(), (30 * GIB, 30 * GIB))
 
@@ -549,3 +595,213 @@ class ReadoptTests(RoundCase):
                 self.assertNotIn('released', self.entry_)
         readopt()
         self.assertTrue(self.managed())
+
+
+class Round1AuditRegressionTests(RoundCase):
+    """Codex 首轮审计 4 项回归：E00 键与跨下载器校验、负缓存不短路、过期 EMA 不保慢新种。"""
+
+    def test_ep0_special_key_validates_in_media_identity_and_cross_downloader_snapshot(self):
+        e00 = ('tv', 42, '1080p', 'SDR', 'show s24e00 christmas special 2026', 24, 0)
+        self.assertTrue(self.p._valid_version_key(e00))
+        self.assertIsNotNone(self.p._media_identity_digest({e00}))
+        # 空标题、不含 E00 标记或仍残留技术标签的 episode=0 键均必须拒绝。
+        self.assertFalse(self.p._valid_version_key(('tv', 42, '1080p', 'SDR', '', 24, 0)))
+        self.assertFalse(self.p._valid_version_key(('tv', 42, '1080p', 'SDR', 'plain title', 24, 0)))
+        self.assertFalse(self.p._valid_version_key(('tv', 42, '1080p', 'SDR', 'show s24e00 1080p web dl', 24, 0)))
+        self.p._local_content_owners.clear()
+        self.p._local_content_owners[e00] = {'a'}
+        self.p._local_season_owners.clear()
+        self.p._local_content_keys = set(self.p._local_content_owners)
+        self.p._local_unexpanded_seasons = set()
+        self.p._current_downloader = 'qb'
+        self.p._publish_local_content()
+        row = self.p.data['content_dup_active_keys']['qb']
+        self.assertTrue(self.p._valid_content_rows(row['keys'], row['unexpanded_seasons']))
+        self.p._downloaders = {'qb', 'other'}
+        self.p._current_downloader = 'other'
+        keys, _ = self.p._other_content_keys(deadline=self.clock.now + 5)
+        self.assertFalse(self.p._cross_downloader_unknown)
+        self.assertIn(e00, keys)
+
+    def test_pack_file_in_library_does_not_shortcircuit_on_stale_negative_cache(self):
+        torrent = self.auto('pack', 'Show.S01.1080p.WEB-DL', kind='电视剧')
+        calls = []
+
+        def probe(*args, **kwargs):
+            calls.append(kwargs.get('fresh'))
+            return [False, True][len(calls) - 1]
+
+        with patch.object(self.p, '_content_key_in_library', side_effect=probe):
+            ok = self.p._pack_file_in_library(
+                torrent, {('tv', 42, '1080p', 'SDR', '', 1, 1)}, self.clock.now + 5)
+        self.assertTrue(ok)
+        self.assertEqual(calls, [False, True])
+
+    def test_stale_ema_does_not_keep_motionless_fresh_slow_running(self):
+        for ema_val, age_sec in ((0.2, 6 * 24 * 3600), (0.4, 1801), (1.0, 6 * 24 * 3600)):
+            with self.subTest(ema_val=ema_val, age_sec=age_sec):
+                self.setUp()
+                self.budget(80)
+                task = self.partial('slow', 2 * GIB, 8 * GIB, state='downloading',
+                                    dlspeed=0, time_active=1000, added_on=self.clock.time() - 7 * 24 * 3600)
+                now = self.clock.time()
+                self.p._schedule_entries('fresh_slow_state')['slow'] = dict(
+                    added_on=task.added_on, until=now + 7200, count=1)
+                self.p._schedule_entries('speed_ema_meta')['slow'] = dict(
+                    added_on=task.added_on, ts=now - age_sec, active_ema=ema_val, ema=ema_val)
+                self.schedule()
+                self.assertEqual(task.state, 'stoppedDL')
+
+    def test_ep0_same_second_overwrite_does_not_match_old_special_or_delete(self):
+        dest_name = 'Show (2004) - S24E00 - 1080p.mkv'
+        name = 'Show.S24E00.Christmas.Special.1080p.WEB-DL-ALT'
+        cases = (
+            # 同 TMDB 同秒覆盖、跨 TMDB 同秒覆盖、缺失 TMDB 同秒覆盖、跨 TMDB 同标题覆盖、跨 TMDB 电影覆盖、同序跨 TMDB 冲突、无时间戳覆盖
+            ('same_tmdb_partial', 0.25, dict(id=2, tmdbid=42, type='电视剧', seasons='S24', episodes='E00',
+                                             src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')),
+            ('cross_tmdb_empty', 0.0, dict(id=2, tmdbid=43, type='电视剧', seasons='S24', episodes='E00',
+                                           src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')),
+            ('cross_tmdb_partial', 0.25, dict(id=2, tmdbid=43, type='电视剧', seasons='S24', episodes='E00',
+                                              src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')),
+            ('missing_tmdb_empty', 0.0, dict(id=2, tmdbid=None, type='电视剧', seasons='S24', episodes='E00',
+                                             src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')),
+            ('missing_tmdb_partial', 0.25, dict(id=2, tmdbid=None, type='电视剧', seasons='S24', episodes='E00',
+                                                src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')),
+            ('cross_tmdb_same_title', 0.25, dict(id=2, tmdbid=43, type='电视剧', seasons='S24', episodes='E00',
+                                                 src='/dl/Show.S24E00.Christmas.Special.1080p.WEB-DL-GRP.mkv')),
+            ('cross_tmdb_movie', 0.25, dict(id=2, tmdbid=43, type='电影', seasons='', episodes='',
+                                            src='/dl/Other.Movie.2026.1080p.WEB-DL-GRP.mkv')),
+            ('tied_order_missing_tmdb', 0.25, dict(id=1, tmdbid=None, type='电视剧', seasons='S24', episodes='E00',
+                                                   src='/dl/Show.S24E00.Christmas.Special.1080p.WEB-DL-GRP.mkv')),
+            ('invalid_ts_missing_tmdb', 0.25, dict(id=2, tmdbid=None, date='', ts=None, type='电视剧', seasons='S24',
+                                                   episodes='E00', src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')),
+        )
+        for label, progress, overwrite_kw in cases:
+            with self.subTest(label=label):
+                self.setUp()
+                self.p._enable_unkeyed_file_rescue = True
+                self.p._enable_library_dup_auto_delete = True
+                self.p._enable_library_dup_partial_clean = True
+                self.p._dedupe_tv_by_resolution = True
+                self.library_file(dest_name, id=1, type='电视剧', seasons='S24', episodes='E00',
+                                  src='/dl/Show.S24E00.Christmas.Special.1080p.WEB-DL-GRP.mkv')
+                self.library_file(dest_name, **overwrite_kw)
+                task = self.auto('a', name=name, kind='电视剧', state='stoppedDL', progress=progress,
+                                 size=2 * GIB, amount_left=int((1 - progress) * 2 * GIB), save_path=str(self.root),
+                                 content_path=str(self.root / (name + '.mkv')),
+                                 files=[self.file(name + '.mkv', size=2 * GIB, progress=progress)])
+                self.records['a'].seasons, self.records['a'].episodes = 'S24', 'E00'
+                if progress > 0:
+                    (self.root / (name + '.mkv')).write_bytes(b'part')
+                self.p.save_data('threshold_paused', {'qb': ['a']})
+                self.p.save_data('threshold_paused_owners', {'qb': {'a': task.added_on}})
+                self.prepare()
+                self.assertNotIn('a', self.p._library_dup_confirmed)
+                self.advance(25 * 3600)
+                self.prepare()
+                self.qbc.torrents_delete.assert_not_called()
+
+    def test_ep0_cross_tmdb_overwrite_after_grace_blocks_predelete_verification(self):
+        """先正常确认入库并满 24h 宽限期，再在临删前被跨 TMDB 或无 TMDB 记录覆盖同目标，空壳与半成品临删均必须拒绝。"""
+        dest_name = 'Show (2004) - S24E00 - 1080p.mkv'
+        name = 'Show.S24E00.Christmas.Special.1080p.WEB-DL-ALT'
+        for label, progress, overwrite_tmdb in (
+            ('cross_tmdb_empty', 0.0, 43),
+            ('cross_tmdb_partial', 0.25, 43),
+            ('missing_tmdb_empty', 0.0, None),
+            ('missing_tmdb_partial', 0.25, None),
+        ):
+            with self.subTest(label=label):
+                self.setUp()
+                self.p._enable_unkeyed_file_rescue = True
+                self.p._enable_library_dup_auto_delete = True
+                self.p._enable_library_dup_partial_clean = True
+                self.p._dedupe_tv_by_resolution = True
+                self.library_file(dest_name, id=1, type='电视剧', seasons='S24', episodes='E00',
+                                  src='/dl/Show.S24E00.Christmas.Special.1080p.WEB-DL-GRP.mkv')
+                task = self.auto('a', name=name, kind='电视剧', state='stoppedDL', progress=progress,
+                                 size=2 * GIB, amount_left=int((1 - progress) * 2 * GIB), save_path=str(self.root),
+                                 content_path=str(self.root / (name + '.mkv')),
+                                 files=[self.file(name + '.mkv', size=2 * GIB, progress=progress)])
+                self.records['a'].seasons, self.records['a'].episodes = 'S24', 'E00'
+                if progress > 0:
+                    (self.root / (name + '.mkv')).write_bytes(b'part')
+                self.p.save_data('threshold_paused', {'qb': ['a']})
+                self.p.save_data('threshold_paused_owners', {'qb': {'a': task.added_on}})
+                # 首轮正常命中并记录宽限期
+                self.assertEqual(self.prepare(), {'a'})
+                self.assertIn('a', self.p._library_dup_confirmed)
+                # 25h 后、临删前同目标被另一 TMDB 或缺 TMDB 记录覆盖（同秒更大 id），保留运行态以直达临删实时查库。
+                self.library_file(dest_name, id=2, tmdbid=overwrite_tmdb, type='电视剧', seasons='S24', episodes='E00',
+                                  ts=self.rows[0].ts,
+                                  src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')
+                self.clock.sleep(25 * 3600)
+                queried = []
+                orig_targets = self.p._content_transfer_targets
+
+                def spy_targets(ids, deadline):
+                    queried.append(set(ids))
+                    return orig_targets(ids, deadline)
+
+                with patch.object(self.p, '_content_transfer_targets', side_effect=spy_targets):
+                    if progress == 0.0:
+                        self.assertFalse(self.p._verify_library_dup_delete(
+                            self.downloader, task, self.clock.monotonic() + 10))
+                    else:
+                        self.assertFalse(self.p._verify_library_dup_partial_delete(
+                            self.downloader, task, self.clock.monotonic() + 10))
+                self.assertEqual(queried, [{42}])
+                self.advance(60)
+                self.prepare()
+                self.qbc.torrents_delete.assert_not_called()
+
+    def test_ep0_incremental_refresh_of_overwriting_tmdb_evicts_old_special(self):
+        """增量刷新另一 TMDB 43 发现其覆盖了 TMDB 42 的同目标特别篇时，必须立刻撤销旧 TMDB 42 的命中。"""
+        self.p._enable_unkeyed_file_rescue = True
+        self.p._enable_library_dup_auto_delete = True
+        self.p._dedupe_tv_by_resolution = True
+        dest_name = 'Show (2004) - S24E00 - 1080p.mkv'
+        name = 'Show.S24E00.Christmas.Special.1080p.WEB-DL-ALT'
+        self.library_file(dest_name, id=1, tmdbid=42, type='电视剧', seasons='S24', episodes='E00',
+                          src='/dl/Show.S24E00.Christmas.Special.1080p.WEB-DL-GRP.mkv')
+        task = self.auto('a', name=name, kind='电视剧', tmdb=42, state='stoppedDL', progress=0.0,
+                         files=[self.file(name + '.mkv', size=2 * GIB, progress=0.0)])
+        self.records['a'].seasons, self.records['a'].episodes = 'S24', 'E00'
+        self.assertEqual(self.prepare(), {'a'})
+        # 下一轮保留缓存仅增量刷新 TMDB 43 的新任务，同时 DB 出现 TMDB 43 同秒覆盖同一目标文件的记录
+        self.library_file(dest_name, id=2, tmdbid=43, type='电视剧', seasons='S24', episodes='E00',
+                          ts=self.rows[0].ts,
+                          src='/dl/Show.S24E00.Easter.Special.1080p.WEB-DL-GRP.mkv')
+        task43 = self.auto('b', name='Other.S01E01.1080p.WEB-DL', kind='电视剧', tmdb=43, state='stoppedDL',
+                           progress=0.0, files=[self.file('Other.S01E01.1080p.WEB-DL.mkv', size=2 * GIB, progress=0.0)])
+        self.records['b'].seasons, self.records['b'].episodes = 'S01', 'E01'
+        self.clock.sleep(60)
+        queried = []
+        orig_targets = self.p._content_transfer_targets
+
+        def spy_targets(ids, deadline):
+            queried.append(set(ids))
+            return orig_targets(ids, deadline)
+
+        with patch.object(self.p, '_content_transfer_targets', side_effect=spy_targets):
+            self.assertNotIn('a', self.prepare(incremental=True))
+        self.assertEqual(queried, [{43}])
+        self.assertNotIn('a', self.p._library_dup_confirmed)
+        self.clock.sleep(25 * 3600)
+        self.prepare(incremental=True)
+        self.qbc.torrents_delete.assert_not_called()
+        self.assertEqual(task43.hash, 'b')
+
+    def test_awaiting_identity_uses_explicit_deadline_when_main_round_deadline_expired(self):
+        task = self.auto('rescued', 'Show.NoRes.2026', kind='电影', state='stoppedDL', progress=0)
+        self.p._enable_library_dup_guard = True
+        self.p._enable_unkeyed_file_rescue = True
+        self.p._content_auto = {'rescued'}
+        self.p._content_selected_keys = {}
+        self.p._content_unexpanded_seasons = {}
+        self.p._content_rescued_specs['rescued'] = ('no_res_movie', (42,))
+        self.p._round_deadline = self.clock.monotonic() - 10.0
+        with patch.object(self.p, '_unkeyed_rescue_start_allowed',
+                          side_effect=lambda t, dl: dl > self.clock.monotonic()):
+            self.assertTrue(self.p._awaiting_identity(task))
+            self.assertFalse(self.p._awaiting_identity(task, deadline=self.clock.monotonic() + 8.0))
