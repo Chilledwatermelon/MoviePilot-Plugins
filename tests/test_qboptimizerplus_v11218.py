@@ -150,9 +150,9 @@ class V11218FreshFastTrackRefinementTests(V11217Case):
         p = self.p
         p._min_disk_space_threshold = 20
         p.data['backlog_drain_state'] = {'qb': False}
-        # 1) 预算极宽裕（free=120G，无竞争、非积压）时，跑满 900s 仍 <0.5MB/s 的新种也必须真正暂停进 2h 冷却
+        # 1) 预算极宽裕（free=120G，无竞争、非积压）时，跑满 900s 几乎不动（<0.1MB/s）的新种也必须真正暂停进 2h 冷却
         sf = self.partial(
-            'sf', 1 * GIB, 9 * GIB, state='downloading', dlspeed=int(0.2 * MIB),
+            'sf', 1 * GIB, 9 * GIB, state='downloading', dlspeed=int(0.05 * MIB),
             time_active=900, added_on=self.clock.time() - 3600)
         self.set_free_gb(120)
         self.schedule()
@@ -169,7 +169,7 @@ class V11218FreshFastTrackRefinementTests(V11217Case):
         self.clock.sleep(7201)
         self.assertTrue(p._fresh_ok(sf))
         sf.state = 'downloading'
-        sf.dlspeed = int(0.1 * MIB)
+        sf.dlspeed = int(0.05 * MIB)
         p.data.setdefault('threshold_switch', {})['sf'] = {'ts': self.clock.time(), 'action': 'resume'}
         self.clock.sleep(300)
         sf.time_active = 1200
@@ -188,7 +188,7 @@ class V11218FreshFastTrackRefinementTests(V11217Case):
 
         # 4) 重试第 2 次跑满 15 分钟仍慢 -> 暂停（count=3 > 2）；冷却结束后永久退出新种资格
         sf.state = 'downloading'
-        sf.dlspeed = int(0.1 * MIB)
+        sf.dlspeed = int(0.05 * MIB)
         p.data['threshold_switch']['sf'] = {'ts': self.clock.time(), 'action': 'resume'}
         self.clock.sleep(901)
         sf.time_active = 2702

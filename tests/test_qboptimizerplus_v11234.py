@@ -726,7 +726,7 @@ class SeasonPackTests(ContentCase):
         self.assertEqual(len(saved['keys']), 3)
         self.assertEqual(len(self.p._local_content_owners), 3)
 
-    def test_partial_range_and_already_started_media_remain_selected(self):
+    def test_range_with_a_missing_episode_stays_selected_while_covered_started_media_is_skipped(self):
         task = self.pack(('01-E02', '03', '04'))
         self.cover()
         self.cover(3)
@@ -734,7 +734,9 @@ class SeasonPackTests(ContentCase):
         self.p._get_torrent_files(self.downloader, 'pack', force_refresh=True)
         self.prepare()
         self.assertTrue(self.allow(task))
-        self.qbc.torrents_file_priority.assert_not_called()
+        # E02 还缺，合集文件留着；E03 库里已有，下过一点也取消勾选。
+        self.assertEqual([f.priority for f in self.files['pack']], [6, 0, 1])
+        self.assertEqual(self.skipped()['1']['progress'], .2)
 
     def test_fully_covered_siblings_reject_without_changing_priorities(self):
         task = self.pack()
