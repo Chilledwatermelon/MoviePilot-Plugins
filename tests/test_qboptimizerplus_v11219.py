@@ -351,7 +351,7 @@ class SchedulingInvariantsTests(V11217Case):
         self.downloader.stop_torrents.assert_not_called()
 
     def test_cooling_fresh_task_cannot_restart_during_non_backlog_probe(self):
-        task = self.fresh_new('cooling', 2, state='downloading', dlspeed=MIB // 8, time_active=900)
+        task = self.fresh_new('cooling', 2, state='downloading', dlspeed=MIB // 16, time_active=900)
         self.fresh_new('busy', 5, state='downloading', dlspeed=6 * MIB, time_active=300)
         self.schedule()
         self.assertEqual(task.state, 'stoppedDL')

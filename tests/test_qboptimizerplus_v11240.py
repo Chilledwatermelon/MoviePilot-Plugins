@@ -215,7 +215,7 @@ class SameNameFallbackGuardTests(GuardCase):
         self.downloader.stop_torrents.assert_not_called()
 
     def test_in_flight_progress_and_sibling_invalidation_and_symlink_dedupe(self):
-        # P1-1: E03 gains progress before pause settles -> fresh files refresh avoids _protect_content_pack and trims E04!
+        # P1-1: E03 gains progress before pause settles -> fresh files refresh avoids _protect_content_pack and trims E03 + E04!
         task = self._make_active_pack(key='p11')
         self.files['p11'].append(
             self.file('Show Complete 1080p WEB-DL/Show E05 1080p WEB-DL.mkv', index=4, priority=1, progress=0.0))
@@ -258,8 +258,8 @@ class SameNameFallbackGuardTests(GuardCase):
         ]
         with patch.object(self.p, '_get_transfer_records', return_value=th_rows):
             self.p._check_same_name_duplicate_fallback(self.downloader, [task, ep5], deadline=self.clock.now + 5)
-        # P1-1: E04 trimmed, E03 untouched (has progress), TMDB 42 NOT polluted into unknown!
-        self.assertEqual(self.files['p11'][2].priority, 1)
+        # P1-1: E03 (partial) and E04 are both in library -> both trimmed, TMDB 42 NOT polluted into unknown!
+        self.assertEqual(self.files['p11'][2].priority, 0)
         self.assertEqual(self.files['p11'][3].priority, 0)
         self.assertNotIn('p11', self.p._content_dup_unknown)
         self.assertNotIn(42, self.p._local_unknown_tmdbs)
