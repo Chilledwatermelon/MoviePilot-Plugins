@@ -13,9 +13,8 @@ class ReleaseTests(ContentCase):
     def test_version_matches_manifest(self):
         package = json.loads((Path(__file__).resolve().parents[1] / 'package.v2.json').read_text(encoding='utf-8'))
         plugin = package['QbOptimizerPlus']
-        self.assertEqual(self.p.plugin_version, '1.12.49')
-        self.assertEqual(plugin['version'], '1.12.49')
-        self.assertEqual(next(iter(plugin['history'])), 'v1.12.49')
+        self.assertEqual(self.p.plugin_version, plugin['version'])
+        self.assertIn('v1.12.49', plugin['history'])
 
 
 class FinishedNeighborTests(ContentCase):

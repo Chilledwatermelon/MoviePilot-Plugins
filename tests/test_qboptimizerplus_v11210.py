@@ -746,6 +746,8 @@ class ResumePathTests(SchedulingReplay):
         index = self.owners()
         third = self.new('third', content_path=str(self.root / 'Show' / 'Season' / 'EP'),
                          files=[self.file('Show/Season/EP')])
+        # 不是 MP 加的任务，插件不替它核实同目录的占用。
+        third.tags = ''
         for path in (self.root, self.folder, self.folder / 'Season' / 'EP'):
             self.assertEqual(index.conflict_owners([str(path)], 'third'), {'main', 'other'})
         self.assertFalse(self.plugin._start_guarded(self.downloader, third, occupied=index, disk_available=GIB))
@@ -874,7 +876,9 @@ class ResumePathTests(SchedulingReplay):
             self.new(name + '-dup', content_path=str(folder), files=[self.file(name + '/E02.mkv')])
             managed.add(name)
         self.plugin._save_threshold_paused(managed, self.snapshot())
-        self.schedule()
+        # 首次接管窗口会先读同目录新种的清单，这里不让它读，恢复才要自己读。
+        with patch.object(self.plugin, '_new_path_blocked', return_value=True):
+            self.schedule()
         self.assertEqual(self.plugin._resume_owner_reads, 4)
         self.assertEqual(self.downloader.start_torrents.call_args_list, [call(ids=['main']), call(ids=['Show2'])])
         self.assertEqual(self.plugin.data['threshold_paused'], ['Show3'])

@@ -393,13 +393,15 @@ class OldLargeTests(TrialCase):
         self.p._fair_round = self.p.SLOW_FAIR_INTERVAL
         items = [('a', 12 * GIB, 4), ('b', 12 * GIB, 3), *extra]
         slow = {'a', 'b'}
-        defaults = dict(items=items, budget=80 * GIB, forced=set(), slow=slow, blocked=blocked,
+        # 40G 只够放一个：第二个放进去后，给新种留的空位就不足 20G。
+        defaults = dict(items=items, budget=40 * GIB, forced=set(), slow=slow, blocked=blocked,
                         wait_credit={'a': dict(credit=6), 'b': dict(credit=2)}, switch_ts=switches or {},
                         probe_candidates=[], new_hashes=set(), waiting_slow=slow, sunk=slow, active_slow=slow,
                         slow_probe_old=slow, start_paths={h: ['/' + h] for h, _, _ in items})
         return self.p._drain_select(**(defaults | options))['chosen']
 
     def test_non_backlog_one_old_only_and_credit_capped_or_frozen(self):
+        self.budget(40)
         a, b = self.old('a'), self.old('b')
         small = self.old('small', left=10)
         self.owned(a, b, small)

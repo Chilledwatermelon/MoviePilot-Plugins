@@ -534,7 +534,7 @@ class LibraryFolderFallbackTests(LibraryFolderCase):
         for effect, part, expected in (('SDR', '1', True), ('HDR', '1', False), ('SDR', '2', False), ('SDR', '', False)):
             with self.subTest(effect=effect, part=part):
                 self.assertIs(self.hit(task, {('movie', 43, '2160p', effect, part)}), expected)
-        self.assertIs(self.hit(task, {('movie', 43, '720p', 'SDR', '')}), False)
+        self.assertIs(self.hit(task, {('movie', 43, '480p', 'SDR', '')}), False)
 
     def test_own_imports_never_count_as_already_in_library(self):
         task = self.pack(progress=.6, state='stoppedDL')
