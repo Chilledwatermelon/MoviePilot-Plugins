@@ -132,7 +132,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.49"
+    plugin_version = "1.12.50"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -143,6 +143,8 @@ class QbOptimizerPlus(_PluginBase):
     SAME_NAME_DUP_FALLBACK_MIN_FILES = 2
     REPLACEMENT_BLOCKED_RECHECK_SECONDS = 6 * 3600
     _MOVIE_EFFECT_RANK = {'DV': 2, 'HDR': 1, 'SDR': 0}
+    # 片库里已有这些更高清的版本时，720p 按“库里已有”处理。4K 与 1080p 各留一份，互不拦截。
+    _LIBRARY_HIGHER_RES = {res: ('1080p', '1080i', '2160p', '2160i', '4320p', '4320i') for res in ('720p', '720i')}
     UNKEYED_RECENT_EP_DAYS = 60
     UNKEYED_NO_EP_NOTIFY_SECONDS = 24 * 3600
     LIBRARY_DIR_INDEX_TTL = 600.0
@@ -338,7 +340,11 @@ class QbOptimizerPlus(_PluginBase):
     SLOW_TRIAL_OPEN_KEYS = ('resumed_at', 'resume_seq', 'resume_active', 'resume_bytes',
                             'valid_samples', 'max_delta', 'first_sample_ts', 'last_sample_ts',
                             'last_speed_mbps', 'had_progress')
-    SLOW_OLD_LARGE_MAX_PER_RUN = 1
+    # 老大包同时最多试几个。有速度的不占名额，没结论的最多占这么久。
+    SLOW_OLD_LARGE_MAX_TRIALS = 3
+    SLOW_OLD_LARGE_TRIAL_SECONDS = 900
+    # 从第二个起，放进去后还要给新种留出这么多空位。
+    SLOW_OLD_LARGE_SPARE_BYTES = 20 * 1024 ** 3
     PAUSED_EMA_HALF_LIFE = 7200
     LARGE_TASK_BYTES = 10 * 1024 ** 3
     LOW_THROUGHPUT_MBPS = 0.2
@@ -533,6 +539,13 @@ class QbOptimizerPlus(_PluginBase):
         self._content_last_parse_elapsed = {}
         self._quick_untagged_cursor = {}
         self._content_solo_ran = False
+        self._old_large_failed = {}
+        self._old_large_failed_meta = {}
+        self._old_large_trying = 0
+        # 捡空位启动的慢种和死种，新种要位置时随时让出。
+        self._spare_started = set()
+        self._spare_started_sessions = {}
+        self._shared_owner_files_cache = {}
 
     def _reset_run_state(self):
         if self._cleanup_deadline == math.inf:
@@ -571,6 +584,9 @@ class QbOptimizerPlus(_PluginBase):
         self._diagnosed = set()
         self._occupied_cache = {}
         self._resume_owner_reads = 0
+        self._window_owner_reads = 0
+        self._window_reserved_owners = {}
+        self._shared_owner_warmup_reads = 0
         self._resume_reserved_reads = 0
         self._last_resume_clear_quota_limited = False
         self._content_solo_ran = False
@@ -3182,7 +3198,7 @@ class QbOptimizerPlus(_PluginBase):
         'replacement_dispatch_ts', 'wait_credit_meta', 'threshold_pause_pending',
         'zombie_library_waiting', 'zombie_zero_sources', 'replacement_origins',
         'meta_admitted', 'meta_escaped_reclaim', 'sunk_resident_cache', 'fresh_slow_state', 'zombie_stall_state',
-        'same_name_dup_paused',
+        'same_name_dup_paused', 'replacement_takeover_receipts',
     )
 
     def _prune_downloader_state(self, downloader_name, torrents):
@@ -3207,13 +3223,37 @@ class QbOptimizerPlus(_PluginBase):
         paused = {t.hash for t in torrents if self._unfinished_pause(t)
                   or (t.state.lower() in ('stoppeddl', 'pauseddl') and not self._valid_torrent_progress(t))}
         now = time.time()
+        if self._old_large_failed:
+            for stale_h in list(self._old_large_failed):
+                meta = self._old_large_failed_meta.get(stale_h)
+                if meta is not None and meta[0] == downloader_name and (
+                        stale_h not in added or added[stale_h] != meta[1]):
+                    self._old_large_failed.pop(stale_h, None)
+                    self._old_large_failed_meta.pop(stale_h, None)
+        if self._shared_owner_files_cache:
+            for cache_key in list(self._shared_owner_files_cache):
+                if cache_key[0] == downloader_name and (cache_key[1] not in added or added[cache_key[1]] != cache_key[2]):
+                    self._shared_owner_files_cache.pop(cache_key, None)
+        if self._spare_started_sessions:
+            for sess_key in list(self._spare_started_sessions):
+                if sess_key[0] == downloader_name and (
+                        sess_key[1] not in added or added[sess_key[1]] != self._spare_started_sessions[sess_key]):
+                    self._spare_started_sessions.pop(sess_key, None)
+                    if not any(k[1] == sess_key[1] for k in self._spare_started_sessions):
+                        self._spare_started.discard(sess_key[1])
+        paused_by_hash = {t.hash: t for t in torrents}
         for key in self.SESSION_TABLES:
             data = self.get_data(key) or {}
             entries = data.get(downloader_name, {})
             kept = {}
             for h, value in entries.items():
-                if h not in current:
+                if h not in current or not isinstance(value, Mapping):
                     continue
+                if key == 'replacement_takeover_receipts':
+                    task_obj = paused_by_hash.get(h)
+                    if (task_obj is None or value.get('added_on') != added.get(h)
+                            or self._in_flight_partial(task_obj) or self._is_progress_complete(task_obj)):
+                        continue
                 if h in added and value.get('added_on', added[h]) != added[h]:
                     if key == 'replacement_resume_hold':
                         kept[h] = dict(added_on=added[h], released_miss_ts=value.get('miss_ts'))
@@ -4828,7 +4868,8 @@ class QbOptimizerPlus(_PluginBase):
         """跳过的文件带一点碎片，是因为首尾分块和相邻文件共用。
         相邻文件还勾选着，或已经下完（随后被取消勾选），都能解释这点进度。"""
         return {f.index for f in files
-                if f.priority or f.size > 0 and self._valid_file_evidence(f) and f.progress >= 1}
+                if getattr(f, 'identity_known', True) is True
+                and (f.priority or f.size > 0 and self._valid_file_evidence(f) and f.progress >= 1)}
 
     def _zombie_files_eligible(self, files, local=None) -> bool:
         if not files or not all(self._valid_file_evidence(f) for f in files):
@@ -5980,7 +6021,8 @@ class QbOptimizerPlus(_PluginBase):
             return blocked('spool_shortfall')
         return True
 
-    def _zombie_new_startable_preflight(self, downloader_obj, old, new, new_files, snapshot, entry, deadline):
+    def _zombie_new_startable_preflight(self, downloader_obj, old, new, new_files, snapshot, entry, deadline, *,
+                                        takeover=False, old_files=None, old_present=None):
         self._last_zombie_preflight_reason = None
 
         def fail(reason):
@@ -6027,17 +6069,76 @@ class QbOptimizerPlus(_PluginBase):
             return fail('ownership')
         if occupied is None:
             return fail('occupied')
-        if occupied.conflicts(old_paths):
-            return fail('conflict_old')
-        if occupied.conflicts(paths, exclude_hash=session[0]):
-            return fail('conflict_new')
+        takeover_peers = {}
+        if takeover:
+            try:
+                new_present, _ = self._local_files(new, new_files, strict=True)
+            except Exception:
+                return fail('conflict_new')
+            if new_present:
+                old_present_pairs = {
+                    (self._alias(f.name), int(f.size))
+                    for f in (old_files or ()) if old_present is not None and f.index in old_present
+                }
+                new_present_pairs = {
+                    (self._alias(f.name), int(f.size))
+                    for f in new_files if f.index in new_present
+                }
+                if not old_present_pairs or not new_present_pairs <= old_present_pairs:
+                    return fail('conflict_new')
+            conflicts = occupied.conflict_owners(paths, session[0]) | occupied.conflict_owners(old_paths, session[0])
+            if None in conflicts:
+                return fail('conflict_new')
+            if conflicts:
+                try:
+                    new_index = _PathIndex(self._exclusive_file_paths(new, new_files))
+                    old_index = _PathIndex(self._exclusive_file_paths(old, old_files)) if old_files else None
+                except Exception:
+                    return fail('conflict_new')
+                snap_by_lower = {t.hash.lower(): t for t in snapshot}
+                busy = (self._pending_hashes() | self._protected_hashes | self._recovering_hashes | self._metadata_hashes
+                        | self._removed_hashes | self._external_gone_hashes | self._rechecked_this_run)
+                for ch in sorted(conflicts):
+                    peer = snap_by_lower.get(ch.lower())
+                    if (peer is None or not self._path_owner_idle(peer) or self._get_exclude_reason(peer)
+                            or peer.hash in busy or peer.hash.lower() in busy
+                            or peer.hash in self._rebuild_slots or peer.hash in self._handled_this_run
+                            or peer.hash in self._moved_shells or peer.hash in (self.get_data('partfile_pending') or {})
+                            or self._progress_unfinished(peer) and (
+                                getattr(peer, 'dlspeed', 0) or getattr(peer, 'upspeed', 0)
+                                or self._probe_owned(peer)
+                                or self._schedule_entries('probe_pause_pending').get(peer.hash, {}).get('added_on') == peer.added_on
+                                or self._upload_guard_engaged(self._read_upload_guards().get(peer.hash, {}), peer.added_on))):
+                        return fail('conflict_new')
+                    if time.monotonic() >= deadline:
+                        return fail('deadline')
+                    pstatus, pfiles = self._get_torrent_files_state(downloader_obj, peer.hash, bypass_gone=True, read_only=True)
+                    if pstatus != 'READY' or not pfiles or any(not self._valid_file_evidence(f) for f in pfiles):
+                        return fail('conflict_new')
+                    try:
+                        peer_paths = self._exclusive_file_paths(peer, pfiles)
+                    except Exception:
+                        return fail('conflict_new')
+                    if new_index.conflicts(peer_paths) or (old_index is not None and old_index.conflicts(peer_paths)):
+                        return fail('conflict_new')
+                    takeover_peers[peer.hash.lower()] = (
+                        peer.added_on, peer.name, self._session_paths(peer), self._progress_unfinished(peer),
+                        peer.state, self._file_identity(pfiles),
+                    )
+        else:
+            if occupied.conflicts(old_paths):
+                return fail('conflict_old')
+            if occupied.conflicts(paths, exclude_hash=session[0]):
+                return fail('conflict_new')
         if not self._zombie_new_budget(downloader_obj, old, new, snapshot, actual_remaining, deadline):
             return fail('budget')
         return dict(hash=new.hash, added_on=new.added_on, name=new.name, state=new.state, paths=self._session_paths(new),
                     size=new.size, tags=getattr(new, 'tags', ''), mp_proof=proof, history_stamp=stamp,
-                    file_identity=self._file_identity(new_files), new_paths=paths, actual_remaining=actual_remaining,
+                    file_identity=self._file_identity(new_files), new_paths=paths, old_paths=old_paths,
+                    actual_remaining=actual_remaining,
                     file_progress={f.index: f.progress for f in new_files},
-                    selected_indexes={f.index for f in new_files if f.priority != 0})
+                    selected_indexes={f.index for f in new_files if f.priority != 0},
+                    takeover_peers=takeover_peers)
 
     def _zombie_final_invariant_check(self, old, snapshot, final, verified_neighbor_meta, new_preflight=None):
         """只读内存。返回需重验的活跃任务集合，None 表示本次必须撤销。"""
@@ -6547,11 +6648,25 @@ class QbOptimizerPlus(_PluginBase):
             return abort('zombie_disabled')
         if time.monotonic() >= deadline:
             return abort('deadline')
+        takeover = False
+        verified_zombie = None
+        takeover_preflight = None
+        takeover_old_present = set()
         if zombie_mode:
             if zombie_replacement:
                 zombie_baseline = replacement.get('zombie_baseline')
-            return self._delete_zombie(downloader_obj, copy(torrent), zombie_baseline, drop_evidence, replacement,
-                                       deadline, abort, zombie_library)
+                takeover = self._replacement_takes_over(downloader_obj, torrent, replacement)
+            if not takeover:
+                return self._delete_zombie(downloader_obj, copy(torrent), zombie_baseline, drop_evidence, replacement,
+                                           deadline, abort, zombie_library)
+            # 新旧写的是同一份文件，不能删文件。确认旧种仍停滞后按普通换种收尾：只移除旧种记录，文件留给新种接着用。
+            self._last_zombie_abort_reason = None
+            try:
+                verified_zombie = self._zombie_verify_old(
+                    downloader_obj, torrent, zombie_baseline, drop_evidence, replacement, deadline)
+            except Exception as error:
+                reason = str(error)
+                return abort(reason if isinstance(error, ValueError) and reason.startswith('zombie_') else 'exception')
         if verified_drop:
             evidence = drop_evidence if drop_evidence is not None else self._get_replacement_miss(torrent.hash)
             if not self._verified_empty_search(torrent, evidence, max_age=self.REPLACEMENT_RETRY_SECONDS):
@@ -6595,6 +6710,8 @@ class QbOptimizerPlus(_PluginBase):
                     or self._field(current, 'save_path') != torrent.save_path
                     or self._field(current, 'name') != torrent.name or self._get_exclude_reason(current)):
                 return abort('session_changed')
+            if takeover and not self._zombie_drop_still_safe_memory(current, verified_zombie['baseline']):
+                return abort('zombie_session_changed')
             if record_only and duplicate_of and self._add_stopped_candidate(torrent):
                 if (replacement or require_unstarted_moved
                         or not self._verify_unstarted_delete(downloader_obj, snapshot, torrent, current, duplicate_of)):
@@ -6690,12 +6807,22 @@ class QbOptimizerPlus(_PluginBase):
                 if not self._replacement_ready_detail(downloader_obj, current, new, new_files, replacement,
                                                       deadline=deadline)[0]:
                     return abort('replacement_not_ready')
+                if takeover:
+                    takeover_old_present, _ = self._local_files(current, files, strict=True)
+                    if not self._replacement_takes_over_files(
+                            current, files, new, new_files, old_present=takeover_old_present):
+                        return abort('zombie_takeover_changed')
+                    takeover_preflight = self._zombie_new_startable_preflight(
+                        downloader_obj, current, new, new_files, snapshot, replacement, deadline,
+                        takeover=True, old_files=files, old_present=takeover_old_present)
+                    if not takeover_preflight:
+                        return abort('zombie_new_blocked')
                 verified_files[new.hash] = new_files
-            delete_files = (not record_only and snapshot is not None
+            delete_files = (not record_only and not takeover and snapshot is not None
                             and self._can_delete_files(downloader_obj, current, snapshot, files, verified_files,
                                                        deadline=deadline))
             # 先复查重叠任务的文件归属。此处到最终快照之间仍可能有任务加入。
-            if (guarded or partial_dup_guarded) and (replacement or delete_files):
+            if (guarded or partial_dup_guarded) and (replacement and not takeover or delete_files):
                 if time.monotonic() >= deadline:
                     return abort('deadline')
                 final_snap = self._deletion_snapshot(downloader_obj.qbc)
@@ -6721,7 +6848,7 @@ class QbOptimizerPlus(_PluginBase):
                     logger.warning(f'{prefix}旧种载荷未被接管，推迟删除 {torrent_hash}')
                     return abort('orphan_risk')
             if guarded:
-                # 所有文件和历史查询必须在最后一次会话快照之前完成。
+                # 普通删种的文件与历史查询在最终会话快照前完成；换种接手分支在最终快照后额外复核邻居与本地载荷签名。
                 from app.db.downloadhistory_oper import DownloadHistoryOper
                 targets = [(current, old_file_id)]
                 if replacement:
@@ -6752,6 +6879,101 @@ class QbOptimizerPlus(_PluginBase):
                     final_old = copy(self._session(downloader_obj.qbc, torrent_hash))
                 if not self._same_deletion_session(current, final_old):
                     return abort('final_session_changed')
+                if takeover:
+                    if not self._zombie_drop_still_safe_memory(final_old, verified_zombie['baseline']):
+                        return abort('zombie_final_session')
+                    final_new = sessions.get(new_hash.lower())
+                    if (final_new is None
+                            or any(takeover_preflight[k] != getattr(final_new, k, '')
+                                   for k in ('added_on', 'name', 'state', 'size', 'tags'))
+                            or takeover_preflight['paths'] != self._session_paths(final_new)
+                            or self._get_exclude_reason(final_new)
+                            or takeover_preflight['mp_proof'] == 'tag' and not self._mp_tagged(final_new)
+                            or takeover_preflight['mp_proof'] in ('tag', 'history') and not self._add_stopped_candidate(final_new)
+                            or takeover_preflight['mp_proof'] == 'threshold' and not self._enable_download_threshold
+                            or not self._valid_counter(final_new.progress) or final_new.progress >= 1
+                            or (takeover_preflight['mp_proof'] == 'history'
+                                and self._zombie_history(final_new) != takeover_preflight['history_stamp'])):
+                        return abort('zombie_new_blocked')
+                    # 基于完整最终快照重算全部冲突方，捕获已有任务迁入、新任务加入及已知邻居文件改名。
+                    final_occ = self._occupied_paths(downloader_obj, final, deadline=deadline)
+                    if final_occ is None:
+                        return abort('zombie_final_neighbors')
+                    final_conflicts = (
+                        final_occ.conflict_owners(takeover_preflight['new_paths'], new_hash)
+                        | final_occ.conflict_owners(takeover_preflight['old_paths'], new_hash)
+                    )
+                    final_conflicts = {
+                        ch for ch in final_conflicts
+                        if ch is None or ch.lower() != torrent_hash.lower()
+                    }
+                    if None in final_conflicts or any(
+                            ch.lower() not in takeover_preflight['takeover_peers'] for ch in final_conflicts):
+                        return abort('zombie_final_neighbors')
+                    for pk, (p_added, p_name, p_paths, p_unfin, p_state, p_file_id) in takeover_preflight['takeover_peers'].items():
+                        live_peer = sessions.get(pk)
+                        if live_peer is None:
+                            continue
+                        if (live_peer.added_on != p_added or live_peer.name != p_name
+                                or self._session_paths(live_peer) != p_paths
+                                or self._get_exclude_reason(live_peer) or not self._path_owner_idle(live_peer)
+                                or p_unfin and live_peer.state != p_state):
+                            return abort('zombie_final_neighbors')
+                        if time.monotonic() >= deadline:
+                            return abort('deadline')
+                        kp, rpfiles = self._files_ready_known(
+                            downloader_obj, live_peer.hash, force_refresh=True, bypass_gone=True)
+                        if not kp or self._file_identity(rpfiles) != p_file_id:
+                            return abort('zombie_final_neighbors')
+                    # 最终快照后再复核新旧任务文件清单，关闭末次读清单到最终快照间的取消勾选/改名竞态。
+                    final_refreshed = {}
+                    for ftask, fid in ((final_old, old_file_id), (final_new, new_file_id)):
+                        if time.monotonic() >= deadline:
+                            return abort('deadline')
+                        kf, rfiles = self._files_ready_known(
+                            downloader_obj, ftask.hash, force_refresh=True, bypass_gone=True)
+                        if not kf or self._file_identity(rfiles) != fid:
+                            return abort('file_identity_changed')
+                        final_refreshed[ftask.hash] = rfiles
+                    final_old_files = final_refreshed[final_old.hash]
+                    final_new_files = final_refreshed[final_new.hash]
+                    if (not self._zombie_clean_active()
+                            or self._zombie_file_progress_sig(final_old_files) != verified_zombie['baseline']['file_progress_sig']
+                            or {f.index for f in final_old_files if f.priority != 0} != verified_zombie['selected_indexes']):
+                        return abort('zombie_final_progress')
+                    if (self._zombie_history(final_old) != verified_zombie['history_stamp']
+                            or not self._zombie_pack_skip_clear(final_old, final_old_files, verify_library=True, deadline=deadline)):
+                        return abort('zombie_final_history')
+                    try:
+                        final_local = self._zombie_local_files_check(
+                            final_old, final_old_files,
+                            expected_sig=verified_zombie['baseline']['local_files_sig'],
+                            require_stall_seconds=self._zombie_clean_stall_hours * 3600)
+                        if not self._zombie_files_eligible(final_old_files, local=final_local):
+                            return abort('zombie_final_local_ineligible')
+                        final_old_present, _ = self._local_files(final_old, final_old_files, strict=True)
+                        final_new_present, _ = self._local_files(final_new, final_new_files, strict=True)
+                    except (OSError, ValueError) as local_err:
+                        reason = (str(local_err) if isinstance(local_err, ValueError)
+                                  and str(local_err).startswith('zombie_') else 'zombie_takeover_local_changed')
+                        return abort(reason)
+                    if not self._replacement_takes_over_files(
+                            final_old, final_old_files, final_new, final_new_files,
+                            old_present=final_old_present):
+                        return abort('zombie_takeover_changed')
+                    old_present_pairs = {
+                        (self._alias(f.name), int(f.size))
+                        for f in final_old_files if f.index in final_old_present
+                    }
+                    new_present_pairs = {
+                        (self._alias(f.name), int(f.size))
+                        for f in final_new_files if f.index in final_new_present
+                    }
+                    if not new_present_pairs <= old_present_pairs:
+                        return abort('zombie_takeover_local_changed')
+                    takeover_old_present = final_old_present
+                    files = final_old_files
+                    new = final_new
                 if verified_drop and (
                         not self._drop_still_safe(current, final_old, strict_live=require_min_active)
                         or require_min_active and not self._droppable_dead(final_old, site_gone, strict_live=True)
@@ -6786,7 +7008,142 @@ class QbOptimizerPlus(_PluginBase):
             return abort('exception')
         if time.monotonic() >= deadline:
             return abort('deadline')
-        return self._remove_verified_torrent(downloader_obj, current, prefix, delete_files=delete_files)
+        removed = self._remove_verified_torrent(downloader_obj, current, prefix, delete_files=delete_files)
+        if takeover:
+            if not removed:
+                return 'DELETE_UNCERTAIN'
+            if takeover_old_present:
+                self._save_takeover_receipt(new, current, files, takeover_old_present, new_file_id)
+            self._cleanup_removed_session_state(current)
+            return 'REMOVED'
+        return removed
+
+    def _replacement_takes_over_files(self, old, old_files, new, new_files, *, old_present=None):
+        """校验旧种与新种落在相同下载根目录，且旧种全部文件在新种中逐文件匹配（旧种实际需要的均已勾选）。"""
+        if not old_files or not new_files:
+            return False
+        if any(not self._valid_file_evidence(f) for f in old_files) or any(not self._valid_file_evidence(f) for f in new_files):
+            return False
+        try:
+            old_roots = self._known_roots(old)
+            new_roots = self._known_roots(new)
+        except Exception:
+            return False
+        if not old_roots or old_roots != new_roots:
+            return False
+
+        def norm_entry(file_obj):
+            name = self._alias(file_obj.name)
+            if not self._safe_relative(name) or name != os.path.normpath(name):
+                return None
+            return name, int(file_obj.size)
+
+        old_all, old_needed = set(), set()
+        for f in old_files:
+            item = norm_entry(f)
+            if item is None:
+                return False
+            old_all.add(item)
+            if f.priority > 0 or f.progress > 0 or (old_present is not None and f.index in old_present):
+                old_needed.add(item)
+        new_all, new_selected = set(), set()
+        for f in new_files:
+            item = norm_entry(f)
+            if item is None:
+                return False
+            new_all.add(item)
+            if f.priority > 0:
+                new_selected.add(item)
+        return bool(old_all and old_all <= new_all and old_needed <= new_selected)
+
+    def _replacement_takes_over(self, downloader_obj, old, entry):
+        """旧种的每个文件（根目录、路径、大小及勾选）新种里都有，说明两个任务写的是同一份文件，由新种接手。"""
+        new_hash = entry.get('new_hash')
+        if not new_hash:
+            return False
+        new = next((t for t in self._ownership_torrents if t.hash.lower() == new_hash.lower()), None)
+        if new is None:
+            try:
+                new = self._session(downloader_obj.qbc, new_hash)
+            except Exception:
+                new = None
+        if new is None or (entry.get('new_added_on') and new.added_on != entry.get('new_added_on')):
+            return False
+        old_files = self._get_torrent_files(downloader_obj, old.hash)
+        new_files = self._get_torrent_files(downloader_obj, new.hash)
+        return self._replacement_takes_over_files(old, old_files, new, new_files)
+
+    def _save_takeover_receipt(self, new, old, old_files, old_present, new_file_id):
+        """持久化新种对旧种残留半成品文件的接手凭证，仅对同会话、同清单、同根目录的精确文件生效。"""
+        try:
+            roots = sorted(self._known_roots(new))
+            claimed = sorted(
+                [self._alias(f.name), int(f.size)] for f in old_files if f.index in old_present
+            )
+            if not roots or not claimed:
+                return
+            receipts = self._schedule_entries('replacement_takeover_receipts')
+            receipts[new.hash] = dict(
+                added_on=new.added_on,
+                old_hash=old.hash,
+                old_added_on=old.added_on,
+                roots=roots,
+                file_identity=self._file_identity_digest(new_file_id) if isinstance(new_file_id, dict) else new_file_id,
+                files=claimed,
+                ts=time.time(),
+            )
+            self._save_schedule_entries('replacement_takeover_receipts')
+        except Exception as error:
+            logger.warning(f'保存换种接手凭证失败 {new.hash} ({type(error).__name__})')
+
+    @staticmethod
+    def _file_identity_digest(file_id):
+        return hashlib.sha256(repr(sorted(file_id.items())).encode()).hexdigest()
+
+    def _takeover_claimed_files(self, torrent, files=None):
+        """返回经换种接手核验、允许本未启动会话直接认领的本地文件 (alias, size) 集合。"""
+        if self._in_flight_partial(torrent) or self._is_progress_complete(torrent):
+            return set()
+        receipt = self._schedule_entries('replacement_takeover_receipts').get(torrent.hash)
+        if not isinstance(receipt, Mapping):
+            return set()
+        old_hash = receipt.get('old_hash')
+        old_added = receipt.get('old_added_on')
+        rec_ts = receipt.get('ts')
+        rec_fid = receipt.get('file_identity')
+        rec_roots = receipt.get('roots')
+        rec_files = receipt.get('files')
+        now = time.time()
+        if (not self._valid_epoch(torrent.added_on) or torrent.added_on > now + 60
+                or receipt.get('added_on') != torrent.added_on
+                or not isinstance(old_hash, str) or not old_hash.strip()
+                or old_hash.strip().lower() == torrent.hash.lower()
+                or not self._valid_epoch(old_added) or old_added > now + 60
+                or not self._valid_epoch(rec_ts) or rec_ts > now + 60
+                or rec_ts + 60 < torrent.added_on or rec_ts + 60 < old_added
+                or now - rec_ts > 7 * 86400
+                or not isinstance(rec_fid, str) or len(rec_fid) != 64
+                or any(ch not in '0123456789abcdef' for ch in rec_fid.lower())
+                or not isinstance(rec_roots, list) or not rec_roots
+                or not all(isinstance(r, str) and r for r in rec_roots)
+                or not isinstance(rec_files, list) or not rec_files):
+            return set()
+        try:
+            if sorted(self._known_roots(torrent)) != rec_roots:
+                return set()
+        except Exception:
+            return set()
+        if files is not None:
+            if not files or rec_fid != self._file_identity_digest(self._file_identity(files)):
+                return set()
+        out = set()
+        for pair in rec_files:
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or not isinstance(pair[0], str) or type(pair[1]) is not int or pair[1] <= 0
+                    or not self._safe_relative(pair[0]) or pair[0] != os.path.normpath(pair[0])):
+                return set()
+            out.add((pair[0], pair[1]))
+        return out
 
     def _deletion_snapshot(self, qbc):
         tasks = [copy(self._as_torrent_obj(item)) for item in qbc.torrents_info()]
@@ -8843,7 +9200,8 @@ class QbOptimizerPlus(_PluginBase):
                     if zombie:
                         self._reserve_ready_replacement(pending, old.hash, entry, new, files)
                         self._last_zombie_preflight_reason = None
-                    if zombie and self._zombie_deletes_this_run >= self._zombie_clean_max_per_round:
+                    if (zombie and self._zombie_deletes_this_run >= self._zombie_clean_max_per_round
+                            and not self._replacement_takes_over(downloader_obj, old, entry)):
                         if 'quota_wait_since' not in entry:
                             snapshot = self._deletion_snapshot(downloader_obj.qbc)
                             self._zombie_prepare(downloader_obj, old, snapshot, entry.get('zombie_baseline'),
@@ -11789,13 +12147,13 @@ class QbOptimizerPlus(_PluginBase):
                 break
             # 先取未做实盘过滤的原始别名键收集本会话负向转移/回执证据，再仅对实盘验证通过的键允许正向确认。
             raw_lookup_keys = self._lookup_target_keys(
-                torrent, key, imported_seasons=imported_seasons, verify_alias_dest=False,
+                torrent, key, imported_seasons=imported_seasons, verify_alias_dest=False, higher_res=False,
             )
             alias_probe_err = {}
             verified_lookup_keys = set(self._lookup_target_keys(
                 torrent, key, imported_seasons=imported_seasons,
                 deadline=deadline, verify_alias_dest=True, fresh_alias=True,
-                out_probe_error=alias_probe_err,
+                out_probe_error=alias_probe_err, higher_res=False,
             ))
             matched = False
             key_evidence = False
@@ -17818,21 +18176,21 @@ class QbOptimizerPlus(_PluginBase):
                     remaining.difference_update(episodes)
         return remaining, seasons
 
-    def _expand_library_version_keys(self, key):
-        """生成用于查库防重（同分辨率向上匹配画质 DV > HDR > SDR）的版本键集合，严禁跨分辨率互相拦截。"""
+    def _expand_library_version_keys(self, key, *, higher_res=True):
+        """生成用于查库防重（同分辨率向上匹配画质 DV > HDR > SDR）的版本键集合，严禁跨分辨率互相拦截。
+        唯一例外是 720p：库里有更高清的同一集或同一部电影时也算已有；核对本任务入库证据时用 higher_res=False 关掉。"""
         out = [key]
         if not isinstance(key, tuple):
             return tuple(out)
-        if len(key) == 5 and key[0] == 'movie' and getattr(self, '_dedupe_movie_by_resolution', False):
+        merge = (len(key) == 5 and key[0] == 'movie' and getattr(self, '_dedupe_movie_by_resolution', False)
+                 or len(key) == 7 and key[0] == 'tv' and getattr(self, '_dedupe_tv_by_resolution', False))
+        if merge:
             cand_rank = self._MOVIE_EFFECT_RANK.get(key[3], 0)
             for eff in ('DV', 'HDR', 'SDR'):
                 if eff != key[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank:
-                    out.append(('movie', key[1], key[2], eff, key[4]))
-        elif len(key) == 7 and key[0] == 'tv' and getattr(self, '_dedupe_tv_by_resolution', False):
-            cand_rank = self._MOVIE_EFFECT_RANK.get(key[3], 0)
-            for eff in ('DV', 'HDR', 'SDR'):
-                if eff != key[3] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank:
-                    out.append(('tv', key[1], key[2], eff, key[4], key[5], key[6]))
+                    out.append((*key[:3], eff, *key[4:]))
+            for res in self._LIBRARY_HIGHER_RES.get(key[2], ()) if higher_res else ():
+                out.extend((*key[:2], res, eff, *key[4:]) for eff in ('DV', 'HDR', 'SDR'))
         return tuple(out)
 
     def _expand_movie_keys(self, keys):
@@ -17872,9 +18230,10 @@ class QbOptimizerPlus(_PluginBase):
             if s in interesting:
                 return True
             if dedupe_tv and isinstance(s, tuple) and len(s) == 4:
-                for eff in ('DV', 'HDR', 'SDR'):
-                    if (s[0], s[1], eff, s[3]) in interesting:
-                        return True
+                for res in (s[1], *self._LIBRARY_HIGHER_RES.get(s[1], ())):
+                    for eff in ('DV', 'HDR', 'SDR'):
+                        if (s[0], res, eff, s[3]) in interesting:
+                            return True
         return False
 
     def _content_conflicts(self, keys, seasons):
@@ -19209,9 +19568,9 @@ class QbOptimizerPlus(_PluginBase):
         return (key, ('tv', key[1], key[2], key[3], key[4], dest_s, dest_e))
 
     def _lookup_target_keys(self, torrent, key, *, imported_seasons=None, deadline=None,
-                            verify_alias_dest=False, fresh_alias=False, out_probe_error=None):
+                            verify_alias_dest=False, fresh_alias=False, out_probe_error=None, higher_res=True):
         if isinstance(key, tuple) and len(key) == 5 and key[0] == 'movie':
-            return self._expand_library_version_keys(key)
+            return self._expand_library_version_keys(key, higher_res=higher_res)
         if isinstance(key, tuple) and len(key) == 7 and key[0] == 'tv':
             base_keys = self._aliased_tv_keys(
                 torrent, key, imported_seasons=imported_seasons,
@@ -19223,7 +19582,7 @@ class QbOptimizerPlus(_PluginBase):
             seen = set()
             expanded = []
             for bk in base_keys:
-                for ek in self._expand_library_version_keys(bk):
+                for ek in self._expand_library_version_keys(bk, higher_res=higher_res):
                     if ek not in seen:
                         seen.add(ek)
                         expanded.append(ek)
@@ -19536,14 +19895,18 @@ class QbOptimizerPlus(_PluginBase):
         uncertain = False
         local_dir_scans = {}
 
+        def _res_ok(have, eff, key, cand_rank):
+            """库里这个版本够不够：同分辨率且画质不低于候选，或者候选是 720p 而库里更高清。"""
+            if not (dedupe_tv if key[0] == 'tv' else dedupe_movie):
+                return have == key[2] and eff == key[3]
+            return (have in self._LIBRARY_HIGHER_RES.get(key[2], ())
+                    or have == key[2] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank)
+
         def _dir_has(entries, key, cand_rank):
-            """目录里是否已有同分辨率、画质不低于候选的同一集（或同一部电影）。"""
+            """目录里是否已有够用的同一集（或同一部电影）。"""
             is_tv = key[0] == 'tv'
-            merge_effect = dedupe_tv if is_tv else dedupe_movie
             for fpath, f_res, f_eff, f_se in entries:
-                if f_res != key[2] or is_tv and (key[5], key[6]) not in f_se:
-                    continue
-                if self._MOVIE_EFFECT_RANK.get(f_eff, 0) < cand_rank if merge_effect else f_eff != key[3]:
+                if is_tv and (key[5], key[6]) not in f_se or not _res_ok(f_res, f_eff, key, cand_rank):
                     continue
                 if not is_tv:
                     # 分上下部的电影共用一个 TMDB 编号，库里只有另一半时不能算已有。
@@ -19603,11 +19966,7 @@ class QbOptimizerPlus(_PluginBase):
                             continue
                         if row[9]:
                             continue
-                        res_ok = any(
-                            rr == res_k and (self._MOVIE_EFFECT_RANK.get(ee, 0) >= cand_rank if dedupe_tv else ee == eff_k)
-                            for rr, ee in res_effs_r
-                        )
-                        if not res_ok:
+                        if not any(_res_ok(rr, ee, key, cand_rank) for rr, ee in res_effs_r):
                             continue
                         src_se_match = (src_s_r == s_k and src_e_r == ep_k)
                         mp_se_match = ((s_k, ep_k) in tv_se_r)
@@ -19926,7 +20285,8 @@ class QbOptimizerPlus(_PluginBase):
                 if kind_r == 'keys':
                     keys = val_r
         if (not keys or keys != self._content_keys.get(key)
-                or (state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys))):
+                or (state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys))
+                or (state.get('media_identity') and state['media_identity'] != self._media_identity_digest(keys))):
             return False
         ids = {v[1] for v in keys if self._valid_version_key(v)}
         if not ids or time.monotonic() >= deadline:
@@ -19951,9 +20311,90 @@ class QbOptimizerPlus(_PluginBase):
     def _keys_digest(keys):
         return hashlib.sha256(repr(sorted(keys)).encode()).hexdigest()
 
+    @classmethod
+    def _media_identity_digest(cls, keys):
+        identities = sorted({
+            (k[0], k[1], k[4]) if k[0] == 'movie' else (k[0], k[1], k[4], k[5], k[6])
+            for k in (keys or ()) if cls._valid_version_key(k)
+        })
+        return hashlib.sha256(repr(identities).encode()).hexdigest() if identities else None
+
     @staticmethod
     def _selected_indexes(files):
         return {f.index for f in files if f.priority > 0}
+
+    def _local_owned_by_active_peer(self, downloader, torrent, files, present, deadline):
+        """核验 0% 已入库防重空壳命中的本地文件是否全部归同根目录其他实时在途/完成任务合法认领（仅用于 record_only）。"""
+        if not present or not self._dup_stopped_empty(torrent):
+            return False
+        try:
+            roots = self._known_roots(torrent)
+            present_files = [f for f in files if f.index in present]
+            if not present_files:
+                return False
+            # 严格校验空壳本地载荷：拒绝超长、双副本（原文件+.!qB 同存）、符号链接、硬链接及不规范路径。
+            self._exclusive_file_paths(torrent, present_files)
+        except Exception:
+            return False
+        needed = {}
+        for f in present_files:
+            if not self._valid_file_evidence(f) or f.size <= 0:
+                return False
+            alias = self._alias(f.name)
+            matched_root = False
+            for root in roots:
+                full = os.path.join(root, alias)
+                if os.path.lexists(full) or os.path.lexists(full + '.!qB'):
+                    norm = unicodedata.normalize('NFC', full).casefold()
+                    needed[norm] = int(f.size)
+                    matched_root = True
+            if not matched_root:
+                return False
+        if not needed:
+            return False
+        owned = {}
+        for peer in self._ownership_torrents or ():
+            if time.monotonic() >= deadline:
+                return False
+            if (peer.hash == torrent.hash or peer.hash in self._removed_hashes | self._external_gone_hashes
+                    or not (self._in_flight_partial(peer) or self._is_progress_complete(peer))):
+                continue
+            try:
+                live_peer = self._session(downloader.qbc, peer.hash)
+            except Exception:
+                continue
+            if (live_peer is None or live_peer.added_on != peer.added_on
+                    or live_peer.name != peer.name or self._session_paths(live_peer) != self._session_paths(peer)
+                    or not (self._in_flight_partial(live_peer) or self._is_progress_complete(live_peer))):
+                continue
+            try:
+                peer_roots = self._known_roots(live_peer)
+                if not (roots & peer_roots):
+                    continue
+            except Exception:
+                continue
+            known_p, pfiles = self._files_ready_known(downloader, live_peer.hash, force_refresh=True)
+            if not known_p or not pfiles:
+                continue
+            try:
+                peer_present, _ = self._local_files(live_peer, pfiles, strict=True)
+            except Exception:
+                continue
+            for pf in pfiles:
+                if (not self._valid_file_evidence(pf) or pf.size <= 0
+                        or pf.priority <= 0 or pf.progress <= 0 or pf.index not in peer_present):
+                    continue
+                palias = self._alias(pf.name)
+                if not self._safe_relative(palias) or palias != os.path.normpath(palias):
+                    continue
+                for root in peer_roots:
+                    full = os.path.join(root, palias)
+                    if os.path.lexists(full) or os.path.lexists(full + '.!qB'):
+                        norm = unicodedata.normalize('NFC', full).casefold()
+                        owned[norm] = int(pf.size)
+            if all(owned.get(p) == sz for p, sz in needed.items()):
+                return True
+        return all(owned.get(p) == sz for p, sz in needed.items())
 
     def _verify_library_dup_delete(self, downloader, torrent, deadline, *, expected_paths=None):
         from app.db.downloadhistory_oper import DownloadHistoryOper
@@ -19990,8 +20431,13 @@ class QbOptimizerPlus(_PluginBase):
             if (not known
                     or (identity is not None and self._file_identity(files) != identity)
                     or (selected is not None and self._selected_indexes(files) != selected)
-                    or any(not self._valid_file_evidence(f) or f.progress for f in files)
-                    or self._local_files(torrent, files)[0]):
+                    or any(not self._valid_file_evidence(f) or f.progress for f in files)):
+                return None
+            try:
+                present_idx, _ = self._local_files(torrent, files, strict=True)
+            except Exception:
+                return None
+            if present_idx and not self._local_owned_by_active_peer(downloader, torrent, files, present_idx, deadline):
                 return None
             return files
 
@@ -20017,7 +20463,8 @@ class QbOptimizerPlus(_PluginBase):
                 if kind_r == 'keys':
                     keys = val_r
         if (not keys or keys != self._content_keys.get(key)
-                or state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys)):
+                or state.get('keys_digest') and state['keys_digest'] != self._keys_digest(keys)
+                or state.get('media_identity') and state['media_identity'] != self._media_identity_digest(keys)):
             return False
         result = self._content_transfer_targets({k[1] for k in keys}, deadline)
         local_ts = dict(getattr(self, '_last_transfer_target_ts', {}))
@@ -20072,12 +20519,26 @@ class QbOptimizerPlus(_PluginBase):
             status, files = self._files_cache.get(key, (None, ()))
             ready_known = status == 'READY' and bool(files) and all(getattr(f, 'identity_known', False) for f in files)
             identity = self._shell_identity(files) if ready_known else row.get('file_identity')
-            digest = self._keys_digest(self._content_keys[key])
-            if (not self._valid_epoch(first) or first > now or row.get('file_identity') and row['file_identity'] != identity
-                    or row.get('keys_digest') and row['keys_digest'] != digest):
+            cur_keys = self._content_keys[key]
+            digest = self._keys_digest(cur_keys)
+            media_id = self._media_identity_digest(cur_keys)
+            file_id_changed = bool(row.get('file_identity') and row['file_identity'] != identity)
+            digest_changed = bool(row.get('keys_digest') and row['keys_digest'] != digest)
+            media_id_changed = bool(row.get('media_identity') and row['media_identity'] != media_id)
+            same_media_upgrade = bool(
+                digest_changed and not file_id_changed and not media_id_changed
+                and identity is not None and media_id and row.get('media_identity') == media_id
+            )
+            if (not self._valid_epoch(first) or first > now or file_id_changed or media_id_changed
+                    or (digest_changed and not same_media_upgrade)):
+                if self._valid_epoch(first) and (file_id_changed or media_id_changed or digest_changed):
+                    reason_lbl = '媒体身份变化' if media_id_changed else ('文件清单变化' if file_id_changed else '识别键变化且无法证明等价')
+                    logger.info(f'订阅在库防重{reason_lbl}，重置宽限期 {key[:10]} ({task.name})')
                 first = now
+            elif same_media_upgrade:
+                logger.info(f'订阅在库防重同媒体识别键升级，保留原宽限期并延后一轮复核 {key[:10]} ({task.name})')
             retained[key] = dict(added_on=task.added_on, first_seen=first, last_seen=now,
-                                 file_identity=identity, keys_digest=digest)
+                                 file_identity=identity, keys_digest=digest, media_identity=media_id)
             dirty |= self._clear_slow_trial_open(task, save=False)
             if time.monotonic() >= deadline:
                 continue
@@ -20088,7 +20549,8 @@ class QbOptimizerPlus(_PluginBase):
                         self._content_stops.add(sig)
                         keep_paused[key] = task.added_on
                         stopped += 1
-                elif self._enable_library_dup_auto_delete and not self._quick_mode and now - first >= self.LIBRARY_DUP_DELETE_GRACE_SECONDS:
+                elif (self._enable_library_dup_auto_delete and not self._quick_mode
+                      and not digest_changed and now - first >= self.LIBRARY_DUP_DELETE_GRACE_SECONDS):
                     if self._dup_stopped_empty(task):
                         delete_candidates.append((key, task, False))
                     elif (self._enable_library_dup_partial_clean and self._dup_stopped_partial(task)
@@ -24837,17 +25299,67 @@ class QbOptimizerPlus(_PluginBase):
                 self._completed_diagnostic(self._completed_owners[owner], 'completed_owner_conflict', 'admission')
         return True
 
-    def _resume_owner_safe(self, downloader_obj, owner, roots, local, *, final, files_out=None):
-        guard = self._unstarted_guard(owner, allow_library_dup=True)
-        if (guard is None or not self._known_roots(owner) <= roots or guard.get('confirmed_files')
-                or guard.get('prior_moved') or guard.get('unresolved') or guard.get('unresolved_reasons')
+    def _unstarted_clean_guard(self, torrent, *, allow_library_dup=False):
+        """没下过、也没有保护或整理痕迹的任务，返回它的保护记录，否则返回 None。"""
+        guard = self._unstarted_guard(torrent, allow_library_dup=allow_library_dup)
+        if (guard is None or guard.get('confirmed_files') or guard.get('prior_moved')
+                or guard.get('unresolved') or guard.get('unresolved_reasons')
                 or any(state == 'CONFIRMED' for state in guard.get('states', {}).values())):
+            return None
+        return guard
+
+    def _owner_files_session_sig(self, owner):
+        return (
+            owner.name, getattr(owner, 'size', None), getattr(owner, 'total_size', None),
+            getattr(owner, 'amount_left', None), self._session_paths(owner),
+            getattr(owner, 'state', None), getattr(owner, 'progress', None),
+            getattr(owner, 'downloaded', None), getattr(owner, 'completed', None),
+            getattr(owner, 'time_active', None), getattr(owner, 'tags', None),
+        )
+
+    def _get_cached_idle_owner_files(self, owner, *, allow_same_round=False):
+        cache_key = (self._current_downloader, owner.hash, owner.added_on)
+        cached = self._shared_owner_files_cache.get(cache_key)
+        if not cached:
+            return None
+        sig, files, ts, run_seq = cached
+        if not allow_same_round and run_seq == getattr(self, '_wal_run_seq', None):
+            return None
+        if sig != self._owner_files_session_sig(owner) or not 0 <= time.time() - ts < 1800:
+            self._shared_owner_files_cache.pop(cache_key, None)
+            return None
+        return files
+
+    def _shared_owner_cached_ts(self, owner):
+        cache_key = (self._current_downloader, owner.hash, owner.added_on)
+        cached = self._shared_owner_files_cache.get(cache_key)
+        return cached[2] if cached else 0.0
+
+    def _put_cached_idle_owner_files(self, owner, files):
+        if files and all(self._valid_file_evidence(f) for f in files):
+            cache_key = (self._current_downloader, owner.hash, owner.added_on)
+            self._shared_owner_files_cache[cache_key] = (
+                self._owner_files_session_sig(owner), list(files), time.time(), getattr(self, '_wal_run_seq', 0))
+
+    def _resume_final_read_cost(self, conflict_count):
+        base = self.MAX_RESUME_OWNER_READS
+        if conflict_count <= base * 2:
+            return min(conflict_count, base)
+        return conflict_count
+
+    def _resume_owner_safe(self, downloader_obj, owner, roots, local, *, final, files_out=None,
+                           read_cap=None):
+        guard = self._unstarted_clean_guard(owner, allow_library_dup=True)
+        if guard is None or not self._known_roots(owner) <= roots:
             return False
         recorded = {int(i) for i, state in guard.get('states', {}).items() if state == 'LOCAL_PRESENT'}
-        if not recorded and not self._is_add_stopped_new(owner):
+        isolated_dup = owner.hash in self._library_dup_confirmed and self._is_content_dup_isolated(owner.hash)
+        if not recorded and not self._is_add_stopped_new(owner) and not isolated_dup:
             return False
-        if final or owner.hash not in self._files_cache:
-            if self._resume_owner_reads >= self.MAX_RESUME_OWNER_READS:
+        cap = self.MAX_RESUME_OWNER_READS if read_cap is None else read_cap
+        cached_files = None if (final or owner.hash in self._files_cache) else self._get_cached_idle_owner_files(owner)
+        if final or (owner.hash not in self._files_cache and cached_files is None):
+            if self._resume_owner_reads >= cap:
                 return False
             self._resume_owner_reads += 1
         if final:
@@ -24855,8 +25367,13 @@ class QbOptimizerPlus(_PluginBase):
             previous = self._files_cache.get(owner.hash)
             if status != 'READY' or (previous and self._file_identity(previous[1]) != self._file_identity(files)):
                 return False
+            self._put_cached_idle_owner_files(owner, files)
+        elif cached_files is not None:
+            files = cached_files
         else:
             files = self._get_torrent_files(downloader_obj, owner.hash)
+            if self._files_cache.get(owner.hash, (None,))[0] == 'READY':
+                self._put_cached_idle_owner_files(owner, files)
         if not files or any(not self._valid_file_evidence(f) or f.progress != 0 for f in files):
             return False
         present, _ = self._local_files(owner, files, strict=True)
@@ -24883,23 +25400,37 @@ class QbOptimizerPlus(_PluginBase):
             paths.add(unicodedata.normalize('NFC', path).casefold())
         return paths
 
-    def _resume_owner_disjoint(self, downloader_obj, owner, before, main_index, *, final):
-        """同目录的另一个半成品也停着时，双方完整清单没有任何共同文件才放行，避免两个任务互相等到永远。"""
+    def _path_owner_idle(self, owner):
+        """占着路径的任务没在写盘：停着没下完，或已下完且 MP 整理过。
+        正在下的和等整理的仍要等，MP 整理时会扫整个文件夹，会把旁边任务已下完的文件一起搬走。"""
+        return self._unfinished_pause(owner) or (
+            self._is_progress_complete(owner)
+            and owner.state.lower() in ('stoppedup', 'pausedup', 'uploading', 'stalledup', 'queuedup', 'forcedup')
+            and '已整理' in {tag.strip() for tag in (getattr(owner, 'tags', '') or '').split(',')})
+
+    def _resume_owner_disjoint(self, downloader_obj, owner, before, main_index, *, final, files_out=None,
+                               read_cap=None):
+        """同目录的另一个任务是停着的半成品，或已下完并整理过时，双方完整清单没有任何共同文件才放行，
+        避免两个任务互相等到永远。"""
         key = owner.hash
         busy = (self._pending_hashes() | self._protected_hashes | self._recovering_hashes | self._metadata_hashes
                 | self._removed_hashes | self._external_gone_hashes | self._rechecked_this_run)
-        if (not self._unfinished_pause(owner) or not self._in_flight_partial(owner)
+        if (not self._path_owner_idle(owner) or self._get_exclude_reason(owner)
                 or key in busy or key.lower() in busy or key in self._rebuild_slots or key in self._handled_this_run
                 or key in self._moved_shells or key in (self.get_data('partfile_pending') or {})
-                or self._get_exclude_reason(owner) or self._probe_owned(owner)
-                or self._schedule_entries('probe_pause_pending').get(key, {}).get('added_on') == owner.added_on
-                or getattr(owner, 'dlspeed', 0) or getattr(owner, 'upspeed', 0)
-                or any(getattr(before, field, None) != getattr(owner, field, None)
-                       for field in ('progress', 'downloaded', 'completed', 'time_active'))
-                or self._upload_guard_engaged(self._read_upload_guards().get(key, {}), owner.added_on)):
+                or self._progress_unfinished(owner) and (
+                    not self._in_flight_partial(owner)
+                    or self._probe_owned(owner)
+                    or self._schedule_entries('probe_pause_pending').get(key, {}).get('added_on') == owner.added_on
+                    or getattr(owner, 'dlspeed', 0) or getattr(owner, 'upspeed', 0)
+                    or any(getattr(before, field, None) != getattr(owner, field, None)
+                           for field in ('progress', 'downloaded', 'completed', 'time_active'))
+                    or self._upload_guard_engaged(self._read_upload_guards().get(key, {}), owner.added_on))):
             return False
-        if final or key not in self._files_cache:
-            if self._resume_owner_reads >= self.MAX_RESUME_OWNER_READS:
+        cap = self.MAX_RESUME_OWNER_READS if read_cap is None else read_cap
+        cached_files = None if (final or key in self._files_cache) else self._get_cached_idle_owner_files(owner)
+        if final or (key not in self._files_cache and cached_files is None):
+            if self._resume_owner_reads >= cap:
                 return False
             self._resume_owner_reads += 1
         if final:
@@ -24907,19 +25438,34 @@ class QbOptimizerPlus(_PluginBase):
             previous = self._files_cache.get(key)
             if status != 'READY' or (previous and self._file_identity(previous[1]) != self._file_identity(files)):
                 return False
+            self._put_cached_idle_owner_files(owner, files)
+        elif cached_files is not None:
+            files = cached_files
         else:
             files = self._get_torrent_files(downloader_obj, key)
+            if self._files_cache.get(key, (None,))[0] == 'READY':
+                self._put_cached_idle_owner_files(owner, files)
+        if files_out is not None:
+            files_out.extend(files)
         return (bool(files) and all(self._valid_file_evidence(f) for f in files)
                 and not main_index.conflicts(self._exclusive_file_paths(owner, files)))
 
     def _resume_path_clear(self, downloader_obj, torrent, paths, occupied, paused_by_plugin, *,
-                           final=False, min_reserved_floor=0):
-        """只对本次主轮恢复核验冲突方。完整索引继续保护新种、试速和其他任务。"""
+                           final=False, min_reserved_floor=0, reserve_final=True, candidate_read=0):
+        """主轮逐个核实占着同一路径的任务，确认互不影响才放行。插件暂停的任务和还没下过的新种都适用，试速除外。"""
         self._last_resume_clear_quota_limited = False
         self._last_resume_clear_conflicts = 0
         key = torrent.hash
-        if (self._quick_mode or key not in (paused_by_plugin or ())
-                or self._started_paths.conflicts(paths) or self._probe_owned(torrent)):
+        managed = key in (paused_by_plugin or ())
+        if (self._quick_mode or self._started_paths.conflicts(paths) or self._probe_owned(torrent)
+                or not managed and (not self._is_add_stopped_new(torrent)
+                                    or self._unstarted_clean_guard(torrent) is None)):
+            return False
+        content = getattr(torrent, 'content_path', '') or ''
+        has_takeover_receipt = not managed and bool(self._takeover_claimed_files(torrent))
+        if (not managed and not has_takeover_receipt and content.lower().endswith(self.MEDIA_EXTS)
+                and (os.path.lexists(content) or os.path.lexists(content + '.!qB'))):
+            # 盘上已经有它的文件，是别的任务留下的，不用再读清单。
             return False
         try:
             conflicts = occupied.conflict_owners(paths, key)
@@ -24927,18 +25473,59 @@ class QbOptimizerPlus(_PluginBase):
                 return False
             # 多个候选同时进入背包时，已通过初筛的任务也要留足最终复核名额。
             self._last_resume_clear_conflicts = len(conflicts)
+            owners = planned = {t.hash: t for t in self._ownership_torrents}
+            final_need = self._resume_final_read_cost(len(conflicts))
+            final_cap = (
+                self.MAX_RESUME_OWNER_READS * 2
+                if (final and self._resume_owner_reads == 0
+                    and self.MAX_RESUME_OWNER_READS < len(conflicts) <= self.MAX_RESUME_OWNER_READS * 2)
+                else self.MAX_RESUME_OWNER_READS
+            )
             if final:
-                if self._resume_owner_reads + len(conflicts) > self.MAX_RESUME_OWNER_READS:
+                # 最终放行一律实时全量复核所有冲突邻居（21..40 邻居且本轮尚未消耗额度时允许单次 2x 专用复核）。
+                if self._resume_owner_reads + len(conflicts) > final_cap:
                     self._last_resume_clear_quota_limited = True
                     return False
             else:
-                uncached_reads = len(conflicts - self._files_cache.keys())
-                projected_reserved = max(min_reserved_floor, self._resume_reserved_reads + len(conflicts))
-                if self._resume_owner_reads + uncached_reads + projected_reserved > self.MAX_RESUME_OWNER_READS:
+                uncached = [
+                    h for h in sorted(conflicts)
+                    if h not in self._files_cache
+                    and (h not in owners or self._get_cached_idle_owner_files(owners[h]) is None)
+                ]
+                uncached_reads = len(uncached)
+                projected_reserved = (max(min_reserved_floor, self._resume_reserved_reads + final_need)
+                                      if reserve_final else min_reserved_floor)
+                over_read = (self._resume_owner_reads + candidate_read + uncached_reads + projected_reserved
+                             > self.MAX_RESUME_OWNER_READS)
+                window_reserved = getattr(self, '_window_reserved_owners', {})
+                other_window_reserved = sum(window_reserved.values()) - window_reserved.get(key, 0)
+                over_window_reserve = (not reserve_final
+                                       and other_window_reserved + final_need > self.MAX_RESUME_OWNER_READS)
+                if over_read or over_window_reserve:
+                    # 超过单轮读取上限时，分轮有界预热经过会话签名验证的空闲邻居只读清单，单轮总读取严格不超过 MAX_RESUME_OWNER_READS。
+                    if (over_read and not over_window_reserve and uncached
+                            and candidate_read + uncached_reads + (final_need if reserve_final else 0) > self.MAX_RESUME_OWNER_READS
+                            and conflicts <= owners.keys()
+                            and len(conflicts) <= self.MAX_RESUME_OWNER_READS * 2
+                            and all(self._path_owner_idle(owners[h]) for h in conflicts)):
+                        reserved_floor = max(min_reserved_floor, self._resume_reserved_reads)
+                        warmup_left = min(
+                            self.MAX_RESUME_OWNER_READS - self._resume_owner_reads - reserved_floor,
+                            self.MAX_RESUME_OWNER_READS - getattr(self, '_shared_owner_warmup_reads', 0),
+                        )
+                        if warmup_left > 0:
+                            for h in uncached[:warmup_left]:
+                                owner = owners[h]
+                                if self._get_exclude_reason(owner):
+                                    break
+                                self._resume_owner_reads += 1
+                                self._shared_owner_warmup_reads = getattr(self, '_shared_owner_warmup_reads', 0) + 1
+                                o_files = self._get_torrent_files(downloader_obj, h)
+                                if self._files_cache.get(h, (None,))[0] == 'READY':
+                                    self._put_cached_idle_owner_files(owner, o_files)
                     self._last_resume_clear_quota_limited = True
                     return False
-            owners = planned = {t.hash: t for t in self._ownership_torrents}
-            if not conflicts <= owners.keys():
+            if not conflicts <= owners.keys() or any(not self._path_owner_idle(owners[h]) for h in conflicts):
                 return False
             if final:
                 rows = downloader_obj.qbc.torrents_info()
@@ -24948,9 +25535,10 @@ class QbOptimizerPlus(_PluginBase):
                     return False
                 for before in [torrent, *(owners[h] for h in conflicts)]:
                     after = live[before.hash]
-                    if (before.added_on != after.added_on or before.state != after.state
-                            or before.name != after.name or self._session_paths(before) != self._session_paths(after)
-                            or self._get_exclude_reason(after)):
+                    if (before.added_on != after.added_on or before.name != after.name
+                            or self._session_paths(before) != self._session_paths(after)
+                            or self._get_exclude_reason(after)
+                            or self._progress_unfinished(before) and before.state != after.state):
                         return False
                 torrent = live[key]
                 # 窗口期新出现的写入方也必须继续阻塞，且所有原冲突方仍须逐个复核。
@@ -24958,8 +25546,7 @@ class QbOptimizerPlus(_PluginBase):
                 if latest is None or latest.conflict_owners(paths, key) - conflicts:
                     return False
                 owners = live
-            if not self._unfinished_pause(torrent) or not any(
-                    getattr(torrent, field, 0) > 0 for field in ('progress', 'downloaded', 'completed')):
+            if not self._unfinished_pause(torrent):
                 return False
             roots = self._known_roots(torrent)
             files = self._get_torrent_files(downloader_obj, key)
@@ -24967,31 +25554,70 @@ class QbOptimizerPlus(_PluginBase):
                 return False
             present, _ = self._local_files(torrent, files, strict=True)
             fragments = self._sub_piece_fragments(torrent, files, self._read_upload_guards().get(key, {}))
+            in_flight = self._in_flight_partial(torrent)
             local = {(self._alias(f.name), f.size) for f in files
                      if f.priority and f.size > 0 and f.index in present and (f.progress > 0 or f.index in fragments)}
-            if not local:
-                return False
-            # 单集任务只放行“同文件夹、不同文件”；同一集的重复任务仍交给功能9处理，不在这里绕过。
+            if in_flight:
+                if not local:
+                    return False
+            elif present:
+                # 一点没下过的任务，只认经换种接手核验落盘的精确文件；其余盘上文件一律视为来路不明。
+                claimed_takeover = self._takeover_claimed_files(torrent, files)
+                present_pairs = {(self._alias(f.name), int(f.size)) for f in files if f.index in present}
+                if not claimed_takeover or not present_pairs <= claimed_takeover:
+                    return False
+                local.update(present_pairs)
+            # 单集任务只放行“同文件夹、不同文件”；同一集的重复任务仍交给功能9处理（已入库防重隔离空壳除外）。
             episode, main_index = bool(self._episode_paths(torrent)), None
-            for h in sorted(conflicts):
+            # 先核实已下完的：它留在盘上的文件有主，没下过的任务清单里也有同一个文件时，不算来路不明的数据。
+            for h in sorted(conflicts, key=lambda k: (self._progress_unfinished(owners[k]), k)):
                 owner_files = []
                 safe = self._resume_owner_safe(downloader_obj, owners[h], roots, local, final=final,
-                                               files_out=owner_files)
-                if safe and not episode:
+                                               files_out=owner_files, read_cap=final_cap)
+                if safe and in_flight and (not episode or (h in self._library_dup_confirmed and self._is_content_dup_isolated(h))):
                     continue
                 if main_index is None:
                     main_index = _PathIndex(self._exclusive_file_paths(torrent, files))
                 if safe:
                     if not owner_files or main_index.conflicts(self._exclusive_file_paths(owners[h], owner_files)):
                         return False
-                elif not self._resume_owner_disjoint(downloader_obj, owners[h], planned[h], main_index, final=final):
+                elif not self._resume_owner_disjoint(downloader_obj, owners[h], planned[h], main_index, final=final,
+                                                     files_out=owner_files, read_cap=final_cap):
                     return False
-            if not final:
-                self._resume_reserved_reads += len(conflicts)
+                elif self._is_progress_complete(owners[h]):
+                    local.update((self._alias(f.name), f.size) for f in owner_files)
+            if not final and reserve_final:
+                self._resume_reserved_reads += final_need
             return True
         except Exception as error:
             logger.debug(f'共享路径恢复核验失败 {key} ({type(error).__name__})')
             return False
+
+    def _new_path_blocked(self, downloader_obj, torrent, paths, occupied):
+        """首次接管窗口：路径被别的任务占着、又核实不了互不影响时返回 True，10 分钟后再试。
+        读清单的次数单独计，不占恢复任务的；次数用完的不算核实失败，下一轮接着查。"""
+        key = torrent.hash
+        if not self._path_conflict(paths, occupied, key):
+            return False
+        unread = key not in self._files_cache
+        if unread and self._window_owner_reads >= self.MAX_RESUME_OWNER_READS:
+            return True
+        resume_reads = self._resume_owner_reads, self._resume_reserved_reads
+        self._resume_owner_reads, self._resume_reserved_reads = self._window_owner_reads, 0
+        try:
+            if self._resume_path_clear(downloader_obj, torrent, paths, occupied, (),
+                                       reserve_final=False, candidate_read=int(unread)):
+                conf_n = getattr(self, '_last_resume_clear_conflicts', 0)
+                if not hasattr(self, '_window_reserved_owners'):
+                    self._window_reserved_owners = {}
+                self._window_reserved_owners[key] = self._resume_final_read_cost(conf_n)
+                return False
+        finally:
+            self._window_owner_reads = self._resume_owner_reads + int(unread and key in self._files_cache)
+            self._resume_owner_reads, self._resume_reserved_reads = resume_reads
+        if not self._last_resume_clear_quota_limited:
+            self._defer_new(torrent, 'path_conflict')
+        return True
 
     def _candidate_guard(self, torrent, guards, pending, *, scan_snapshot=None, allow_library_dup=False):
         def entries(table):
@@ -25064,6 +25690,8 @@ class QbOptimizerPlus(_PluginBase):
         entry = dict(until=time.time() + 600, added_on=torrent.added_on, reason=reason)
         if reason == 'path_conflict':
             entry['paths'] = sorted(self._main_paths(torrent))
+            if self._quick_mode:
+                entry['quick'] = True
         self._backoff_entries()[torrent.hash] = entry
         self._backoff_dirty = True
 
@@ -25076,6 +25704,11 @@ class QbOptimizerPlus(_PluginBase):
             entry = entries.get(torrent.hash)
             if (not entry or entry.get('reason') != 'path_conflict' or entry.get('until', 0) <= now
                     or not torrent.added_on or entry.get('added_on') != torrent.added_on):
+                continue
+            if main and entry.get('quick'):
+                # 快速补位只按顶层目录粗查，主轮自己再细查一次。
+                del entries[torrent.hash]
+                self._backoff_dirty = True
                 continue
             exact = self._episode_paths(torrent) if main else set()
             if (main and downloader_obj is not None and not exact and torrent.hash not in self._files_cache
@@ -25466,38 +26099,38 @@ class QbOptimizerPlus(_PluginBase):
             if paths and (paths in signatures or self._started_paths.conflicts(paths)):
                 self._defer_new(torrent, 'path_group_dup')
                 continue
-            if self._path_conflict(paths, occupied, key):
-                self._defer_new(torrent, 'path_conflict')
+            if self._new_path_blocked(downloader_obj, torrent, paths, occupied):
                 continue
-            if claimed.conflicts(paths):
-                self._defer_new(torrent, 'path_group_dup')
-                continue
-            check_limit = self.MAX_ADD_STOPPED_CHECKS - probe_reserve_checks
-            if backlog_drain and not probe_hashes and self._hot_candidate(torrent):
-                check_limit = self.MAX_ADD_STOPPED_CHECKS
-            if (len(self._checked_new) >= check_limit or
-                    key not in self._path_preflights and len(self._checked_new | self._path_preflights) >= check_limit):
-                continue
-            size = self._candidate_size(torrent)
-            if size <= budget and len(selected) >= quota:
-                continue
-            history = (self._has_guard_history(entry) or key in legacy or key in self._recovering_hashes
-                       or key in self._pack_preflights)
-            if (backlog_drain and size > budget and not history and len(oversize) >= self.MAX_ADD_STOPPED_CHECKS
-                    and (len(self._history_checks) >= self.MAX_ADD_STOPPED_CHECKS or not self._content_directory(torrent))):
-                continue
-            cached_status, cached_files = self._files_cache.get(key, (None, ()))
-            if cached_status == 'READY' and self._paused_files_evidence_invalid(key):
-                if self._has_selected_corrupted_progress(cached_files):
-                    self._corrupted_recheck_candidates[key] = torrent.added_on
-                    self._warn_corrupted_file_progress(torrent)
-                self._defer_new(torrent, 'files')
-                continue
-            added_sig = paths if paths else None
+            added_sig = None
             kept_sig = False
-            if added_sig:
-                signatures.add(added_sig)
             try:
+                if claimed.conflicts(paths):
+                    self._defer_new(torrent, 'path_group_dup')
+                    continue
+                check_limit = self.MAX_ADD_STOPPED_CHECKS - probe_reserve_checks
+                if backlog_drain and not probe_hashes and self._hot_candidate(torrent):
+                    check_limit = self.MAX_ADD_STOPPED_CHECKS
+                if (len(self._checked_new) >= check_limit or
+                        key not in self._path_preflights and len(self._checked_new | self._path_preflights) >= check_limit):
+                    continue
+                size = self._candidate_size(torrent)
+                if size <= budget and len(selected) >= quota:
+                    continue
+                history = (self._has_guard_history(entry) or key in legacy or key in self._recovering_hashes
+                           or key in self._pack_preflights)
+                if (backlog_drain and size > budget and not history and len(oversize) >= self.MAX_ADD_STOPPED_CHECKS
+                        and (len(self._history_checks) >= self.MAX_ADD_STOPPED_CHECKS or not self._content_directory(torrent))):
+                    continue
+                cached_status, cached_files = self._files_cache.get(key, (None, ()))
+                if cached_status == 'READY' and self._paused_files_evidence_invalid(key):
+                    if self._has_selected_corrupted_progress(cached_files):
+                        self._corrupted_recheck_candidates[key] = torrent.added_on
+                        self._warn_corrupted_file_progress(torrent)
+                    self._defer_new(torrent, 'files')
+                    continue
+                added_sig = paths if paths else None
+                if added_sig:
+                    signatures.add(added_sig)
                 records = None
                 if size > budget and not history:
                     records = self._oversize_pack_records(torrent)
@@ -25582,9 +26215,10 @@ class QbOptimizerPlus(_PluginBase):
                     self._defer_new(torrent, 'files')
                     continue
                 paths = self._main_paths(torrent)
-                if not remaining or not math.isfinite(remaining) or not paths or (
-                        claimed.conflicts(paths) or self._path_conflict(paths, occupied, key)):
+                if not remaining or not math.isfinite(remaining) or not paths or claimed.conflicts(paths):
                     self._defer_new(torrent, 'path_conflict' if paths and remaining else 'files')
+                    continue
+                if self._new_path_blocked(downloader_obj, torrent, paths, occupied):
                     continue
                 if remaining > budget:
                     oversize.append((torrent, remaining))
@@ -25597,6 +26231,8 @@ class QbOptimizerPlus(_PluginBase):
             finally:
                 if added_sig and not kept_sig:
                     signatures.discard(added_sig)
+                if key not in measured:
+                    getattr(self, '_window_reserved_owners', {}).pop(key, None)
         oversize.sort(key=lambda pair: alerts.get(pair[0].hash, {}).get('ts') or 0)
         return selected, oversize[:self.MAX_ADD_STOPPED_CHECKS], measured, checks
 
@@ -25707,8 +26343,9 @@ class QbOptimizerPlus(_PluginBase):
         return chosen
 
     def _plan_group(self, group, limit, chosen, new_hashes, slots, start_paths, can_resume, *,
-                    cap_hashes=frozenset(), cap_slots=None):
-        """仅对求解所得任务核实冲突方并预留最终复核次数。冲突或解冻额满后用余量再选。"""
+                    cap_hashes=frozenset(), cap_slots=None, refused=None):
+        """仅对求解所得任务核实冲突方并预留最终复核次数。冲突或解冻额满后用余量再选。
+        refused 收集与名额、预算无关、本轮启动不了的任务。"""
         def planned_content(key):
             if key in self._content_pack_checked and key in self._content_tasks:
                 return self._predict_post_trim_keys(self._content_tasks[key])
@@ -25779,9 +26416,19 @@ class QbOptimizerPlus(_PluginBase):
         thaw = self._spool_thaw_slots
         if thaw is not None:
             thaw -= len(chosen & start_paths.keys())
+        if refused is not None:
+            for item in group:
+                k = item[0]
+                if k in chosen or k not in start_paths:
+                    continue
+                if (claimed.conflicts(start_paths[k]) or self._is_content_dup_isolated(k)
+                        or (can_resume and not getattr(can_resume, '_reserves_reads', False) and not can_resume(k))):
+                    refused.add(k)
         eligible = [i for i in group if i[0] not in chosen and i[1] <= limit]
         while eligible and limit > 0:
             available = max(0, slots - len(chosen & new_hashes))
+            if refused is not None:
+                refused.update(i[0] for i in eligible if i[0] in start_paths and claimed.conflicts(start_paths[i[0]]))
             eligible = [i for i in eligible if i[1] <= limit and (i[0] not in start_paths or
                         ((thaw is None or thaw > 0) and not claimed.conflicts(start_paths[i[0]])))]
             cap_available = None if cap_slots is None else max(0, cap_slots - len(chosen & cap_hashes))
@@ -25810,6 +26457,8 @@ class QbOptimizerPlus(_PluginBase):
                             or (thaw is not None and thaw <= 0)
                             or claimed.conflicts(paths) or (can_resume and not can_resume(key))):
                         rejected = True
+                        if refused is not None and (thaw is None or thaw > 0):
+                            refused.add(key)
                         continue
                     planned_keys.update(versions)
                     planned_seasons.update(seasons)
@@ -26136,19 +26785,48 @@ class QbOptimizerPlus(_PluginBase):
             and (not can_resume or can_resume(key)) and (deferred_check is None or not deferred_check(key))
             for key in new_unpicked | fin_unpicked)
 
+    def _old_large_last_tried(self, key, added_on=None):
+        """选中了却没启动成的也算试过，否则会一直排在最前面；按下载器与会话校验失败记录。"""
+        ran = self._schedule_entries('speed_ema_meta')
+        ema_ts = self._timestamp(ran.get(key, {}).get('ts'))
+        fail_ts = self._old_large_failed.get(key, 0)
+        if fail_ts:
+            meta = self._old_large_failed_meta.get(key)
+            if meta is not None and (meta[0] != self._current_downloader
+                                     or (added_on is not None and meta[1] != added_on)):
+                fail_ts = 0
+        return max(ema_ts, fail_ts)
+
+    def _record_old_large_failed(self, task, now):
+        key = task.hash
+        self._old_large_failed[key] = now
+        self._old_large_failed_meta[key] = (self._current_downloader, getattr(task, 'added_on', None))
+
+    def _old_large_room(self, picked, room):
+        """老大包还能用多少空位。没有在试的就直接放一个，空位多时再多放几个，并给新种留出余量。"""
+        trying = self._old_large_trying + picked
+        if trying >= self.SLOW_OLD_LARGE_MAX_TRIALS:
+            return 0
+        return max(0, room - (self.SLOW_OLD_LARGE_SPARE_BYTES if trying else 0))
+
     def _plan_old_large(self, pool_items, slow_probe_old, cooling, probes, remaining, chosen,
-                        admit_new_hashes, slots, start_paths, can_resume, recovery_new_hashes, cap_slots):
-        """逐个核实老大包，只有空盘时才允许从冷却任务中补位。"""
-        candidates = sorted((item for item in pool_items if item[0] in slow_probe_old and item[0] not in chosen),
-                            key=lambda item: (-item[2], item[0]))
-        for cooled in (False, True):
-            if cooled and (chosen or probes):
-                break
+                        admit_new_hashes, slots, start_paths, can_resume, recovery_new_hashes, cap_slots,
+                        *, passes=(False, True), added_on_map=None):
+        """逐个核实老大包，最久没试的排前面。只有空盘时才允许从冷却任务中补位，且只补一个。"""
+        candidates = sorted(
+            (item for item in pool_items if item[0] in slow_probe_old and item[0] not in chosen),
+            key=lambda item: (
+                self._old_large_last_tried(item[0], added_on_map.get(item[0]) if added_on_map else None),
+                -item[2], item[0],
+            ),
+        )
+        for cooled in passes:
             for candidate in candidates:
-                if len(chosen & slow_probe_old) >= self.SLOW_OLD_LARGE_MAX_PER_RUN:
+                room = self._old_large_room(len(chosen & slow_probe_old), remaining())
+                if not room or cooled and (chosen or probes):
                     return
                 if (candidate[0] in cooling) == cooled:
-                    self._plan_group([candidate], remaining(), chosen, admit_new_hashes, slots, start_paths,
+                    self._plan_group([candidate], room, chosen, admit_new_hashes, slots, start_paths,
                                      can_resume, cap_hashes=recovery_new_hashes, cap_slots=cap_slots)
 
     def _pick_big_task_reservation(self, info, running_hashes, start_paths, excluded, admit_cap,
@@ -26284,7 +26962,8 @@ class QbOptimizerPlus(_PluginBase):
                       recovery_new_hashes=None, admit_new_hashes=None,
                       fresh_lane=frozenset(), finisher=frozenset(), zombie=frozenset(),
                       slow_probe_old=frozenset(), unstartable=frozenset(),
-                      big_reserve_key=None, running_hashes=frozenset()):
+                      big_reserve_key=None, running_hashes=frozenset(), moving=frozenset(),
+                      old_large_running=frozenset()):
         """按冲刺/冷却、公平轮转、实测热种、试速、普通任务和慢速软配额分配。"""
         weights = {key: weight for key, weight, _ in items}
         chosen = set(forced)
@@ -26302,23 +26981,37 @@ class QbOptimizerPlus(_PluginBase):
             if ts is None or now_sel - ts < 300:
                 recent.add(key)
         slots = self._admission_slots()
-        reserve = reserve_slots = big_hold_reserve = 0
+        refused = set()
+        reserve = reserve_slots = big_hold_reserve = old_large_reserve = 0
         recovery_new_hashes = new_hashes if recovery_new_hashes is None else recovery_new_hashes
         admit_new_hashes = new_hashes if admit_new_hashes is None else admit_new_hashes
 
         def remaining():
-            return max(0, budget - sum(weights[h] for h in chosen) - reserve - big_hold_reserve)
+            return max(0, budget - sum(weights[h] for h in chosen) - reserve - big_hold_reserve - old_large_reserve)
 
         def select(group, limit):
             cap_slots = None if max_new_slots is None else max(0, max_new_slots - reserve_slots)
             self._plan_group([i for i in group if i[0] not in recent], limit, chosen, admit_new_hashes,
                              slots - reserve_slots, start_paths, can_resume,
-                             cap_hashes=recovery_new_hashes, cap_slots=cap_slots)
+                             cap_hashes=recovery_new_hashes, cap_slots=cap_slots, refused=refused)
 
         def has_slot(key):
             return ((key not in admit_new_hashes or len(chosen & admit_new_hashes) < slots)
                     and (max_new_slots is None or key not in recovery_new_hashes
                          or len(chosen & recovery_new_hashes) < max_new_slots))
+
+        def moving_reserve(avail):
+            """为预算内可容纳的在跑有速度慢种预留空间，避免被恢复模式或公平轮转中的无速度慢种挤掉。"""
+            if not moving or avail <= 0:
+                return 0
+            total = 0
+            for key, weight, _ in sorted(
+                (i for i in pool_items if i[0] in moving and i[0] not in chosen | dead | blocked and 0 < i[1] <= avail),
+                key=lambda item: (-item[2], item[0]),
+            ):
+                if total + weight <= avail:
+                    total += weight
+            return total
 
         if recovery_mode != 'normal':
             pool_items = [i for i in items if i[0] not in recovery_new_hashes or i[0] in forced] if block_new else items
@@ -26341,7 +27034,10 @@ class QbOptimizerPlus(_PluginBase):
             sunk_slow_groups = (([i for i in sunk_slow if i[0] not in zombie], [i for i in sunk_slow if i[0] in zombie])
                                 if zombie else (sunk_slow,))
             for group in sunk_slow_groups:
-                lim = max(0, min(remaining(), non_sprint_budget * self.SUNK_SLOW_BUDGET_SHARE
+                pre_old_large_reserve = (self.SLOW_OLD_LARGE_SPARE_BYTES
+                                         if len(chosen & (slow_probe_old | old_large_running)) >= 2 else 0)
+                avail_after_moving = max(0, remaining() - moving_reserve(remaining()) - pre_old_large_reserve)
+                lim = max(0, min(avail_after_moving, non_sprint_budget * self.SUNK_SLOW_BUDGET_SHARE
                                  - sum(weights[h] for h in chosen & slow)))
                 if lim > 0:
                     select([i for i in group if i[0] not in blocked], lim)
@@ -26349,7 +27045,11 @@ class QbOptimizerPlus(_PluginBase):
                                      for key, weight, _ in sunk_normal):
                 for group in sunk_slow_groups:
                     for cooling in (False, True):
-                        select([i for i in group if (i[0] in blocked) == cooling], remaining())
+                        pre_old_large_reserve = (self.SLOW_OLD_LARGE_SPARE_BYTES
+                                                 if len(chosen & (slow_probe_old | old_large_running)) >= 2 else 0)
+                        avail_after_moving = max(0, remaining() - moving_reserve(remaining()) - pre_old_large_reserve)
+                        if avail_after_moving > 0:
+                            select([i for i in group if (i[0] in blocked) == cooling], avail_after_moving)
         else:
             pool_items = items
             pool_weights = weights
@@ -26393,8 +27093,11 @@ class QbOptimizerPlus(_PluginBase):
                 if large and key in chosen:
                     large_quota -= pool_weights[key]
         if self._fair_round % self.SLOW_FAIR_INTERVAL == 0:
-            available = max(0, min(remaining(), non_sprint_budget * self.SLOW_BUDGET_SHARE
-                                   - sum(weights[h] for h in chosen & slow)) if competition else remaining())
+            pre_old_large_reserve = (self.SLOW_OLD_LARGE_SPARE_BYTES
+                                     if len(chosen & (slow_probe_old | old_large_running)) >= 2 else 0)
+            avail_after_moving = max(0, remaining() - moving_reserve(remaining()) - pre_old_large_reserve)
+            available = max(0, min(avail_after_moving, non_sprint_budget * self.SLOW_BUDGET_SHARE
+                                   - sum(weights[h] for h in chosen & slow)) if competition else avail_after_moving)
             waiting = [h for h in waiting_slow - chosen - blocked - dead - slow_probe_old
                        if h in pool_weights and pool_weights[h] <= available]
 
@@ -26426,34 +27129,54 @@ class QbOptimizerPlus(_PluginBase):
         ordinary = [i for i in normal if i[0] not in probes]
         for cooling in (False, True):
             select([i for i in ordinary if (i[0] in blocked) == cooling], remaining())
+
+        def settled():
+            """普通任务都已安置。启动不了的和装不下的不用等，空位可以给别的任务。"""
+            return all(key in chosen or key in refused or weight > budget for key, weight, _ in ordinary)
+
+        # 普通任务每轮都先选完；之后先保留预算内可容纳的有速度慢种，再把剩余 35% 软配额分给无速度慢种。
+        select([i for i in pool_items if i[0] in moving and i[0] not in dead], remaining())
         slow_items = [i for i in pool_items if i[0] in slow and i[0] not in chosen | dead | slow_probe_old]
         slow_groups = (([i for i in slow_items if i[0] not in zombie], [i for i in slow_items if i[0] in zombie])
                        if zombie else (slow_items,))
+        pre_old_large_reserve = (self.SLOW_OLD_LARGE_SPARE_BYTES
+                                 if len(chosen & (slow_probe_old | old_large_running)) >= 2 else 0)
         for group in slow_groups:
-            quota = max(0, min(remaining(), non_sprint_budget * self.SLOW_BUDGET_SHARE
+            quota = max(0, min(remaining() - pre_old_large_reserve, non_sprint_budget * self.SLOW_BUDGET_SHARE
                                - sum(weights[h] for h in chosen & slow)))
             if quota > 0:
                 select([i for i in group if i[0] not in blocked], quota)
-        if all(key in chosen or weight > budget for key, weight, _ in ordinary):
+
+        def select_old_large(passes):
+            if slow_probe_old and not self._has_actionable_priority(
+                    fresh_lane, new_hashes, finisher, block_new, chosen, unstartable, slow, dead, blocked,
+                    recent | idle | refused, start_paths, pool_weights, remaining(), has_slot, can_resume, probes=probes):
+                cap_slots = None if max_new_slots is None else max(0, max_new_slots - reserve_slots)
+                self._plan_old_large(pool_items, slow_probe_old, blocked | idle | recent, probes, remaining, chosen,
+                                     admit_new_hashes, slots - reserve_slots, start_paths, can_resume,
+                                     recovery_new_hashes, cap_slots, passes=passes)
+
+        kept = set(chosen)
+        # 老大包排在超出限额的慢种和死种前面，否则空位总被它们先填满，一直轮不到。
+        select_old_large((False,))
+        active_old_large_chosen = len(chosen & (slow_probe_old | old_large_running))
+        if active_old_large_chosen >= 2:
+            # 达到或维持至少两个老大包在试跑时，持续为新种预留 20 GB，不能被后续慢种/死种/跨轮补位吃掉。
+            old_large_reserve = min(remaining(), self.SLOW_OLD_LARGE_SPARE_BYTES)
+        if settled():
             for group in slow_groups:
                 for cooling in (False, True):
                     select([i for i in group if (i[0] in blocked) == cooling], remaining())
         if recent and not chosen and not probes:
             recent, idle = set(), recent
             select([item for item in pool_items if item[0] in idle - dead - slow_probe_old], remaining())
-        # 非慢档死种只可在正常任务与试速都已安置时捡余量。
-        if dead and not probes and all(h in chosen or w > budget for h, w, _ in ordinary):
-            select([item for item in pool_items if item[0] in dead - slow], remaining())
-        if slow_probe_old and not self._has_actionable_priority(
-                fresh_lane, new_hashes, finisher, block_new, chosen, unstartable, slow, dead, blocked,
-                recent | idle, start_paths, pool_weights, remaining(), has_slot, can_resume, probes=probes):
-            cap_slots = None if max_new_slots is None else max(0, max_new_slots - reserve_slots)
-            self._plan_old_large(pool_items, slow_probe_old, blocked | idle | recent, probes, remaining, chosen,
-                                 admit_new_hashes, slots - reserve_slots, start_paths, can_resume,
-                                 recovery_new_hashes, cap_slots)
-        return dict(chosen=chosen, probe_hashes=probes, probe_reserve_bytes=reserve,
+        # 死种（含又慢又没人做种的）只可在正常任务与试速都已安置时捡余量。
+        if dead and not probes and settled():
+            select([item for item in pool_items if item[0] in dead - slow_probe_old], remaining())
+        select_old_large((True,))
+        return dict(chosen=chosen, spare=chosen - kept, probe_hashes=probes, probe_reserve_bytes=reserve,
                     probe_reserve_slots=reserve_slots, probe_reserve_checks=checks,
-                    big_reserve_bytes=big_hold_reserve)
+                    big_reserve_bytes=big_hold_reserve, old_large_reserve_bytes=old_large_reserve)
 
     def _recheck_identity(self, torrent, files):
         return (torrent.added_on, torrent.name, self._session_paths(torrent),
@@ -26612,6 +27335,9 @@ class QbOptimizerPlus(_PluginBase):
             elif self._is_downloading_state(torrent):
                 running.append(torrent)
 
+        # 认不出集号的只能人工启动，不占候选名额，也不算在等空位。
+        waiting_episode = {t.hash for t in new if self._awaiting_episode_number(t.hash)}
+        new = [t for t in new if t.hash not in waiting_episode]
         if all_moved_skipped:
             self._inc_metric('admission', 'attempts', 0)
         running_weights = {}
@@ -26692,12 +27418,14 @@ class QbOptimizerPlus(_PluginBase):
             downloader_obj, new, wait_credit, occupied, raw_budget_bytes, quota, backlog_drain,
             probe_reserve_checks=initial_checks, priority_sunk_hashes=priority_sunk_hashes)
         if getattr(self, '_metrics', None) is not None:
-            self._update_metric('admission', waiting=len(new), window=len(window), oversize=len(oversize),
+            self._update_metric('admission', waiting=len(new), waiting_episode=len(waiting_episode),
+                                               window=len(window), oversize=len(oversize),
                                                running=len(running), paused=len(paused), quota=quota)
             self._inc_metric('rejected', 'oversize', len(oversize))
         self._phase('select')
-        if new:
-            logger.info(f"{prefix}添加即停止待调度 {len(new)} 个，本轮候选 {len(window)} 个，首次接管上限 {quota} 个")
+        if new or waiting_episode:
+            logger.info(f"{prefix}添加即停止待调度 {len(new)} 个，本轮候选 {len(window)} 个，首次接管上限 {quota} 个"
+                        + (f"；另有 {len(waiting_episode)} 个认不出集号，等人工确认" if waiting_episode else ''))
         items = []
         info = {}
         completing = {}
@@ -26769,7 +27497,7 @@ class QbOptimizerPlus(_PluginBase):
             if not is_running:
                 paths = self._main_paths(torrent)
                 conflict = self._path_conflict(paths, occupied, key)
-                if not paths or self._spool_thaw_slots == 0 or (conflict and key not in paused_by_plugin):
+                if not paths or self._spool_thaw_slots == 0:
                     measured.discard(torrent.hash)
                     continue
                 start_paths[key] = paths
@@ -27034,10 +27762,11 @@ class QbOptimizerPlus(_PluginBase):
                     if not ok_c:
                         local_verified[key] = False
                         return False
-                    if self._resume_owner_reads + max(floor, local_reserved[0] + conf_c) > self.MAX_RESUME_OWNER_READS:
+                    final_need_c = self._resume_final_read_cost(conf_c)
+                    if self._resume_owner_reads + max(floor, local_reserved[0] + final_need_c) > self.MAX_RESUME_OWNER_READS:
                         local_verified[key] = False
                         return False
-                    local_reserved[0] += conf_c
+                    local_reserved[0] += final_need_c
                     local_verified[key] = True
                     return True
                 prev_res = self._resume_reserved_reads
@@ -27056,6 +27785,7 @@ class QbOptimizerPlus(_PluginBase):
                 local_verified[key] = ok
                 return ok
 
+            _can._reserves_reads = True
             return _can, local_reserved
 
         can_resume, base_plan_reserved_ref = make_plan_can_resume(floor=0)
@@ -27153,10 +27883,33 @@ class QbOptimizerPlus(_PluginBase):
                 recovery_new_hashes = recovery_new_hashes - fresh_lane
 
         slow_probe_old = set()
+
+        def _is_moving_slow(h):
+            task_m = info[h][0]
+            live_mbps = (self._first_int_attr(task_m, ['dlspeed']) or 0) / 1024 ** 2
+            if live_mbps >= self.SLOW_TRIAL_FAIL_MBPS:
+                return True
+            if download_limited:
+                return False
+            ema_row = ema_meta.get(h, {})
+            ema_ts = self._timestamp(ema_row.get('ts'))
+            if ema_row.get('added_on') != task_m.added_on or not 0 <= now - ema_ts <= self.SWITCH_COOLDOWN:
+                return False
+            return (self._active_speed(task_m) or 0) >= self.SLOW_TRIAL_FAIL_MBPS
+
+        moving = {h for h in (slow & running_hashes) - dead_hashes - trial_failures if _is_moving_slow(h)}
+        trials = self._schedule_entries('slow_trial_state')
+        old_large_trying_hashes = {
+            h for h in (slow & running_hashes) - moving - trial_failures
+            if info[h][1] > self.LARGE_TASK_BYTES and self._is_confirmed_old_task(info[h][0], now)
+            and now - self._timestamp(trials.get(h, {}).get('resumed_at')) < self.SLOW_OLD_LARGE_TRIAL_SECONDS
+        }
+        self._old_large_trying = len(old_large_trying_hashes)
         hard_unstartable = (running_hashes | guarded | unstartable_guard | pending | self._protected_hashes
                             | self._recovering_hashes | yield_cooling | fresh_slow_cooling | dead_hashes)
         if self._fresh_fast_track:
-            for key in slow - running_hashes - finisher_hashes - fresh_lane - hot - dead_hashes - guarded - unstartable_guard:
+            # 没人做种的老大包也排进来，否则慢种和死种两边都不收，停下后再也不会重试。
+            for key in slow - running_hashes - finisher_hashes - fresh_lane - hot - guarded - unstartable_guard:
                 task = info[key][0]
                 if info[key][4] > self.LARGE_TASK_BYTES and self._is_confirmed_old_task(task, now):
                     active_ema = self._active_speed(task)
@@ -27289,8 +28042,77 @@ class QbOptimizerPlus(_PluginBase):
                                  forced, admit_new_hashes, quota, start_paths, can_resume,
                                  cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
             forced_weight = sum(info[h][4] for h in forced - sprint)
-            for key in resumed:
-                if key not in stalled and key not in forced and key not in fresh_slow_cooling and forced_weight + info[key][4] <= budget_bytes:
+            # 没速度的慢种和死种不能借刚恢复的保护期占住有速度的慢种的位置，捡空位启动的还要给等着的新种让位。
+            motionless = (slow | dead_hashes) - moving
+            waiting_new = fresh_lane | (set() if effective_block_new else new_hashes)
+            dl_now = self._current_downloader
+            session_tracked_hashes = {h_k for _, h_k in self._spare_started_sessions}
+            active_spare = {
+                h for h in self._spare_started
+                if h in info and (
+                    self._spare_started_sessions.get((dl_now, h)) == info[h][0].added_on
+                    if h in session_tracked_hashes
+                    else True
+                )
+            }
+
+            def _held_bytes(first_set, avail_budget, current_forced):
+                if not first_set or avail_budget <= 0:
+                    return 0
+                new_left = max(0, quota - len(current_forced & admit_new_hashes))
+                cap_left = (None if max_new_slots is None
+                            else max(0, max_new_slots - len(current_forced & recovery_new_hashes)))
+                thaw_left = (None if self._spool_thaw_slots is None
+                             else max(0, self._spool_thaw_slots - len(current_forced & start_paths.keys())))
+                claimed_h = _PathIndex()
+                for fk in current_forced & start_paths.keys():
+                    claimed_h.update(start_paths[fk])
+                pool_h = []
+                for h, w, v in candidates:
+                    if (h not in first_set or h in current_forced or w <= 0 or w > avail_budget
+                            or h in stalled | dead_hashes | guarded | unstartable_guard | blocked
+                            | yield_cooling | fresh_slow_cooling):
+                        continue
+                    if h in start_paths:
+                        if thaw_left is not None and thaw_left <= 0:
+                            continue
+                        if claimed_h.conflicts(start_paths[h]):
+                            continue
+                        if h in owner_checks and resume_evidence_cache.get(h, (True, 0))[0] is False:
+                            continue
+                    pool_h.append((h, w, v))
+                if not pool_h:
+                    return 0
+                total = 0
+                for h, w, _ in sorted(pool_h, key=lambda item: (-item[2], item[0])):
+                    if total + w > avail_budget:
+                        continue
+                    if h in start_paths:
+                        if thaw_left is not None and thaw_left <= 0:
+                            continue
+                        if claimed_h.conflicts(start_paths[h]):
+                            continue
+                    if h in admit_new_hashes and new_left <= 0:
+                        continue
+                    if cap_left is not None and h in recovery_new_hashes and cap_left <= 0:
+                        continue
+                    total += w
+                    if h in start_paths:
+                        claimed_h.update(start_paths[h])
+                        if thaw_left is not None:
+                            thaw_left -= 1
+                    if h in admit_new_hashes:
+                        new_left -= 1
+                    if cap_left is not None and h in recovery_new_hashes:
+                        cap_left -= 1
+                return total
+
+            for key in sorted(resumed, key=lambda h: h in active_spare):
+                first = set() if key not in motionless else moving | waiting_new if key in active_spare else moving
+                avail_after_forced = max(0, budget_bytes - forced_weight)
+                held = _held_bytes(first, avail_after_forced, forced)
+                if (key not in stalled and key not in forced and key not in fresh_slow_cooling
+                        and forced_weight + info[key][4] + held <= budget_bytes):
                     forced.add(key)
                     forced_weight += info[key][4]
             small_finisher_reserve = 0
@@ -27332,7 +28154,8 @@ class QbOptimizerPlus(_PluginBase):
                                       admit_new_hashes=admit_new_hashes, fresh_lane=fresh_lane,
                                       finisher=finisher_hashes, zombie=zombie_hashes,
                                       slow_probe_old=slow_probe_old, unstartable=hard_unstartable,
-                                      big_reserve_key=big_reserve_key, running_hashes=running_hashes)
+                                      big_reserve_key=big_reserve_key, running_hashes=running_hashes, moving=moving,
+                                      old_large_running=old_large_trying_hashes)
             if not yielding or plan['chosen'] - running_hashes - selected_slow - dead_hashes - guarded - blocked:
                 break
         base_slow_before_update = set(slow)
@@ -27396,10 +28219,29 @@ class QbOptimizerPlus(_PluginBase):
                                for t, r in new_oversize])
                            + "\n建议清理磁盘空间；要优先下载的种子可打上 keep 标签")
 
+        def _sync_spare_started(still_running, newly_spare=()):
+            dl = self._current_downloader
+            new_set = set(newly_spare) & set(still_running)
+            for h in new_set:
+                if h in info:
+                    self._spare_started_sessions[(dl, h)] = info[h][0].added_on
+            for dl_k, h_k in list(self._spare_started_sessions):
+                if dl_k != dl:
+                    continue
+                if h_k not in still_running:
+                    self._spare_started_sessions.pop((dl_k, h_k), None)
+                elif h_k in info and self._spare_started_sessions.get((dl_k, h_k)) != info[h_k][0].added_on:
+                    self._spare_started_sessions.pop((dl_k, h_k), None)
+            tracked_all = {h_k for _, h_k in self._spare_started_sessions}
+            bare_kept = {h for h in self._spare_started if h not in tracked_all and h in still_running}
+            self._spare_started = tracked_all | bare_kept | {h for h in new_set if h not in info}
+
         if unknown and raw_total_running <= raw_budget_bytes and not self._emergency_low_disk:
+            _sync_spare_started(running_hashes)
             self._skip_probe('weight_unknown')
             return False
         if not items and not backlog_drain and not (running_hashes & fresh_slow_cooling):
+            _sync_spare_started(running_hashes)
             resume_magnets()
             self._skip_probe('weight_unknown' if unknown else 'budget' if budget_bytes <= 0 else 'quota' if not quota else 'empty')
             report_budget()
@@ -27408,6 +28250,7 @@ class QbOptimizerPlus(_PluginBase):
         if (not trial_failures and not backlog_drain and raw_total_running - sprint_weight <= budget_bytes and not paused and not window
                 and completing.keys() <= sprint and not (effective_block_new and running_hashes & recovery_new_hashes)
                 and not (running_hashes & fresh_slow_cooling)):
+            _sync_spare_started(running_hashes)
             release_running_escapes(running_hashes)
             resume_magnets()
             self._skip_probe('weight_unknown' if unknown else 'no_waiting')
@@ -27422,7 +28265,7 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f"{prefix}保持下载的种子共需{StringUtils.str_filesize(forced_weight)}，已超过可用预算，其它种子将全部暂停")
 
         probe_hashes = set()
-        reserve_bytes = reserve_slots = reserve_checks = big_hold_bytes = 0
+        reserve_bytes = reserve_slots = reserve_checks = big_hold_bytes = old_large_reserve_bytes = 0
         recent_pauses = set()
         for h in blocked:
             h_ts = self._safe_switch_ts(switch_ts.get(h), now)
@@ -27434,27 +28277,42 @@ class QbOptimizerPlus(_PluginBase):
         invalidated_subs = set()
         winning_plan_reserved = base_plan_reserved_ref[0]
         low_big_hold_ref = [0]
+        low_old_large_reserve_ref = [0]
 
         def _plan_low_backlog_selection(plan_items, plan_forced, plan_sprint, plan_budget, plan_can_resume, *, log_refill=True):
             sel_chosen = plan_forced.copy()
             low_big_hold_ref[0] = 0
+            low_old_large_reserve_ref[0] = 0
             plan_forced_w = sum(info[h][4] for h in plan_forced - plan_sprint)
             elig = [i for i in plan_items if i[0] not in recovery_new_hashes] if effective_block_new else plan_items
             pool_it = [i for i in elig if i[0] not in slow_probe_old] if slow_probe_old else elig
+            defer_slow = bool(slow_probe_old or len(old_large_trying_hashes) >= 2)
+            paused_slow_pool = ([i for i in pool_it if i[0] in slow and i[0] not in dead_hashes
+                                 and i[0] not in moving and i[0] not in running_hashes]
+                                if defer_slow else [])
+            paused_slow_set = {i[0] for i in paused_slow_pool}
+            non_dead_pool = [i for i in pool_it if i[0] not in dead_hashes and i[0] not in paused_slow_set]
+            dead_pool = [i for i in pool_it if i[0] in dead_hashes]
             big_hold_local = 0
             if recovery_mode != 'normal':
-                sunk_pool = [i for i in pool_it if i[0] in sunk_hashes and i[0] not in dead_hashes]
-                rest_pool = [i for i in pool_it if i[0] not in sunk_hashes or i[0] in dead_hashes]
+                sunk_pool = [i for i in non_dead_pool if i[0] in sunk_hashes]
+                rest_pool = [i for i in non_dead_pool if i[0] not in sunk_hashes]
+                sunk_fast = [i for i in sunk_pool if i[0] not in slow]
+                sunk_slow_idle = [i for i in sunk_pool if i[0] in slow and i[0] not in moving]
+                moving_pool = [i for i in non_dead_pool if i[0] in moving]
                 if finisher_hashes or fresh_lane or zombie_hashes:
                     groups = (
-                        [i for i in pool_it if i[0] in finisher_hashes and i[0] not in dead_hashes],
-                        [i for i in sunk_pool if i[0] not in finisher_hashes | zombie_hashes],
-                        [i for i in rest_pool if i[0] in fresh_lane],
-                        [i for i in sunk_pool if i[0] in zombie_hashes],
-                        [i for i in rest_pool if i[0] not in fresh_lane],
+                        [i for i in non_dead_pool if i[0] in finisher_hashes],
+                        [i for i in sunk_fast if i[0] not in finisher_hashes | zombie_hashes],
+                        [i for i in rest_pool if i[0] in fresh_lane and i[0] not in finisher_hashes | moving],
+                        [i for i in moving_pool if i[0] not in finisher_hashes],
+                        [i for i in sunk_slow_idle if i[0] not in finisher_hashes | zombie_hashes],
+                        [i for i in sunk_fast if i[0] in zombie_hashes and i[0] not in finisher_hashes],
+                        [i for i in sunk_slow_idle if i[0] in zombie_hashes and i[0] not in finisher_hashes],
+                        [i for i in rest_pool if i[0] not in fresh_lane | finisher_hashes | moving],
                     )
                 else:
-                    groups = (sunk_pool, rest_pool)
+                    groups = (sunk_fast, moving_pool, sunk_slow_idle, [i for i in rest_pool if i[0] not in moving])
                 for group in groups:
                     for cooling_flag in (False, True):
                         leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
@@ -27473,20 +28331,20 @@ class QbOptimizerPlus(_PluginBase):
                                             f"{len(refill)}个暂停冷却中的种子提前恢复")
             else:
                 if (big_reserve_key and big_reserve_key not in sel_chosen | blocked | slow | dead_hashes
-                        and any(i[0] == big_reserve_key for i in pool_it)):
+                        and any(i[0] == big_reserve_key for i in non_dead_pool)):
                     # 先保留所有非死种在跑（含健康慢速在跑）及收尾/快车道，再接纳或为粘性大包预留余量（P1-1）
                     for grp in (
-                        [i for i in pool_it if i[0] in finisher_hashes and i[0] not in dead_hashes | blocked],
-                        [i for i in pool_it if i[0] in fresh_lane and i[0] not in finisher_hashes | blocked],
-                        [i for i in pool_it if i[0] in running_hashes and i[0] not in slow | dead_hashes | blocked],
-                        [i for i in pool_it if i[0] in running_hashes and i[0] in slow and i[0] not in dead_hashes | blocked],
+                        [i for i in non_dead_pool if i[0] in finisher_hashes and i[0] not in blocked],
+                        [i for i in non_dead_pool if i[0] in fresh_lane and i[0] not in finisher_hashes | blocked],
+                        [i for i in non_dead_pool if i[0] in running_hashes and i[0] not in slow | blocked],
+                        [i for i in non_dead_pool if i[0] in running_hashes and i[0] in slow and i[0] not in blocked],
                     ):
                         left_b = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
                         if left_b > 0 and grp:
                             self._plan_group(grp, left_b, sel_chosen, admit_new_hashes, quota, start_paths,
                                              plan_can_resume, cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
                     left_b = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
-                    big_item = next((i for i in pool_it if i[0] == big_reserve_key), None)
+                    big_item = next((i for i in non_dead_pool if i[0] == big_reserve_key), None)
                     if big_item is not None and big_item[0] not in sel_chosen:
                         if big_item[1] <= left_b:
                             self._plan_group([big_item], left_b, sel_chosen, admit_new_hashes, quota, start_paths,
@@ -27496,10 +28354,10 @@ class QbOptimizerPlus(_PluginBase):
                             low_big_hold_ref[0] = big_hold_local
                 if big_hold_local == 0 and (finisher_hashes or fresh_lane or zombie_hashes):
                     groups = (
-                        [i for i in pool_it if i[0] in finisher_hashes and i[0] not in dead_hashes],
-                        [i for i in pool_it if i[0] in fresh_lane and i[0] not in finisher_hashes],
-                        [i for i in pool_it if i[0] not in finisher_hashes | fresh_lane | zombie_hashes],
-                        [i for i in pool_it if i[0] in zombie_hashes and i[0] not in finisher_hashes],
+                        [i for i in non_dead_pool if i[0] in finisher_hashes],
+                        [i for i in non_dead_pool if i[0] in fresh_lane and i[0] not in finisher_hashes],
+                        [i for i in non_dead_pool if i[0] not in finisher_hashes | fresh_lane | zombie_hashes],
+                        [i for i in non_dead_pool if i[0] in zombie_hashes and i[0] not in finisher_hashes],
                     )
                     for cooling_flag in (False, True):
                         if cooling_flag and not blocked:
@@ -27520,13 +28378,13 @@ class QbOptimizerPlus(_PluginBase):
                                             f"{len(refill)}个暂停冷却中的种子提前恢复")
                 elif big_hold_local == 0:
                     plan_used = sum(info[h][4] for h in sel_chosen - plan_sprint)
-                    self._plan_group([i for i in pool_it if i[0] not in blocked], max(0, plan_budget - plan_used),
+                    self._plan_group([i for i in non_dead_pool if i[0] not in blocked], max(0, plan_budget - plan_used),
                                      sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
                                      cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
                     leftover = plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint)
                     before_refill = sel_chosen.copy()
                     if blocked:
-                        self._plan_group([i for i in pool_it if i[0] in blocked], leftover, sel_chosen,
+                        self._plan_group([i for i in non_dead_pool if i[0] in blocked], leftover, sel_chosen,
                                          admit_new_hashes, quota, start_paths, plan_can_resume,
                                          cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
                     refill = sel_chosen - before_refill
@@ -27548,20 +28406,41 @@ class QbOptimizerPlus(_PluginBase):
                         remaining_budget(), has_slot, plan_can_resume):
                     self._plan_old_large(elig, slow_probe_old, blocked | recent_pauses, probe_hashes,
                                          remaining_budget, sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
-                                         recovery_new_hashes, max_new_slots)
+                                         recovery_new_hashes, max_new_slots,
+                                         added_on_map={h: info[h][0].added_on for h in slow_probe_old if h in info})
+            low_old_large_reserve = 0
+            if big_hold_local == 0 and len(sel_chosen & (slow_probe_old | old_large_trying_hashes)) >= 2:
+                rem_after_old = max(0, plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint))
+                low_old_large_reserve = min(rem_after_old, self.SLOW_OLD_LARGE_SPARE_BYTES)
+            low_old_large_reserve_ref[0] = low_old_large_reserve
+            for tail_pool in (paused_slow_pool, dead_pool):
+                if tail_pool and big_hold_local == 0:
+                    for cooling_flag in (False, True):
+                        if cooling_flag and not blocked:
+                            continue
+                        leftover = max(0, plan_budget - sum(info[h][4] for h in sel_chosen - plan_sprint) - low_old_large_reserve)
+                        if leftover <= 0:
+                            break
+                        self._plan_group([i for i in tail_pool if (i[0] in blocked) == cooling_flag], leftover,
+                                         sel_chosen, admit_new_hashes, quota, start_paths, plan_can_resume,
+                                         cap_hashes=recovery_new_hashes, cap_slots=max_new_slots)
             return sel_chosen
 
+        planned_spare = set()
         if backlog_drain:
             chosen = plan['chosen']
+            planned_spare = set(plan['spare'])
             probe_hashes = plan['probe_hashes']
             reserve_bytes = plan['probe_reserve_bytes']
             reserve_slots = plan['probe_reserve_slots']
             reserve_checks = plan['probe_reserve_checks']
             big_hold_bytes = plan.get('big_reserve_bytes', 0)
+            old_large_reserve_bytes = plan.get('old_large_reserve_bytes', 0)
             winning_plan_reserved = base_plan_reserved_ref[0]
         else:
             chosen = _plan_low_backlog_selection(items, forced, sprint, budget_bytes, can_resume, log_refill=True)
             big_hold_bytes = low_big_hold_ref[0]
+            old_large_reserve_bytes = low_old_large_reserve_ref[0]
             base_plan_reserved = base_plan_reserved_ref[0]
             winning_plan_reserved = base_plan_reserved
             # 低积压下已确认持续停滞的冲刺/慢任务按最小让位、零连带停种和只读预检安全让位（Spec v7 P1-C/E/F/G）
@@ -27610,6 +28489,7 @@ class QbOptimizerPlus(_PluginBase):
                         budget_bytes=t_budget, forced=t_forced, forced_weight=t_forced_w,
                         extra_subs=valid_extra, plan_reserved=t_res_ref[0],
                         big_hold_bytes=low_big_hold_ref[0],
+                        old_large_reserve_bytes=low_old_large_reserve_ref[0],
                     )
 
                 best_trial = eval_low_backlog_yield(set(low_yield_pool), floor=max(base_plan_reserved, incumbent_reserved))
@@ -27710,6 +28590,7 @@ class QbOptimizerPlus(_PluginBase):
                         low_yield_valid_subs = list(pre_valid_subs)
                         winning_plan_reserved = best_trial['plan_reserved']
                         big_hold_bytes = best_trial.get('big_hold_bytes', 0)
+                        old_large_reserve_bytes = best_trial.get('old_large_reserve_bytes', 0)
                     else:
                         # 预检不通过，彻底回退基线（零停种）并过滤已失效基线替补
                         chosen = base_snapshot['chosen'] - invalidated_subs
@@ -28112,6 +28993,9 @@ class QbOptimizerPlus(_PluginBase):
                 logger.error(f"{prefix}恢复异常: {torrent.name}, 错误: {e}")
                 break
 
+        for failed_h in failed_resume & slow_probe_old:
+            if failed_h in info:
+                self._record_old_large_failed(info[failed_h][0], now)
         # 低积压让位结束后先按真实占用校准 spare，彻底消除失败回加/提前中止的幽灵余量（P0-1）
         if active_low_yield_set:
             spare = _real_post_resume_spare()
@@ -28189,13 +29073,18 @@ class QbOptimizerPlus(_PluginBase):
                           - recovery_new_hashes - self._attempted_starts - invalidated_subs)
         if not self._admission_slots():
             available_sunk -= new_hashes
+        sunk_spare = max(0, spare - old_large_reserve_bytes)
         if (recovery_mode != 'normal' and refill_needed and not pause_failed and not unknown
-                and not self._uncertain_start and self._spool_thaw_slots != 0 and spare > 0
+                and not self._uncertain_start and self._spool_thaw_slots != 0 and sunk_spare > 0
                 and time.monotonic() < self._round_deadline):
             sunk_refill = sorted(
                 (h for h in available_sunk - chosen
-                 if h in item_map and (h not in slow or h in active_slow) and 0 < info[h][4] <= spare and can_resume(h)),
-                key=lambda h: (-item_map[h][1] / max(item_map[h][0], 1), -item_map[h][1], h),
+                 if h in item_map and (h not in slow or h in active_slow) and 0 < info[h][4] <= sunk_spare and can_resume(h)),
+                key=lambda h: (
+                    (1, self._old_large_last_tried(h, info[h][0].added_on), -item_map[h][1], h)
+                    if h in slow_probe_old
+                    else (0, -item_map[h][1] / max(item_map[h][0], 1), -item_map[h][1], h)
+                ),
             )
 
             def refill_has_slot(h):
@@ -28203,13 +29092,14 @@ class QbOptimizerPlus(_PluginBase):
                         and (h not in recovery_new_hashes or not (effective_block_new or cap_full())))
 
             for key in sunk_refill:
-                if (spare <= 0 or self._uncertain_start or self._spool_thaw_slots == 0
+                sunk_avail = max(0, spare - old_large_reserve_bytes)
+                if (sunk_avail <= 0 or self._uncertain_start or self._spool_thaw_slots == 0
                         or time.monotonic() >= self._round_deadline):
                     break
-                if info[key][4] > spare:
+                if info[key][4] > sunk_avail:
                     continue
                 if key in slow_probe_old:
-                    if len((chosen - running_hashes) & slow_probe_old) >= self.SLOW_OLD_LARGE_MAX_PER_RUN:
+                    if info[key][4] > self._old_large_room(len((chosen - running_hashes) & slow_probe_old), spare):
                         continue
                     if self._has_actionable_priority(
                             fresh_lane, new_hashes, finisher_hashes, effective_block_new, chosen, hard_unstartable,
@@ -28221,10 +29111,11 @@ class QbOptimizerPlus(_PluginBase):
                 torrent = info[key][0]
                 if active_low_yield_set:
                     spare = min(spare, _real_post_resume_spare())
-                    if spare <= 0 or info[key][4] > spare:
+                    sunk_avail = max(0, spare - old_large_reserve_bytes)
+                    if sunk_avail <= 0 or info[key][4] > sunk_avail:
                         continue
                 before = self._spool_reserved
-                if start_main(torrent, spare):
+                if start_main(torrent, sunk_avail):
                     used_bytes = self._spool_reserved - before
                     spare = min(spare - used_bytes, _real_post_resume_spare()) if active_low_yield_set else spare - used_bytes
                     chosen_size += used_bytes
@@ -28232,7 +29123,12 @@ class QbOptimizerPlus(_PluginBase):
                     paused_by_plugin.discard(key)
                     switch_ts[key] = {'ts': now, 'action': 'resume'}
                     chosen.add(key)
+                    if len(chosen & (slow_probe_old | old_large_trying_hashes)) >= 2:
+                        old_large_reserve_bytes = max(old_large_reserve_bytes, min(spare, self.SLOW_OLD_LARGE_SPARE_BYTES))
                     resumed_names.append(f"• {self._name(torrent.name)}\n  沉没盘优先恢复 · 还需 {StringUtils.str_filesize(info[key][1])}")
+                elif (key in slow_probe_old and self._last_start_status != 'uncertain'
+                      and self._last_start_reason not in ('deadline', 'disk_recovery')):
+                    self._record_old_large_failed(torrent, now)
         has_unplaced_sunk = False
         if effective_block_new:
             ready = []
@@ -28308,6 +29204,9 @@ class QbOptimizerPlus(_PluginBase):
                 elif self._last_start_reason != 'disk_recovery':
                     self._defer_new(torrent, self._last_start_reason)
 
+        still_running_after = (running_hashes - confirmed_paused.keys()) | actually_started
+        newly_spare = (planned_spare | slow_probe_old) & actually_started & still_running_after
+        _sync_spare_started(still_running_after, newly_spare)
         self._finalize_big_task_reservation(
             big_reserve_key, big_reserve_pending, big_reserve_dirty,
             actually_started=actually_started, to_resume=to_resume, info=info, now=now,
@@ -31677,8 +32576,8 @@ class QbOptimizerPlus(_PluginBase):
                                 ('enable_library_dup_guard', '拦截自动订阅同版本已入库任务并限制并发重复下载'),
                                 ('enable_library_dup_auto_delete', '默认暂停并标记「已入库防重」。开启后，持续命中 24 小时的零载荷任务仅删除记录，保留文件'),
                                 ('enable_library_dup_partial_clean', '已入库防重半成品清理（持续命中 24 小时且经四重 FUSE/邻居核验后连文件清退）'),
-                                ('dedupe_movie_by_resolution', '电影同分辨率合并画质防重（4K/1080p 各仅保留最佳一版，优先 DV > HDR > SDR）'),
-                                ('dedupe_tv_by_resolution', '剧集同分辨率合并画质防重（4K/1080p 各仅保留最佳一版，优先 DV > HDR > SDR）'),
+                                ('dedupe_movie_by_resolution', '电影同分辨率合并画质防重（4K/1080p 各仅保留最佳一版，优先 DV > HDR > SDR；已有 1080p 及以上时不再下 720p）'),
+                                ('dedupe_tv_by_resolution', '剧集同分辨率合并画质防重（4K/1080p 各仅保留最佳一版，优先 DV > HDR > SDR；已有 1080p 及以上时不再下 720p）'),
                                 ('enable_unkeyed_file_rescue', '未识别任务按真实文件名/60天同集/媒体库目录补全判重（无集号剧集仅提醒不自启）'),
                                 ('enable_big_task_reservation', '大任务防饥饿（慢速在跑按 1 小时占预算，等满 24 小时大包单席预留）'),
                                 ('spool_status_file', '上传水位采样文件'),
