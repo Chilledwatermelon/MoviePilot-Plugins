@@ -670,12 +670,12 @@ class LibraryFolderCacheTests(LibraryFolderCase):
         self.assertFalse(root)
         self.round(1)
         rebuilt = len(root)
-        self.assertGreaterEqual(rebuilt, 1)
+        self.assertIn(rebuilt, (2, 3))
         self.assertEqual((len(show), len(film)), (1, 0))
         self.advance(self.p.LIBRARY_DIR_INDEX_QUICK_TTL + 1)
         self.p._quick_mode = True
         self.p._get_library_tmdb_dir_index(self.clock.monotonic() + 9)
-        self.assertGreater(len(root), rebuilt)
+        self.assertIn(len(root) - rebuilt, (2, 3))
 
     def test_running_task_reuses_recent_miss_but_confirms_hit_live(self):
         self.task.state = 'downloading'
