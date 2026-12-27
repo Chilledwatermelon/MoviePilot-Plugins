@@ -308,8 +308,9 @@ class RootProbeTests(ContentCase):
             rpc.reset_mock()
             missing = str(self.library / 'missing')
             self.assertFalse(self.p._content_dest_exists(missing, end))
+            # 查不到文件时再看一眼根目录，防止查的过程中媒体库断开。
             self.assertEqual([c.args[0] for c in rpc.call_args_list],
-                             [self.p._root_dir_ready, os.path.isfile, os.stat])
+                             [self.p._root_dir_ready, os.path.isfile, os.stat, self.p._root_dir_ready])
 
     def test_deadline_blocks_each_subsequent_probe(self):
         dest = str(self.library / 'missing')

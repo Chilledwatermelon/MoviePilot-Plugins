@@ -132,7 +132,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.52"
+    plugin_version = "1.12.53"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -554,6 +554,7 @@ class QbOptimizerPlus(_PluginBase):
         self._shared_owner_files_cache = {}
 
     def _reset_run_state(self):
+        self._run_round_seq = getattr(self, '_run_round_seq', 0) + 1
         if self._cleanup_deadline == math.inf:
             self._replacement_searches = self._dedupe_groups = self._dedupe_members = 0
         self._guard_dirty = False
@@ -769,9 +770,13 @@ class QbOptimizerPlus(_PluginBase):
         self._quick_untagged_cursor.clear()
         self._dest_exists_positive_cache = {}
         self._dest_exists_soft_grace = set()
+        self._reg_file_positive_cache = {}
         self._quick_content_warm_cache = {}
         self._library_tmdb_dir_scan_cache = {}
         self._library_tmdb_dir_index_cache = None
+        self._library_cat_empty_pending = {}
+        self._library_dir_empty_pending = {}
+        self._library_dir_known_nonempty = set()
         self._recovery_count = 0
         self._file_progress_recheck_used = 0
         self._library_dup_deletes_this_run = 0
@@ -11143,6 +11148,7 @@ class QbOptimizerPlus(_PluginBase):
         lib_guard_incomplete = False
         d1_incomplete_files = set()
         uploading = set()
+        offline_confirmed = set()
         repeated = []
         try:
             present, partial = self._local_files(torrent, files)
@@ -11515,6 +11521,17 @@ class QbOptimizerPlus(_PluginBase):
                                 or own_neg.get('upload_pending') or own_neg.get('probe_error')
                             )
                             if own_neg_blocked:
+                                if (not read_only and self._enable_spool_guard and self._is_downloading_state(torrent)
+                                        and self._progress_unfinished(torrent) and len(media) >= 2
+                                        and orig_wal_pending_meta is None and not history_unavailable and not wal_round_invalid
+                                        and own_neg.get('offline_receipt_confirmed') is True
+                                        and matching and evidence == 'CONFIRMED' and not details.get('receipt_error')
+                                        and bool(details.get('uploaded_at'))
+                                        and self._field(latest, 'status') in (True, 1) and self._field(latest, 'mode') == 'move'
+                                        and self._record_size(latest) == file.size > 0
+                                        and (self._move_owner(latest) or str(self._field(latest, 'hash') or '').lower())
+                                        == torrent_hash.lower()):
+                                    offline_confirmed.add(index)
                                 library.discard(index)
                                 live_cache.discard(index)
                                 exact.discard(index)
@@ -11847,6 +11864,7 @@ class QbOptimizerPlus(_PluginBase):
             logger.warning(f'逐文件核验失败，保留 {torrent.name}: {error}')
             blocked = backlog = side_blocked = True
             uploading = set()
+            offline_confirmed = set()
             states = previous
         if repeated and not read_only:
             logger.info(f'【前置防重】{len(repeated)} 个文件与已入库的源文件完全相同，不再重复下载: {torrent.name}'
@@ -11952,6 +11970,32 @@ class QbOptimizerPlus(_PluginBase):
             # 取消勾选后重新读过文件清单，本轮证据随之作废，这里放回来。
             self._evidence_cache[torrent_hash] = ev_record
             entry.pop('pending_since', None)
+        elif (blocked and offline_confirmed and offline_confirmed == unresolved
+                and not read_only and self._enable_spool_guard
+                and self._is_downloading_state(torrent) and self._progress_unfinished(torrent)
+                and len(media) >= 2 and not history_unavailable and not wal_round_invalid
+                and not orig_library_skipped_pending and not receipt_errors and not side_blocked
+                and any(f.priority and f.index in media and f.index not in (moved | offline_confirmed)
+                        and self._valid_file_evidence(f) and f.progress < 1 for f in files)):
+            # 仅允许运行中的未完成整季包在媒体库明确断开且本会话回执已确认时继续下载其余集；
+            # 清理、换种、重新校验、WAL 对账及临删终检仍以 _upload_blocked == True 保持拦截。
+            blocked = False
+            for idx_oc in offline_confirmed:
+                states[str(idx_oc)] = 'CONFIRMED'
+                reasons.pop(str(idx_oc), None)
+                unresolved_since.pop(str(idx_oc), None)
+            unresolved = unresolved - offline_confirmed
+            entry.update(states=states, unresolved=sorted(unresolved), unresolved_reasons=reasons)
+            if unresolved_since:
+                entry['unresolved_since'] = unresolved_since
+            else:
+                entry.pop('unresolved_since', None)
+            ev_record.update(
+                blocked=False, offline_running_ok=True,
+                backlog=any(state in ('TRANSFER_FAILED', 'UPLOAD_PENDING') or state == 'UNKNOWN' and int(idx) in present
+                            for idx, state in states.items() if int(idx) not in offline_confirmed))
+            self._evidence_cache[torrent_hash] = ev_record
+            entry.pop('pending_since', None)
         if blocked:
             paused_now = False
             self._completed_diagnostic(torrent, 'completed_guard_blocked')
@@ -12011,7 +12055,7 @@ class QbOptimizerPlus(_PluginBase):
             self._send('error', '上传证据未闭合，已保护下载任务', self._name(torrent.name))
         if media and moved >= media and not (guard_lib_matched & media) and not blocked and self._unfinished_pause(torrent):
             self._evidence_cache[torrent_hash]['moved_identity'] = self._recheck_identity(torrent, files)
-        return blocked or bool(ev_record.get('uploading'))
+        return blocked or bool(ev_record.get('uploading')) or bool(ev_record.get('offline_running_ok'))
 
     def _keep_downloading_while_uploading(self, downloader_obj, torrent, files, entry, uploading, moved, library_guard):
         """整季包里有几集已移走、还在上传：先取消勾选这几集，其余集照常下载，不必整包停下来等。
@@ -12092,11 +12136,12 @@ class QbOptimizerPlus(_PluginBase):
         return True
 
     def _download_blocked(self, downloader_obj, torrent, **kwargs):
-        """只判断能不能接着下。正在上传、已取消勾选的集不算阻塞；清理、换种、重新校验仍以 _upload_blocked 为准。"""
+        """只判断能不能接着下。正在上传已取消勾选或媒体库断开且回执已确认的运行中季包不算阻塞；清理、换种、重新校验仍以 _upload_blocked 为准。"""
         if not self._upload_blocked(downloader_obj, torrent, **kwargs):
             return False
         guard = self._evidence_cache.get(torrent.hash) or {}
-        return bool(not guard.get('uploading') or guard.get('blocked') or torrent.hash in self._protected_hashes
+        return bool(not (guard.get('uploading') or guard.get('offline_running_ok'))
+                    or guard.get('blocked') or torrent.hash in self._protected_hashes
                     or guard.get('added_on') != getattr(torrent, 'added_on', None))
 
     def _wait_for_pause(self, qbc, torrent, deadline=math.inf, *, upload=False):
@@ -12296,9 +12341,12 @@ class QbOptimizerPlus(_PluginBase):
             eval_items.extend(latest_grp)
 
         seen_dests = set()
+        non_offline_err = bool(out.get('probe_error'))
+        offline_only_ok = False
         for dest, row_ts, order, status_ok, row_size, src_norm, src_base, src_s, src_e, tv_se, is_movie, path_conflict in eval_items:
             if path_conflict:
                 out['probe_error'] = True
+                non_offline_err = True
             if not status_ok:
                 out['transfer_failed'] = True
                 continue
@@ -12307,10 +12355,36 @@ class QbOptimizerPlus(_PluginBase):
             seen_dests.add((dest, row_ts))
             if time.monotonic() >= deadline:
                 out['probe_error'] = True
+                non_offline_err = True
                 break
             dest_exists = self._content_dest_exists(dest, deadline, fresh=True)
             if dest_exists is None or time.monotonic() >= deadline:
                 out['probe_error'] = True
+                if (time.monotonic() >= deadline or not self._enable_spool_guard
+                        or not self._library_offline(dest, deadline)):
+                    non_offline_err = True
+                    continue
+                rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
+                same_confirmed = (bool(saved_norm) and saved_up > 0 and row_ts <= saved_up
+                                  and self._norm_receipt_path(dest) == saved_norm)
+                probe_sz = row_size if (isinstance(row_size, int) and row_size > 0) else (getattr(file, 'size', 0) or 0)
+                if probe_sz > 0 and time.monotonic() < deadline:
+                    r_det = {}
+                    r_state = self._receipt_state(rec, probe_sz, r_det, deadline=deadline)
+                    if time.monotonic() >= deadline or r_state == 'UNKNOWN':
+                        non_offline_err = True
+                    if r_det.get('receipt_error'):
+                        out['receipt_error'] = True
+                        non_offline_err = True
+                    if r_state == 'UPLOAD_PENDING' and not (r_det.get('receipt_missing') and same_confirmed):
+                        out['upload_pending'] = True
+                        non_offline_err = True
+                    elif r_state == 'CONFIRMED' and not r_det.get('receipt_error') and time.monotonic() < deadline:
+                        offline_only_ok = True
+                    else:
+                        non_offline_err = True
+                else:
+                    non_offline_err = True
                 continue
             if not self._enable_spool_guard:
                 continue
@@ -12318,12 +12392,10 @@ class QbOptimizerPlus(_PluginBase):
             same_confirmed = (bool(saved_norm) and saved_up > 0 and row_ts <= saved_up
                               and self._norm_receipt_path(dest) == saved_norm)
             if dest_exists is True:
-                try:
-                    dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
-                except Exception:
-                    dest_size = None
+                dest_size = self._library_file_size(dest, deadline)
                 if not dest_size or dest_size <= 0 or time.monotonic() >= deadline:
                     out['probe_error'] = True
+                    non_offline_err = True
                     probe_sz = row_size if (isinstance(row_size, int) and row_size > 0) else (getattr(file, 'size', 0) or 0)
                     if probe_sz > 0 and time.monotonic() < deadline:
                         r_det = {}
@@ -12337,6 +12409,7 @@ class QbOptimizerPlus(_PluginBase):
                 r_state = self._receipt_state(rec, dest_size, r_det, deadline=deadline)
                 if time.monotonic() >= deadline or r_state == 'UNKNOWN':
                     out['probe_error'] = True
+                    non_offline_err = True
                 if r_det.get('receipt_error'):
                     out['receipt_error'] = True
                 if r_state == 'UPLOAD_PENDING' and not (r_det.get('receipt_missing') and same_confirmed):
@@ -12348,12 +12421,17 @@ class QbOptimizerPlus(_PluginBase):
                     r_state = self._receipt_state(rec, probe_sz, r_det, deadline=deadline)
                     if time.monotonic() >= deadline or r_state == 'UNKNOWN':
                         out['probe_error'] = True
+                        non_offline_err = True
                     if r_det.get('receipt_error'):
                         out['receipt_error'] = True
                     if r_state == 'UPLOAD_PENDING' and not (r_det.get('receipt_missing') and same_confirmed):
                         out['upload_pending'] = True
                 elif time.monotonic() >= deadline:
                     out['probe_error'] = True
+                    non_offline_err = True
+        if (offline_only_ok and not non_offline_err and not out.get('transfer_failed')
+                and not out.get('receipt_error') and not out.get('upload_pending')):
+            out['offline_receipt_confirmed'] = True
         return out
 
     def _guard_library_file_confirmed(self, torrent, file, file_keys, targets, target_ts, deadline, *,
@@ -12500,13 +12578,7 @@ class QbOptimizerPlus(_PluginBase):
                     if not self._valid_epoch(row_ts):
                         cross_probe_error = True
                         continue
-                    try:
-                        dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
-                    except FileNotFoundError:
-                        dest_size = 0
-                    except Exception:
-                        cross_probe_error = True
-                        dest_size = None
+                    dest_size = self._library_file_size(dest, deadline)
                     if dest_size is None:
                         cross_probe_error = True
                         continue
@@ -12624,12 +12696,7 @@ class QbOptimizerPlus(_PluginBase):
                                 or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
                             cross_probe_error = True
                         continue
-                    try:
-                        c_sz = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), c_dest)
-                    except FileNotFoundError:
-                        c_sz = 0
-                    except Exception:
-                        c_sz = None
+                    c_sz = self._library_file_size(c_dest, deadline)
                     if c_sz is None or time.monotonic() >= deadline:
                         cross_probe_error = True
                         continue
@@ -17240,9 +17307,43 @@ class QbOptimizerPlus(_PluginBase):
         cls._TECH_PLATFORM_HELPERS = cached
         return cached
 
+    # 片名或路径每一段末尾的“-制作组”，扩展名前面的也算。只认纯字母：DVP8 这类带数字的多半真是画质写法。
+    _RELEASE_GROUP_RE = re.compile(
+        r'(?i)-([a-z@]+)(?=(?:' + '|'.join(map(re.escape, MEDIA_EXTS)) + r')?\s*(?:/|$))')
+    # 即使位于末尾“-xxx”位置，凡含真实杜比视界/HDR/双层/混合画质复合线索者，严禁按无害制作组豁免（防 DV 降级 SDR 误删）。
+    _RELEASE_GROUP_EFFECT_GUARD_RE = re.compile(
+        r'(?i)(?:dolby|dovi|'
+        r'(?:dv|hdr|hlg|edr).*(?:dv|hdr|hlg|edr)|'
+        r'^dvh$|'
+        r'(?:fel|mel|rpu|duallayer|singlelayer|hfr|vivid|plus|mux|remux|hybrid|profile|compat|layer|pq|sdr)|'
+        r'^(?:dv|hdr|hlg|edr)(?:web|rip|bluray|bd|dvd|hevc|avc|av1|tv|ma|nf|amzn|atvp|dsnp|hmax|uhd|fhd|qhd|hd|sd|bl|el|imax)|'
+        r'^(?:hds|hdtv|hd|uhd|fhd|qhd|sd|bd|blu|bluray|webdl|webrip|bdrip|dvdrip|brrip|web|hevc|avc|av1|imax|nf|amzn|atvp|dsnp|hmax|pcok|ma|tv)(?:dv|hdr|hlg|edr))'
+    )
+
+    @classmethod
+    def _extract_media_tech_flags_parts(cls, parts, *, include_pixel_dims: bool = False):
+        """多字段/多路径组合提取技术标记：按 / 分段保留各段末尾制作组位置，同时按空格补验跨段多词画质标记（如 Dolby + Vision）。"""
+        segs = [str(p).strip() for p in parts if p is not None and str(p).strip()]
+        if not segs:
+            return set(), False, False, False, False, False
+        if len(segs) == 1:
+            return cls._extract_media_tech_flags(segs[0], include_pixel_dims=include_pixel_dims)
+        res, dv, hdr, sdr, unk_px, amb = cls._extract_media_tech_flags('/'.join(segs), include_pixel_dims=include_pixel_dims)
+        sp_res, sp_dv, sp_hdr, sp_sdr, sp_unk_px, _ = cls._extract_media_tech_flags(' '.join(segs), include_pixel_dims=include_pixel_dims)
+        res |= sp_res
+        unk_px |= sp_unk_px
+        if sp_dv and not dv:
+            dv = True
+        if sp_hdr and not hdr:
+            hdr = True
+        if sp_sdr and not sdr:
+            sdr = True
+        return res, dv, hdr, sdr, unk_px, amb
+
     @classmethod
     def _extract_media_tech_flags(cls, text: str, *, include_pixel_dims: bool = False):
-        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。"""
+        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。
+        几个片名或附带字段拼在一起传入时用 / 隔开，这样才认得出每个片名末尾的制作组。"""
         raw_text = str(text or '')
         cache_key = (raw_text, bool(include_pixel_dims))
         with _EXTRACT_MEDIA_TECH_LOCK:
@@ -17256,6 +17357,14 @@ class QbOptimizerPlus(_PluginBase):
         if cached_val is not None:
             return set(cached_val[0]), cached_val[1], cached_val[2], cached_val[3], cached_val[4], cached_val[5]
         pre = cls._normalize_media_tech_text(raw_text)
+        release_group_spans = set()
+        for match in cls._RELEASE_GROUP_RE.finditer(pre):
+            g_start = match.start(1)
+            cursor = 0
+            for part in match.group(1).split('@'):
+                if part:
+                    release_group_spans.add((g_start + cursor, g_start + cursor + len(part)))
+                cursor += len(part) + 1
         resolutions = set()
         unknown_pixel = False
         has_dv = has_hdr = has_sdr = False
@@ -17580,14 +17689,19 @@ class QbOptimizerPlus(_PluginBase):
 
             return _dfs(start_pos, False, False)
 
-        chunks = list(cls._TECH_CHUNK_RE.findall(pre))
+        chunks = [(m.group(0), m.start(), m.end()) for m in cls._TECH_CHUNK_RE.finditer(pre)]
         idx_chunk = 0
         while idx_chunk < len(chunks):
-            chunk = chunks[idx_chunk]
+            chunk, c_start, c_end = chunks[idx_chunk]
             idx_chunk += 1
             ok, atoms = _lex_atoms(chunk, 0, allow_bridge=False)
             if not ok or not atoms:
                 ext_ok, ext_atoms = _lex_atoms(chunk, 0, allow_bridge=True)
+                if (not ext_ok and (c_start, c_end) in release_group_spans
+                        and not _backtrack_has_effect(chunk, 0)
+                        and not cls._RELEASE_GROUP_EFFECT_GUARD_RE.search(chunk)):
+                    # 仅对确处末尾制作组位置、非画质复合词的纯字母制作组名（如 UGDV、DVL、HDVWEB）豁免；禁止跨位置共享。
+                    continue
                 if not ext_ok and '.' in chunk:
                     sub_chunks = [part for part in chunk.split('.') if part]
                     if len(sub_chunks) > 1:
@@ -17604,7 +17718,7 @@ class QbOptimizerPlus(_PluginBase):
                                         _harvest_partial(chunk, t_atoms, t_ok)
                                     if not t_ok and not ambiguous_effect and _backtrack_has_effect(chunk, dm.end()):
                                         ambiguous_effect = True
-                        chunks[idx_chunk:idx_chunk] = sub_chunks
+                        chunks[idx_chunk:idx_chunk] = [(part, -1, -1) for part in sub_chunks]
                         continue
                 _harvest_partial(chunk, ext_atoms, ext_ok)
                 if amb_re.search(chunk):
@@ -17693,10 +17807,10 @@ class QbOptimizerPlus(_PluginBase):
             kind = self._audit_media_type(self._field(row, 'type'))
             if not tmdb or kind not in (MediaType.MOVIE.value, MediaType.TV.value):
                 return set()
-            text = ' '.join([name] + [str(self._field(row, field) or '') for field in (
-                'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality')])
-            resolutions, has_dv, has_hdr, _, unknown_pixel, ambiguous_effect = self._extract_media_tech_flags(
-                text, include_pixel_dims=False)
+            extra_fields = ' '.join(str(self._field(row, field) or '') for field in (
+                'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality'))
+            resolutions, has_dv, has_hdr, _, unknown_pixel, ambiguous_effect = self._extract_media_tech_flags_parts(
+                (name, extra_fields), include_pixel_dims=False)
             if unknown_pixel or len(resolutions) != 1:
                 return set()
             if ambiguous_effect and not has_dv:
@@ -17724,14 +17838,23 @@ class QbOptimizerPlus(_PluginBase):
         except Exception:
             return set()
 
-    _HDR_VIVID_RE = re.compile(r'(?i)hdr(?:[ ._-]*vivid|vi)(?![a-z])')
+    _HDR_ALIAS_RE = re.compile(r'(?i)hdr(?:[ ._-]*vivid|vi|10p)(?![a-z])')
+    _HDR_ALIAS_NUM_FOLLOW_RE = re.compile(
+        r'(?i)(?:(?:4320|2160|1440|1080|720|576|540|480|360|240)[pi]|[248]k|'
+        r'(?:23\.976|24|25|29\.97|30|48|50|59\.94|60|120)(?:fps|hz|[pi])|'
+        r'(?:8|10|12|16|24)[ ._-]?bit)(?![a-z0-9])'
+    )
 
     @classmethod
     def _normalize_pack_name(cls, name):
         if not (isinstance(name, str) and name.isascii()):
             name = _normalize_pack_name_non_ascii(name)
-        # HDR Vivid 是国产 HDR 标准，常连写成 HDRVivid 或 HDRVi，一律按 HDR 认。
-        return cls._HDR_VIVID_RE.sub('HDR', name)
+        # HDR Vivid 是国产 HDR 标准，常连写成 HDRVivid 或 HDRVi；HDR10P 就是 HDR10+。
+        # 后紧接合法分辨率/帧率/位深（如 HDR10P1080p / HDR10P1080i）时补空格，防止拼成 HDR1080p 被误吞成 HDR10。
+        def _repl(match):
+            end = match.end()
+            return 'HDR ' if end < len(name) and cls._HDR_ALIAS_NUM_FOLLOW_RE.match(name, end) else 'HDR'
+        return cls._HDR_ALIAS_RE.sub(_repl, name)
 
     def _season_pack_version(self, row, name):
         if self._audit_media_type(self._field(row, 'type')) != MediaType.TV.value:
@@ -19386,8 +19509,8 @@ class QbOptimizerPlus(_PluginBase):
                     if isinstance(k_ev, tuple) and len(k_ev) >= 4:
                         res_effs.add((k_ev[2], k_ev[3]))
                 if status_ok and not res_effs and (dest or src_raw):
-                    r_txt = f"{posixpath.basename(dest)} {posixpath.basename(src_raw)}"
-                    r_set, r_dv, r_hdr, _, r_unk, r_amb = self._extract_media_tech_flags(r_txt, include_pixel_dims=False)
+                    r_set, r_dv, r_hdr, _, r_unk, r_amb = self._extract_media_tech_flags_parts(
+                        (posixpath.basename(dest), posixpath.basename(src_raw)), include_pixel_dims=False)
                     if not r_unk and len(r_set) == 1 and not (r_amb and not r_dv):
                         r_eff = 'DV' if r_dv else 'HDR' if r_hdr else 'SDR'
                         res_effs.add((next(iter(r_set)), r_eff))
@@ -19657,6 +19780,7 @@ class QbOptimizerPlus(_PluginBase):
         self._dest_exists_cache.pop(dest, None)
         self.__dict__.setdefault('_dest_exists_positive_cache', {}).pop(dest, None)
         self.__dict__.setdefault('_dest_exists_soft_grace', set()).discard(dest)
+        self.__dict__.setdefault('_reg_file_positive_cache', {}).pop(dest, None)
         fresh_pass = self.__dict__.get('_dest_exists_fresh_pass_dests')
         if fresh_pass is not None:
             fresh_pass.discard(dest)
@@ -19750,22 +19874,7 @@ class QbOptimizerPlus(_PluginBase):
                             or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
                         _mark_err()
                 return False
-            try:
-                dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
-            except FileNotFoundError:
-                if self._enable_spool_guard and self._valid_epoch(row_ts):
-                    rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
-                    r_det = {}
-                    r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
-                    if (time.monotonic() >= deadline
-                            or r_state == 'UNKNOWN'
-                            or r_det.get('receipt_error')
-                            or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
-                        _mark_err()
-                return False
-            except Exception:
-                _mark_err()
-                return False
+            dest_size = self._library_file_size(dest, deadline)
             if dest_size is None or time.monotonic() >= deadline:
                 _mark_err()
                 return False
@@ -19894,15 +20003,95 @@ class QbOptimizerPlus(_PluginBase):
             return tuple(expanded)
         return (key,)
 
+    _ORIG_OS_PATH_GETSIZE = staticmethod(os.path.getsize)
+
     @staticmethod
     def _root_dir_ready(root):
-        return os.path.isdir(root) and stat.S_ISDIR(os.stat(root).st_mode)
+        """媒体库根目录现在能不能用。挂载断开重连的几十秒里目录还在、里面是空的，也算不能用。"""
+        try:
+            with os.scandir(root) as entries:
+                return any(True for _ in entries)
+        except OSError:
+            return False
+
+    def _managed_library_root(self, dest):
+        """解析受管媒体库根目录；空路径、相对路径、非法路径及非受管路径一律返回 None。"""
+        if not isinstance(dest, str) or not dest or not os.path.isabs(dest):
+            return None
+        for root in (self.DISKLESS_TARGET_ROOTS or ()):
+            if not isinstance(root, str) or not root or not os.path.isabs(root):
+                continue
+            try:
+                if os.path.commonpath((root, dest)) == root:
+                    return root
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    def _library_root_state(self, dest, deadline):
+        """三态核验受管媒体库根目录状态：True=在线非空，False=明确离线/空目录，None=非受管/超时/异常。"""
+        root = self._managed_library_root(dest)
+        if root is None or time.monotonic() >= deadline:
+            return None
+        try:
+            res = self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root)
+        except Exception:
+            return None
+        return res if isinstance(res, bool) else None
+
+    def _library_offline(self, dest, deadline):
+        """只有确实看到媒体库断开才返回 True；查不完、查不清或非受管路径返回 False。"""
+        return self._library_root_state(dest, deadline) is False
+
+    def _library_file_size(self, dest, deadline):
+        """片库文件的大小；单次 stat 原子校验普通文件类型与大小。文件确实不存在或非普通文件返回 0，读不出来/超时/非受管/媒体库断开时返回 None。"""
+        if self._managed_library_root(dest) is None or time.monotonic() >= deadline:
+            return None
+        try:
+            def _stat_reg_size(path):
+                info = os.stat(path)
+                if not stat.S_ISREG(info.st_mode):
+                    return False
+                if os.path.getsize is not self._ORIG_OS_PATH_GETSIZE:
+                    return os.path.getsize(path)
+                return info.st_size
+            res = self._bounded_rpc(_stat_reg_size, min(deadline, time.monotonic() + 1.0), dest)
+            if res is False:
+                self._evict_dest_exists_cache(dest)
+                return 0
+            return res
+        except (FileNotFoundError, NotADirectoryError):
+            return 0 if self._library_root_state(dest, deadline) is True else None
+        except Exception:
+            return None
+
+    def _library_regular_file_valid(self, dest, deadline, *, fresh=False):
+        """确认目录兜底命中的媒体条目确为非空普通文件（拒绝 .mkv 空目录及 0 字节残壳），受 deadline 保护且 fail-closed。"""
+        if self._managed_library_root(dest) is None:
+            return False
+        pos_cache = self.__dict__.setdefault('_reg_file_positive_cache', {})
+        if not fresh:
+            cached_ts = pos_cache.get(dest)
+            if cached_ts is not None and 0 <= time.monotonic() - cached_ts < self.DEST_EXISTS_POSITIVE_TTL:
+                return True
+            pos_cache.pop(dest, None)
+        else:
+            pos_cache.pop(dest, None)
+        size = self._library_file_size(dest, deadline)
+        if size is None or time.monotonic() >= deadline:
+            return None
+        if size > 0:
+            pos_cache[dest] = time.monotonic()
+            if len(pos_cache) > self.MAX_DEST_EXISTS_POSITIVE_CACHE:
+                pos_cache.clear()
+            return True
+        pos_cache.pop(dest, None)
+        return False
 
     def _content_dest_exists(self, dest, deadline, *, fresh=False):
         pos_cache = self.__dict__.setdefault('_dest_exists_positive_cache', {})
         soft_grace = self.__dict__.setdefault('_dest_exists_soft_grace', set())
-        root = next((root for root in self.DISKLESS_TARGET_ROOTS
-                     if os.path.commonpath((root, dest)) == root), None)
+        root = self._managed_library_root(dest)
         if root is None:
             pos_cache.pop(dest, None)
             soft_grace.discard(dest)
@@ -19942,7 +20131,9 @@ class QbOptimizerPlus(_PluginBase):
                 try:
                     info = self._bounded_rpc(os.stat, end, dest)
                 except (FileNotFoundError, NotADirectoryError):
-                    pass
+                    # 查的过程中媒体库断开了，查不到文件不等于库里没有。
+                    if self._bounded_rpc(self._root_dir_ready, end, root) is not True:
+                        return None
                 else:
                     if info is None or stat.S_ISREG(info.st_mode):
                         return None
@@ -20084,7 +20275,7 @@ class QbOptimizerPlus(_PluginBase):
                                 try:
                                     info = os.stat(dest)
                                 except (FileNotFoundError, NotADirectoryError):
-                                    exists = False
+                                    exists = False if self._root_dir_ready(probe_info[dest][0]) is True else None
                                 else:
                                     if info is not None and not stat.S_ISREG(info.st_mode):
                                         exists = False
@@ -20207,9 +20398,10 @@ class QbOptimizerPlus(_PluginBase):
             return (have in self._LIBRARY_HIGHER_RES.get(key[2], ())
                     or have == key[2] and self._MOVIE_EFFECT_RANK.get(eff, 0) >= cand_rank)
 
-        def _dir_has(entries, key, cand_rank):
-            """目录里是否已有够用的同一集（或同一部电影）。"""
+        def _dir_has(entries, key, cand_rank, *, verify_file=False):
+            """目录里是否已有够用的同一集（或同一部电影）。verify_file=True 时对命中的文件做限时 stat，拒绝 .mkv 空目录与 0 字节文件。"""
             is_tv = key[0] == 'tv'
+            hit_uncertain = False
             for fpath, f_res, f_eff, f_se in entries:
                 if is_tv and (key[5], key[6]) not in f_se or not _res_ok(f_res, f_eff, key, cand_rank):
                     continue
@@ -20218,8 +20410,14 @@ class QbOptimizerPlus(_PluginBase):
                     parts = {str(int(n)) for n in self._PACK_PART.findall(posixpath.basename(fpath))}
                     if parts and parts != {key[4]}:
                         continue
-                return True
-            return False
+                if not verify_file:
+                    return True
+                file_ok = self._library_regular_file_valid(fpath, deadline, fresh=effective_fresh)
+                if file_ok is True:
+                    return True
+                if file_ok is None:
+                    hit_uncertain = True
+            return None if hit_uncertain else False
 
         def _special_has(key):
             """同一季、文件名标识也相同的 E00 才算库里已有。先在入库汇总时跨全身份按同目标最新序裁决，再于此跨桶复核。"""
@@ -20363,12 +20561,17 @@ class QbOptimizerPlus(_PluginBase):
                     is_live, dir_entries = local_dir_scans[dir_cache_k]
                     if active and not is_live and dir_entries and _dir_has(dir_entries, key, cand_rank):
                         # 命中会停掉正在下载的任务，必须以实时目录为准。
-                        dir_entries = self._scan_library_tmdb_dir(tmdb_k, kind_k, deadline, fresh=True)
+                        dir_entries = self._scan_library_tmdb_dir(
+                            tmdb_k, kind_k, deadline, fresh=True, allow_live_empty=True)
                         local_dir_scans[dir_cache_k] = True, dir_entries
                     if dir_entries is None:
                         missing = False
                     else:
-                        matched = _dir_has(dir_entries, key, cand_rank)
+                        dir_state = _dir_has(dir_entries, key, cand_rank, verify_file=True)
+                        if dir_state is True:
+                            matched = True
+                        elif dir_state is None:
+                            missing = False
             if not matched:
                 if missing:
                     return False
@@ -24742,6 +24945,8 @@ class QbOptimizerPlus(_PluginBase):
             return
         if tmdb_ids is None:
             scan_cache.clear()
+            self.__dict__.setdefault('_reg_file_positive_cache', {}).clear()
+            self.__dict__.setdefault('_library_dir_empty_pending', {}).clear()
             return
         ids_set = set(tmdb_ids)
         if not ids_set:
@@ -24782,15 +24987,22 @@ class QbOptimizerPlus(_PluginBase):
                         out.append((int(m.group(1)), e.path))
             return out
 
+        known_cat_counts = cache.get('cat_counts') if cache and cache.get('roots') == roots else None
+        cat_pending = self.__dict__.setdefault('_library_cat_empty_pending', {})
+        round_token = self.__dict__.get('_run_round_seq', 0)
+        cur_cat_counts = {}
+        unconfirmed_drop = False
         for root in roots:
             if time.monotonic() >= deadline:
                 return None
             try:
-                if not self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root):
+                if self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root) is not True:
                     return None
                 lvl1 = self._bounded_rpc(_list_subdirs_l1, deadline, root)
-                if lvl1 is None:
+                if not lvl1:
+                    # 一个分类目录都没有，是媒体库刚好断开，不能当成空片库存进索引。
                     return None
+                any_empty_l2 = False
                 for name1, path1 in lvl1:
                     if time.monotonic() >= deadline:
                         return None
@@ -24801,17 +25013,45 @@ class QbOptimizerPlus(_PluginBase):
                     lvl2 = self._bounded_rpc(_list_tmdb_l2, deadline, path1)
                     if lvl2 is None:
                         return None
+                    cur_cat_counts[path1] = len(lvl2)
+                    if not lvl2:
+                        any_empty_l2 = True
+                        if known_cat_counts and known_cat_counts.get(path1, 0) > 0:
+                            prev_tok = cat_pending.get(path1)
+                            if prev_tok is None or prev_tok == round_token:
+                                cat_pending[path1] = round_token
+                                unconfirmed_drop = True
+                    else:
+                        cat_pending.pop(path1, None)
                     for tid2, path2 in lvl2:
                         index[tid2].append(path2)
+                if any_empty_l2 or not index:
+                    # L1 枚举完成后若挂载断开导致 L2 全空，发布前复核根目录防止写入空索引。
+                    if self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root) is not True:
+                        return None
             except Exception:
                 return None
+        if unconfirmed_drop:
+            return None
+        all_key = ('__all__', roots)
+        if not index and known:
+            prev_tok = cat_pending.get(all_key)
+            if prev_tok is None or prev_tok == round_token:
+                cat_pending[all_key] = round_token
+                return None
+        else:
+            cat_pending.pop(all_key, None)
+        for path1, cnt in cur_cat_counts.items():
+            if cnt == 0:
+                cat_pending.pop(path1, None)
         frozen = {k: tuple(v) for k, v in index.items()}
-        self._library_tmdb_dir_index_cache = {'roots': roots, 'ts': time.monotonic(), 'index': frozen}
+        self._library_tmdb_dir_index_cache = {
+            'roots': roots, 'ts': time.monotonic(), 'index': frozen, 'cat_counts': cur_cat_counts}
         self._evict_library_tmdb_dir_scan(None if known is None else {
             tid for tid in known.keys() | frozen.keys() if set(known.get(tid, ())) != set(frozen.get(tid, ()))})
         return frozen
 
-    def _scan_library_tmdb_dir(self, tmdb, kind, deadline, *, fresh=False, max_age=None):
+    def _scan_library_tmdb_dir(self, tmdb, kind, deadline, *, fresh=False, max_age=None, allow_live_empty=False):
         """按 [tmdbid-N] 查库目录兜底，严格按目录内是否含 Season/SxxExx 区分剧集与电影，防止电影与剧集 TMDB 撞号误判。"""
         idx = self._get_library_tmdb_dir_index(deadline)
         if idx is None:
@@ -24825,9 +25065,39 @@ class QbOptimizerPlus(_PluginBase):
         if cached is not None:
             return cached
         started = time.monotonic()
+        meta_map = self.__dict__.setdefault('_dir_read_meta', {})
+        tid = threading.get_ident()
+        meta_map.pop(tid, None)
         results = self._read_library_dirs(dirs, kind == MediaType.TV.value, roots, deadline, self._bounded_rpc)
-        if results is not None:
+        read_meta = meta_map.pop(tid, None)
+        if results is None:
+            return None
+        dir_pending = self.__dict__.setdefault('_library_dir_empty_pending', {})
+        known_nonempty = self.__dict__.setdefault('_library_dir_known_nonempty', set())
+        scan_cache = self.__dict__.setdefault('_library_tmdb_dir_scan_cache', {})
+        if results:
+            known_nonempty.add(cache_key)
+            dir_pending.pop(cache_key, None)
             self._store_library_dir_scan(cache_key, started, results)
+            return results
+        existing_empty = True if read_meta is None else bool(read_meta.get('existing_empty'))
+        if existing_empty:
+            prev = scan_cache.get(cache_key)
+            was_nonempty = bool((prev and prev[1]) or cache_key in known_nonempty)
+            if not allow_live_empty and was_nonempty:
+                round_token = self.__dict__.get('_run_round_seq', 0)
+                prev_tok = dir_pending.get(cache_key)
+                if prev_tok is None or prev_tok == round_token:
+                    dir_pending[cache_key] = round_token
+                    return None
+                dir_pending.pop(cache_key, None)
+                known_nonempty.discard(cache_key)
+            # 存在的影片目录读到空结果时，不把空列表长期缓存 30 分钟，防止片库瞬断恢复后仍沿用假空缓存。
+            scan_cache.pop(cache_key, None)
+            return results
+        dir_pending.pop(cache_key, None)
+        known_nonempty.discard(cache_key)
+        self._store_library_dir_scan(cache_key, started, results)
         return results
 
     def _library_dir_records(self, tmdb):
@@ -24892,6 +25162,8 @@ class QbOptimizerPlus(_PluginBase):
                 return 'MISSING', []
             return has_s, out_vids
 
+        existing_empty_roots = set()
+        any_existing = False
         for dpath in dirs:
             if time.monotonic() >= deadline:
                 return None
@@ -24904,10 +25176,12 @@ class QbOptimizerPlus(_PluginBase):
                 return None
             has_season_dir, vids = scanned
             if has_season_dir == 'MISSING':
-                if not own_root or not rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), own_root):
+                if not own_root or rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), own_root) is not True:
                     return None
                 continue
+            any_existing = True
             if not vids:
+                existing_empty_roots.add(own_root)
                 continue
             parsed_vids = []
             any_ep = False
@@ -24925,6 +25199,14 @@ class QbOptimizerPlus(_PluginBase):
             if folder_is_tv != want_tv:
                 continue
             results.extend(parsed_vids)
+        if not results and existing_empty_roots:
+            for r_chk in existing_empty_roots:
+                if not r_chk or rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), r_chk) is not True:
+                    return None
+        self.__dict__.setdefault('_dir_read_meta', {})[threading.get_ident()] = {
+            'existing_empty': bool(existing_empty_roots),
+            'all_missing': not any_existing,
+        }
         return results
 
     def _prewarm_library_dir_scans(self, task_keys_pairs, targets, deadline):
@@ -24974,12 +25256,16 @@ class QbOptimizerPlus(_PluginBase):
                             return
                         cache_key = todo.popleft()
                     started = time.monotonic()
+                    tid_w = threading.get_ident()
+                    meta_map = self.__dict__.setdefault('_dir_read_meta', {})
+                    meta_map.pop(tid_w, None)
                     try:
                         rows = self._read_library_dirs(jobs[cache_key], cache_key[2] == MediaType.TV.value, roots, end,
                                                        lambda fn, _deadline, *args: fn(*args))
                     except Exception:
                         rows = None
-                    if rows is not None:
+                    w_meta = meta_map.pop(tid_w, None)
+                    if rows is not None and (rows or (w_meta is not None and w_meta.get('all_missing'))):
                         with lock:
                             done[cache_key] = started, rows
             finally:
@@ -24996,6 +25282,9 @@ class QbOptimizerPlus(_PluginBase):
             closed[0] = True
             finished = dict(done)
         for cache_key, (started, rows) in finished.items():
+            if rows:
+                self.__dict__.setdefault('_library_dir_known_nonempty', set()).add(cache_key)
+                self.__dict__.setdefault('_library_dir_empty_pending', {}).pop(cache_key, None)
             self._store_library_dir_scan(cache_key, started, rows)
 
     def _rescue_unkeyed_task(self, downloader, task, history, deadline, *, files_override=None):
@@ -25037,9 +25326,10 @@ class QbOptimizerPlus(_PluginBase):
         hist_tech = ' '.join(str(self._field(history, f) or '') for f in (
             'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality', 'title'))
 
-        def _parse_res_eff(primary_text, fallback_text):
-            for txt in (primary_text, f'{primary_text} {fallback_text}'):
-                r_set, has_dv, has_hdr, _, unk_px, amb_eff = self._extract_media_tech_flags(txt, include_pixel_dims=False)
+        def _parse_res_eff(primary_text, fallback_parts):
+            for parts in ((primary_text,), (primary_text, *fallback_parts)):
+                r_set, has_dv, has_hdr, _, unk_px, amb_eff = self._extract_media_tech_flags_parts(
+                    parts, include_pixel_dims=False)
                 if unk_px or len(r_set) > 1 or (amb_eff and not has_dv):
                     return 'CONFLICT', 'SDR'
                 if len(r_set) == 1:
@@ -25059,7 +25349,7 @@ class QbOptimizerPlus(_PluginBase):
             if extra_movie_vids or has_skipped_vid:
                 return None, None
             primary = posixpath.basename(vid_names[0]) if vid_names else tname
-            res, eff = _parse_res_eff(primary, f'{tname} {hist_tech}')
+            res, eff = _parse_res_eff(primary, (tname, hist_tech))
             if res == 'CONFLICT':
                 return None, None
             if res:
@@ -25088,7 +25378,7 @@ class QbOptimizerPlus(_PluginBase):
             if not eps:
                 unparsed_media = True
                 continue
-            res, eff = _parse_res_eff(base, f'{vpath} {tname} {hist_tech}')
+            res, eff = _parse_res_eff(base, (vpath, tname, hist_tech))
             if res == 'CONFLICT':
                 return None, None
             if res:

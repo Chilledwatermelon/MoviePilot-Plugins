@@ -532,6 +532,7 @@ class ContentCase(OptimizerCase):
         self.p._enable_library_dup_guard = True
         self.library = self.root / 'library'
         self.library.mkdir()
+        (self.library / '分类').mkdir()  # 根目录是空的表示挂载断开
         self.p.DISKLESS_TARGET_ROOTS = (str(self.library),)
         self.records = {}
         self.downloads.get_by_hashes.side_effect = lambda hashes: {k: self.records.get(k) for k in hashes}

@@ -406,7 +406,7 @@ class V11246ProductionAlignedTests(ContentCase):
     def test_feature3_unkeyed_same_tmdb_mutual_exclusion(self):
         self.p._enable_unkeyed_file_rescue = True
         media_root = self.root / 'fuse_media_mutex'
-        media_root.mkdir(parents=True)
+        (media_root / '电影').mkdir(parents=True)
         n1 = self.auto('n1', 'Indie Film A', kind='电影', tmdb=77801, size=3 * GIB, amount_left=3 * GIB, added_on=self.clock.now - 50)
         n2 = self.auto('n2', 'Indie Film B', kind='电影', tmdb=77801, size=3 * GIB, amount_left=3 * GIB, added_on=self.clock.now - 49)
         self.files['n1'] = [self.file('Indie Film A.mp4', size=3 * GIB)]
@@ -685,7 +685,7 @@ class V11246ProductionAlignedTests(ContentCase):
     def test_p0_2_active_unkeyed_holder_blocks_keyed_and_never_triggers_global_unknown(self):
         self.p._enable_unkeyed_file_rescue = True
         mroot = self.root / 'p02_media'
-        mroot.mkdir(parents=True)
+        (mroot / '电影').mkdir(parents=True)
         # 在跑无键电影 + 暂停半成品无键电影 + 同 TMDB 有键电影 + 无关剧集
         mv_unkeyed = self.auto(
             'mv_unk', 'Ninja Wars 1982', kind='电影', tmdb=77881,
