@@ -956,6 +956,7 @@ class DisklessShellCleanV11216Tests(SchedulingReplay):
         self.p._diskless_shell_clean_cross_version = False
         self.library = self.root / 'library'
         self.library.mkdir()
+        (self.library / '分类').mkdir()  # 根目录是空的表示挂载断开
         self.p.DISKLESS_TARGET_ROOTS = (str(self.library),)
         self.downloads.get_by_hash.side_effect = lambda key: Obj(download_hash=key, tmdbid=42)
         self.metrics()

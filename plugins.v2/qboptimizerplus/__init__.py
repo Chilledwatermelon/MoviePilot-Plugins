@@ -132,7 +132,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.52"
+    plugin_version = "1.12.53"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -12309,6 +12309,9 @@ class QbOptimizerPlus(_PluginBase):
                 out['probe_error'] = True
                 break
             dest_exists = self._content_dest_exists(dest, deadline, fresh=True)
+            if dest_exists is None and self._library_offline(dest, deadline):
+                # 媒体库断开时看不到文件，自己传过的集改看上传回执，不能因此停掉正在下载的整季包。
+                dest_exists = False
             if dest_exists is None or time.monotonic() >= deadline:
                 out['probe_error'] = True
                 continue
@@ -12500,13 +12503,7 @@ class QbOptimizerPlus(_PluginBase):
                     if not self._valid_epoch(row_ts):
                         cross_probe_error = True
                         continue
-                    try:
-                        dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
-                    except FileNotFoundError:
-                        dest_size = 0
-                    except Exception:
-                        cross_probe_error = True
-                        dest_size = None
+                    dest_size = self._library_file_size(dest, deadline)
                     if dest_size is None:
                         cross_probe_error = True
                         continue
@@ -12624,12 +12621,7 @@ class QbOptimizerPlus(_PluginBase):
                                 or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
                             cross_probe_error = True
                         continue
-                    try:
-                        c_sz = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), c_dest)
-                    except FileNotFoundError:
-                        c_sz = 0
-                    except Exception:
-                        c_sz = None
+                    c_sz = self._library_file_size(c_dest, deadline)
                     if c_sz is None or time.monotonic() >= deadline:
                         cross_probe_error = True
                         continue
@@ -17240,9 +17232,14 @@ class QbOptimizerPlus(_PluginBase):
         cls._TECH_PLATFORM_HELPERS = cached
         return cached
 
+    # 片名或路径每一段末尾的“-制作组”，扩展名前面的也算。只认纯字母：DVP8 这类带数字的多半真是画质写法。
+    _RELEASE_GROUP_RE = re.compile(
+        r'(?i)-([a-z@]+)(?=(?:' + '|'.join(map(re.escape, MEDIA_EXTS)) + r')?\s*(?:/|$))')
+
     @classmethod
     def _extract_media_tech_flags(cls, text: str, *, include_pixel_dims: bool = False):
-        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。"""
+        """逐个消费连续技术标记串（如 DVHDR10-bitHEVC / HDR10bitDV / WEB-DLDVH.265），并保留未全消费串中的分辨率、像素尺寸与画质线索。
+        几个片名或附带字段拼在一起传入时用 / 隔开，这样才认得出每个片名末尾的制作组。"""
         raw_text = str(text or '')
         cache_key = (raw_text, bool(include_pixel_dims))
         with _EXTRACT_MEDIA_TECH_LOCK:
@@ -17256,6 +17253,7 @@ class QbOptimizerPlus(_PluginBase):
         if cached_val is not None:
             return set(cached_val[0]), cached_val[1], cached_val[2], cached_val[3], cached_val[4], cached_val[5]
         pre = cls._normalize_media_tech_text(raw_text)
+        release_groups = {word for match in cls._RELEASE_GROUP_RE.finditer(pre) for word in match[1].split('@')}
         resolutions = set()
         unknown_pixel = False
         has_dv = has_hdr = has_sdr = False
@@ -17588,6 +17586,9 @@ class QbOptimizerPlus(_PluginBase):
             ok, atoms = _lex_atoms(chunk, 0, allow_bridge=False)
             if not ok or not atoms:
                 ext_ok, ext_atoms = _lex_atoms(chunk, 0, allow_bridge=True)
+                if not ext_ok and chunk in release_groups and not _backtrack_has_effect(chunk, 0):
+                    # 制作组名碰巧带 DV、HDR 字母（UGDV、DVL、HDVWEB），不是画质标记；能完整拆成画质写法的（NFDV）仍算含糊。
+                    continue
                 if not ext_ok and '.' in chunk:
                     sub_chunks = [part for part in chunk.split('.') if part]
                     if len(sub_chunks) > 1:
@@ -17693,8 +17694,8 @@ class QbOptimizerPlus(_PluginBase):
             kind = self._audit_media_type(self._field(row, 'type'))
             if not tmdb or kind not in (MediaType.MOVIE.value, MediaType.TV.value):
                 return set()
-            text = ' '.join([name] + [str(self._field(row, field) or '') for field in (
-                'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality')])
+            text = name + '/' + ' '.join(str(self._field(row, field) or '') for field in (
+                'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality'))
             resolutions, has_dv, has_hdr, _, unknown_pixel, ambiguous_effect = self._extract_media_tech_flags(
                 text, include_pixel_dims=False)
             if unknown_pixel or len(resolutions) != 1:
@@ -17724,14 +17725,14 @@ class QbOptimizerPlus(_PluginBase):
         except Exception:
             return set()
 
-    _HDR_VIVID_RE = re.compile(r'(?i)hdr(?:[ ._-]*vivid|vi)(?![a-z])')
+    _HDR_ALIAS_RE = re.compile(r'(?i)hdr(?:[ ._-]*vivid|vi|10p)(?![a-z])')
 
     @classmethod
     def _normalize_pack_name(cls, name):
         if not (isinstance(name, str) and name.isascii()):
             name = _normalize_pack_name_non_ascii(name)
-        # HDR Vivid 是国产 HDR 标准，常连写成 HDRVivid 或 HDRVi，一律按 HDR 认。
-        return cls._HDR_VIVID_RE.sub('HDR', name)
+        # HDR Vivid 是国产 HDR 标准，常连写成 HDRVivid 或 HDRVi；HDR10P 就是 HDR10+。一律按 HDR 认。
+        return cls._HDR_ALIAS_RE.sub('HDR', name)
 
     def _season_pack_version(self, row, name):
         if self._audit_media_type(self._field(row, 'type')) != MediaType.TV.value:
@@ -19386,7 +19387,7 @@ class QbOptimizerPlus(_PluginBase):
                     if isinstance(k_ev, tuple) and len(k_ev) >= 4:
                         res_effs.add((k_ev[2], k_ev[3]))
                 if status_ok and not res_effs and (dest or src_raw):
-                    r_txt = f"{posixpath.basename(dest)} {posixpath.basename(src_raw)}"
+                    r_txt = f"{posixpath.basename(dest)}/{posixpath.basename(src_raw)}"
                     r_set, r_dv, r_hdr, _, r_unk, r_amb = self._extract_media_tech_flags(r_txt, include_pixel_dims=False)
                     if not r_unk and len(r_set) == 1 and not (r_amb and not r_dv):
                         r_eff = 'DV' if r_dv else 'HDR' if r_hdr else 'SDR'
@@ -19750,22 +19751,7 @@ class QbOptimizerPlus(_PluginBase):
                             or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
                         _mark_err()
                 return False
-            try:
-                dest_size = self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
-            except FileNotFoundError:
-                if self._enable_spool_guard and self._valid_epoch(row_ts):
-                    rec = dict(target_path=dest, dest=dest, account_id=self._spool_account_id, date=row_ts)
-                    r_det = {}
-                    r_state = self._receipt_state(rec, 1, r_det, deadline=deadline, check_size=False)
-                    if (time.monotonic() >= deadline
-                            or r_state == 'UNKNOWN'
-                            or r_det.get('receipt_error')
-                            or (r_state == 'UPLOAD_PENDING' and not r_det.get('receipt_missing'))):
-                        _mark_err()
-                return False
-            except Exception:
-                _mark_err()
-                return False
+            dest_size = self._library_file_size(dest, deadline)
             if dest_size is None or time.monotonic() >= deadline:
                 _mark_err()
                 return False
@@ -19896,7 +19882,28 @@ class QbOptimizerPlus(_PluginBase):
 
     @staticmethod
     def _root_dir_ready(root):
-        return os.path.isdir(root) and stat.S_ISDIR(os.stat(root).st_mode)
+        """媒体库根目录现在能不能用。挂载断开重连的几十秒里目录还在、里面是空的，也算不能用。"""
+        try:
+            with os.scandir(root) as entries:
+                return any(True for _ in entries)
+        except OSError:
+            return False
+
+    def _library_offline(self, dest, deadline):
+        """只有确实看到媒体库断开才返回 True；查不完、查不清返回 False。"""
+        root = next((root for root in self.DISKLESS_TARGET_ROOTS
+                     if os.path.commonpath((root, dest)) == root), None)
+        return root is not None and self._bounded_rpc(
+            self._root_dir_ready, min(deadline, time.monotonic() + 1), root) is False
+
+    def _library_file_size(self, dest, deadline):
+        """片库文件的大小；文件确实不在时返回 0，读不出来或媒体库断开时返回 None。"""
+        try:
+            return self._bounded_rpc(os.path.getsize, min(deadline, time.monotonic() + 1.0), dest)
+        except FileNotFoundError:
+            return None if self._library_offline(dest, deadline) else 0
+        except Exception:
+            return None
 
     def _content_dest_exists(self, dest, deadline, *, fresh=False):
         pos_cache = self.__dict__.setdefault('_dest_exists_positive_cache', {})
@@ -19942,7 +19949,9 @@ class QbOptimizerPlus(_PluginBase):
                 try:
                     info = self._bounded_rpc(os.stat, end, dest)
                 except (FileNotFoundError, NotADirectoryError):
-                    pass
+                    # 查的过程中媒体库断开了，查不到文件不等于库里没有。
+                    if not self._bounded_rpc(self._root_dir_ready, end, root):
+                        return None
                 else:
                     if info is None or stat.S_ISREG(info.st_mode):
                         return None
@@ -20084,7 +20093,7 @@ class QbOptimizerPlus(_PluginBase):
                                 try:
                                     info = os.stat(dest)
                                 except (FileNotFoundError, NotADirectoryError):
-                                    exists = False
+                                    exists = False if self._root_dir_ready(probe_info[dest][0]) else None
                                 else:
                                     if info is not None and not stat.S_ISREG(info.st_mode):
                                         exists = False
@@ -24789,7 +24798,8 @@ class QbOptimizerPlus(_PluginBase):
                 if not self._bounded_rpc(self._root_dir_ready, min(deadline, time.monotonic() + 1.0), root):
                     return None
                 lvl1 = self._bounded_rpc(_list_subdirs_l1, deadline, root)
-                if lvl1 is None:
+                if not lvl1:
+                    # 一个分类目录都没有，是媒体库刚好断开，不能当成空片库存进索引。
                     return None
                 for name1, path1 in lvl1:
                     if time.monotonic() >= deadline:
@@ -25038,7 +25048,7 @@ class QbOptimizerPlus(_PluginBase):
             'resolution', 'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality', 'title'))
 
         def _parse_res_eff(primary_text, fallback_text):
-            for txt in (primary_text, f'{primary_text} {fallback_text}'):
+            for txt in (primary_text, f'{primary_text}/{fallback_text}'):
                 r_set, has_dv, has_hdr, _, unk_px, amb_eff = self._extract_media_tech_flags(txt, include_pixel_dims=False)
                 if unk_px or len(r_set) > 1 or (amb_eff and not has_dv):
                     return 'CONFLICT', 'SDR'
@@ -25059,7 +25069,7 @@ class QbOptimizerPlus(_PluginBase):
             if extra_movie_vids or has_skipped_vid:
                 return None, None
             primary = posixpath.basename(vid_names[0]) if vid_names else tname
-            res, eff = _parse_res_eff(primary, f'{tname} {hist_tech}')
+            res, eff = _parse_res_eff(primary, f'{tname}/{hist_tech}')
             if res == 'CONFLICT':
                 return None, None
             if res:
@@ -25088,7 +25098,7 @@ class QbOptimizerPlus(_PluginBase):
             if not eps:
                 unparsed_media = True
                 continue
-            res, eff = _parse_res_eff(base, f'{vpath} {tname} {hist_tech}')
+            res, eff = _parse_res_eff(base, f'{vpath}/{tname}/{hist_tech}')
             if res == 'CONFLICT':
                 return None, None
             if res:

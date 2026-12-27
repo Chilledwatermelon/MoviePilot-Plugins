@@ -180,6 +180,7 @@ class LibraryTests(ZombieCase):
         self.p._enable_spool_guard = False
         self.library = self.root / 'library'
         self.library.mkdir()
+        (self.library / '分类').mkdir()  # 根目录是空的表示挂载断开
         self.p.DISKLESS_TARGET_ROOTS = (str(self.library),)
 
     def library_row(self, stem, **changes):
