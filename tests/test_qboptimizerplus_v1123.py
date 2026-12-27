@@ -702,6 +702,7 @@ class ResidueBoundaryTests(CleanerCase):
 class AsyncGuardPauseAndCrossSeedTests(SchedulingCase):
     def test_async_stop_confirmed_on_retry_records_guard_paused(self):
         self.plugin._enable_spool_guard = True
+        self.plugin.UPLOAD_KEEP_RUNNING_SECONDS = 0  # 关掉边传边下，只测整包暂停
         self.sample(20)
         torrent = self.new('pack', state='downloading', files=[self.file('E1.mkv', progress=1), self.file('E2.mkv')],
                            progress=.5, downloaded=100, time_active=60)
@@ -728,6 +729,7 @@ class AsyncGuardPauseAndCrossSeedTests(SchedulingCase):
 
     def test_slow_async_stop_uses_pending_and_recovers_next_round(self):
         self.plugin._enable_spool_guard = True
+        self.plugin.UPLOAD_KEEP_RUNNING_SECONDS = 0  # 关掉边传边下，只测整包暂停
         self.sample(20)
         self.new('pack', state='downloading', files=[self.file('E1.mkv', progress=1), self.file('E2.mkv')],
                  progress=.5, downloaded=100, time_active=60)
