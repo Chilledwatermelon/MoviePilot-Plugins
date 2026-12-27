@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from test_qboptimizerplus_v1121 import GIB
@@ -116,11 +117,46 @@ class UploadingPackTests(SchedulingCase):
         self.assertEqual(self.chosen(), [1, 1])
 
     def test_unconfirmed_deselection_pauses_the_pack(self):
-        self.pack()
-        self.qbc.torrents_file_priority.side_effect = lambda **_: True
-        self.run_round()
-        self.assertTrue(self.paused_by_guard())
-        self.assertEqual(self.chosen(), [1, 1, 1])
+        for mode in ('true', 'false', 'raise'):
+            with self.subTest(mode=mode):
+                self.tearDown()
+                self.setUp()
+                self.pack()
+                if mode == 'true':
+                    self.qbc.torrents_file_priority.side_effect = lambda **_: True
+                elif mode == 'false':
+                    self.qbc.torrents_file_priority.side_effect = lambda **_: False
+                else:
+                    self.qbc.torrents_file_priority.side_effect = RuntimeError('write failed')
+                self.run_round()
+                self.assertTrue(self.paused_by_guard())
+                self.assertEqual(self.chosen(), [1, 1, 1])
+                self.assertNotIn('uploading_skipped', self.guard())
+
+    def test_sync_moved_files_requires_same_session_and_priority_zero(self):
+        """即使 guard 记录存在 uploading_skipped，跨会话或文件实际仍为 priority=1 时严禁跳过 _recover_torrent。"""
+        for label, mutate in (
+            ('priority_still_one', lambda g: None),
+            ('stale_session', lambda g: (g.__setitem__('added_on', self.torrents['pack'].added_on - 1),
+                                          setattr(self.files['pack'][0], 'priority', 0))),
+        ):
+            with self.subTest(label=label):
+                self.tearDown()
+                self.setUp()
+                self.pack()
+                task = self.torrents['pack']
+                guard_entry = dict(added_on=task.added_on, uploading_skipped=[0])
+                mutate(guard_entry)
+                self.plugin._schedule_entries('file_upload_guard')['pack'] = guard_entry
+                self.plugin._evidence_cache['pack'] = {
+                    'moved': {0}, 'media': {0, 1, 2}, 'blocked': False, 'backlog': False, 'side_blocked': False
+                }
+                self.plugin._cleanup_deadline = float('inf')
+                with (patch.object(self.plugin, '_upload_blocked', return_value=False),
+                      patch.object(self.plugin, '_skip_moved_files_verified', return_value=True),
+                      patch.object(self.plugin, '_recover_torrent', return_value=True) as recover):
+                    self.plugin._sync_moved_files(self.downloader, self.snapshot())
+                recover.assert_called_once()
 
     def test_other_checks_still_treat_the_pack_as_uploading(self):
         self.pack()
@@ -204,14 +240,139 @@ class FrozenReplacementTests(SchedulingCase):
     def test_search_leaves_the_cached_media_untouched(self):
         self.media.names = ['X战警2', 'X2']
 
-        def process(mediainfo, sites):
+        def process_inplace(mediainfo, sites):
+            mediainfo.names.clear()
+            return []
+
+        def process_reassign(mediainfo, sites):
             mediainfo.names = []
             return []
 
-        self.search.process.side_effect = process
+        for fn in (process_inplace, process_reassign):
+            with self.subTest(fn=fn.__name__):
+                self.media.names = ['X战警2', 'X2']
+                self.search.process.reset_mock()
+                self.search.process.side_effect = fn
+                self.plugin._search_candidates(None, self.media, 'Knot.2021.1080p')
+                self.search.process.assert_called_once()
+                self.assertEqual(self.media.names, ['X战警2', 'X2'])
+
+    def test_clone_mediainfo_fallback_isolates_nested_containers_and_cycles(self):
+        class NoDeepcopy:
+            def __deepcopy__(self, memo):
+                raise RuntimeError('blocked')
+
+        class NoCopyOrDeepcopy:
+            def __copy__(self):
+                raise RuntimeError('no copy')
+
+            def __deepcopy__(self, memo):
+                raise RuntimeError('no deepcopy')
+
+        class SlottedBox:
+            __slots__ = ('items', 'leaf')
+
+            def __init__(self, items, leaf):
+                self.items = items
+                self.leaf = leaf
+
+        class ReturnSelf:
+            def __copy__(self):
+                return self
+
+            def __init__(self):
+                self.items = [1, {'x': 2}]
+
+        class ReturnSelfSlotted:
+            __slots__ = ('items',)
+
+            def __copy__(self):
+                return self
+
+            def __init__(self):
+                self.items = [{'y': 3}]
+
+        class NoCopyWithState:
+            def __copy__(self):
+                raise RuntimeError('no copy')
+
+            def __deepcopy__(self, memo):
+                raise RuntimeError('no deepcopy')
+
+            def __init__(self):
+                self.items = [{'z': 4}]
+
+        bad_deep = NoDeepcopy()
+        bad_both = NoCopyOrDeepcopy()
+        ret_self = ReturnSelf()
+        ret_self.self_ref = ret_self
+        ret_slotted = ReturnSelfSlotted()
+        no_copy_state = NoCopyWithState()
+        cyclic_dict = {'tag': ['v1']}
+        cyclic_dict['self'] = cyclic_dict
+        cyclic_list = []
+        cyclic_tuple = (cyclic_list, {'k': [1, bad_deep]})
+        cyclic_list.append(cyclic_tuple)
+
+        source = SimpleNamespace(
+            names=['X战警2', 'X2'],
+            nested={'items': [{'x': 1, 'bad': bad_deep, 'locked': bad_both}]},
+            tags={'a', 'b'},
+            pair=([10, 20], {'m': [30]}),
+            slotted=SlottedBox([1, 2], bad_both),
+            ret=ret_self,
+            ret_slotted=ret_slotted,
+            no_copy_state=no_copy_state,
+            cyclic_dict=cyclic_dict,
+            cyclic_tuple=cyclic_tuple,
+        )
+        cloned = self.plugin._clone_mediainfo(source)
+        cloned.names.clear()
+        cloned.nested['items'][0]['x'] = 9
+        cloned.nested['items'].append({'extra': True})
+        cloned.tags.add('c')
+        cloned.pair[0].append(30)
+        cloned.pair[1]['m'].append(40)
+        cloned.slotted.items.append(3)
+        cloned.ret.items[1]['x'] = 99
+        cloned.ret_slotted.items[0]['y'] = 88
+        cloned.no_copy_state.items[0]['z'] = 77
+        cloned.cyclic_dict['tag'].append('v2')
+        cloned.cyclic_tuple[1]['k'].append(2)
+
+        self.assertEqual(source.names, ['X战警2', 'X2'])
+        self.assertEqual(source.nested['items'][0]['x'], 1)
+        self.assertEqual(len(source.nested['items']), 1)
+        self.assertEqual(source.tags, {'a', 'b'})
+        self.assertEqual(source.pair, ([10, 20], {'m': [30]}))
+        self.assertEqual(source.slotted.items, [1, 2])
+        self.assertIs(cloned.slotted.leaf, bad_both)
+        self.assertEqual(source.ret.items, [1, {'x': 2}])
+        self.assertIs(cloned.ret.self_ref, cloned.ret)
+        self.assertEqual(source.ret_slotted.items, [{'y': 3}])
+        self.assertEqual(source.no_copy_state.items, [{'z': 4}])
+        self.assertEqual(source.cyclic_dict['tag'], ['v1'])
+        self.assertIs(cloned.cyclic_dict['self'], cloned.cyclic_dict)
+        self.assertEqual(source.cyclic_tuple[1]['k'][0], 1)
+        self.assertIs(cloned.cyclic_tuple[0][0], cloned.cyclic_tuple)
+
+        # 同时验证经 _search_candidates 全链路传入含不可深拷贝/ReturnSelf 字段的对象时，原对象不被污染。
+        self.media.names = ['X战警2', 'X2']
+        self.media.nested = {'items': [{'x': 1, 'bad': bad_deep}]}
+        self.media.ret = ReturnSelf()
+
+        def mutate_nested(mediainfo, sites):
+            mediainfo.names.clear()
+            mediainfo.nested['items'][0]['x'] = 99
+            mediainfo.ret.items[1]['x'] = 99
+            return []
+
+        self.search.process.reset_mock()
+        self.search.process.side_effect = mutate_nested
         self.plugin._search_candidates(None, self.media, 'Knot.2021.1080p')
-        self.search.process.assert_called_once()
         self.assertEqual(self.media.names, ['X战警2', 'X2'])
+        self.assertEqual(self.media.nested['items'][0]['x'], 1)
+        self.assertEqual(self.media.ret.items, [1, {'x': 2}])
 
     def test_same_movie_is_released(self):
         self.frozen()
@@ -271,8 +432,8 @@ class InventoryReadTests(RoundCase):
         self.p.save_data('library_dup_state', {'qb': {
             key: {'added_on': self.torrents[key].added_on, 'first_seen': self.clock.time() - 60} for key in keys}})
 
-    def sunk(self):
-        return self.p._owned_paused_sunk_inventory(self.snapshot())[1]
+    def sunk(self, *, downloader_obj=None):
+        return self.p._owned_paused_sunk_inventory(self.snapshot(), downloader_obj=downloader_obj)[1]
 
     def quick(self):
         self.p._quick_mode = True
@@ -290,35 +451,34 @@ class InventoryReadTests(RoundCase):
         self.assertEqual(reads[0], reads[1])
         self.assertLess(reads[1], 10)
 
-    def test_quick_round_keeps_the_verdict_of_the_main_round(self):
+    def test_quick_round_verifies_live_files_and_catches_external_deselect(self):
         self.copies(1)
         self.assertEqual(self.sunk(), 0)
         self.quick()
-        self.assertEqual(self.sunk(), 0)
-        # 用户取消勾选了一部分，已选大小跟着变，不再当成等着自动删。
-        self.torrents['dup0'].size -= GIB
-        self.assertGreater(self.sunk(), 0)
+        # 快速补位有 downloader_obj 时实时拉取文件清单并精准排除，无外部取消勾选时与主轮一致。
+        self.assertEqual(self.sunk(downloader_obj=self.downloader), 0)
+        # 外部取消勾选且保持任务总大小字段不变时，下一次快轮实时重读必须立刻保守计入。
+        self.files['dup0'][0].priority = 0
+        self.quick()
+        self.assertEqual(self.sunk(downloader_obj=self.downloader), 10 * GIB)
+        # 无 downloader_obj 或文件拉取失败时严格 fail-closed 计入。
+        self.files['dup0'][0].priority = 1
+        self.quick()
+        self.assertEqual(self.sunk(), 10 * GIB)
 
-    def test_quick_round_without_a_verdict_still_counts(self):
+    def test_quick_round_without_downloader_or_cache_counts_conservatively(self):
         self.copies(1)
         self.quick()
         self.assertEqual(self.sunk(), 10 * GIB)
 
-    def test_main_round_that_finds_a_manual_choice_drops_the_verdict(self):
+    def test_main_round_that_finds_a_manual_choice_counts_conservatively(self):
         self.copies(1)
         self.sunk()
         self.p._files_cache['dup0'][1][0].priority = 0
         self.assertEqual(self.sunk(), 10 * GIB)
+        self.files['dup0'][0].priority = 0
         self.quick()
-        self.assertEqual(self.sunk(), 10 * GIB)
-
-    def test_verdict_is_dropped_with_the_task(self):
-        self.copies(2)
-        self.sunk()
-        self.torrents['dup0'].added_on += 1
-        del self.torrents['dup1']
-        self.p._prune_downloader_state('qb', self.snapshot())
-        self.assertEqual(self.p._dup_clean_verdicts, {})
+        self.assertEqual(self.sunk(downloader_obj=self.downloader), 10 * GIB)
 
 
 class SpareTrialTests(TrialCase):
@@ -488,3 +648,17 @@ class PackRoomTests(TrialCase):
         pack = self.pack(episodes=6, size=5)
         self.schedule()
         self.assertEqual((pack.state, self.running.state), ('stoppedDL', 'downloading'))
+
+    def test_zero_spare_does_not_preflight_packs_within_budget(self):
+        """空位为 0 时不把预算内中小顺序季包提前塞进 _pack_preflights 挤占检查名额，超总预算大包照旧预查。"""
+        packs = [self.pack(f'p{i}', episodes=2, size=2) for i in range(6)]
+        huge = self.pack('huge', episodes=30, size=2)
+        self.p._current_downloader = 'qb'
+        self.p._round_deadline = float('inf')
+        guards = self.p._schedule_entries('file_upload_guard')
+        self.p._pack_window(packs, budget=40 * GIB, quota=8, reserve_checks=0,
+                            excluded=set(), guards=guards, pending=set(), spare=0)
+        self.assertEqual(self.p._pack_preflights, set())
+        self.p._pack_window(packs + [huge], budget=40 * GIB, quota=8, reserve_checks=0,
+                            excluded=set(), guards=guards, pending=set(), spare=0)
+        self.assertEqual(self.p._pack_preflights, {'huge'})

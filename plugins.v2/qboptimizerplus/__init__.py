@@ -21,7 +21,7 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from types import SimpleNamespace
+from types import FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import List, Tuple, Dict, Any, Optional
 from urllib.parse import urlparse
 
@@ -360,6 +360,7 @@ class QbOptimizerPlus(_PluginBase):
     MAX_ADD_STOPPED_CHECKS = 30
     MAX_PATH_PREFLIGHTS = 12
     MAX_PACK_PREFLIGHTS = 4
+    MAX_QUICK_DUP_FILE_READS = 24
     MAX_QUICK_PACK_PREFLIGHTS = 1
     MAX_EXTRA_WINDOWS = 1
     MAX_MOVED_SHELL_REVIEWS = 8
@@ -551,8 +552,6 @@ class QbOptimizerPlus(_PluginBase):
         self._spare_started = set()
         self._spare_started_sessions = {}
         self._shared_owner_files_cache = {}
-        # 主轮读过文件清单后认定“等着自动删”的在库重复任务；快速补位不读清单，沿用这里的结论。
-        self._dup_clean_verdicts = {}
 
     def _reset_run_state(self):
         if self._cleanup_deadline == math.inf:
@@ -2116,7 +2115,8 @@ class QbOptimizerPlus(_PluginBase):
                     and torrent.added_on == entry.get('guard_pause_added_on') == entry.get('added_on')
                     and ready_for_quick and key not in pending and not self._get_exclude_reason(torrent)):
                 guard_candidates.append((torrent, set(entry.get('unresolved') or ())))
-        owned_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(torrents)
+        owned_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(
+            torrents, downloader_obj=downloader, deadline=deadline)
         recovery = self._disk_recovery_state(free, owned_bytes, all_sunk_bytes=all_bytes)
         normal = recovery['mode'] == 'normal'
         guard_sunk_payload, guard_small_payload, guard_deferred_new = [], [], []
@@ -2689,8 +2689,19 @@ class QbOptimizerPlus(_PluginBase):
 
     def _failed_trial_moving(self, torrent):
         """试速没达标的老任务是否还值得占用没人要的空位：连着做种，这次启动以来和最近都还有速度。"""
-        trial = self._schedule_entries('slow_trial_state')[torrent.hash]
-        average = (torrent.downloaded - trial['resume_bytes']) / 1024 ** 2 / (torrent.time_active - trial['resume_active'])
+        trial = self._schedule_entries('slow_trial_state').get(torrent.hash)
+        if not isinstance(trial, Mapping) or trial.get('added_on') != torrent.added_on:
+            return False
+        resume_active = trial.get('resume_active')
+        resume_bytes = trial.get('resume_bytes')
+        if (not self._valid_counter(resume_active) or not self._valid_counter(resume_bytes)
+                or not self._valid_counter(torrent.time_active) or not self._valid_counter(torrent.downloaded)):
+            return False
+        span = torrent.time_active - resume_active
+        delta = torrent.downloaded - resume_bytes
+        if span <= 0 or delta <= 0:
+            return False
+        average = delta / 1024 ** 2 / span
         return (self._first_int_attr(torrent, ['num_seeds']) > 0 and average >= self.SLOW_TRIAL_SPARE_MBPS
                 and (self._active_speed(torrent) or 0) >= self.SLOW_TRIAL_SPARE_MBPS)
 
@@ -3257,9 +3268,6 @@ class QbOptimizerPlus(_PluginBase):
             for cache_key in list(self._shared_owner_files_cache):
                 if cache_key[0] == downloader_name and (cache_key[1] not in added or added[cache_key[1]] != cache_key[2]):
                     self._shared_owner_files_cache.pop(cache_key, None)
-        for key, (owner, stamp, _) in list(self._dup_clean_verdicts.items()):
-            if owner == downloader_name and added.get(key) != stamp:
-                self._dup_clean_verdicts.pop(key, None)
         if self._spare_started_sessions:
             for sess_key in list(self._spare_started_sessions):
                 if sess_key[0] == downloader_name and (
@@ -4324,9 +4332,10 @@ class QbOptimizerPlus(_PluginBase):
                 owned_sunk_count += 1
         return owned_paused_sunk_bytes, all_paused_sunk_bytes, owned_sunk_count
 
-    def _is_pending_library_dup_clean(self, task, *, read, scan_snapshot=None, pending=None):
+    def _is_pending_library_dup_clean(self, task, *, read, scan_snapshot=None, pending=None,
+                                      downloader_obj=None, deadline=math.inf, live_budget=None):
         """仅当任务已确认命中在库防重且真正满足自动清理条件（开关开启、无排除/护栏阻断、已入宽限期且无手动挑文件）时，
-        才视为“等着自动删”而不再计入半成品过载阈值。"""
+        才视为“等着自动删”而不再计入半成品过载阈值。快速补位冷缓存时实时读取受控上限内的文件清单核验，读取失败保守计入。"""
         key = task.hash
         if (not self._enable_library_dup_guard or not self._enable_library_dup_auto_delete
                 or key not in self._library_dup_confirmed or key in self._content_dup_unknown
@@ -4352,24 +4361,19 @@ class QbOptimizerPlus(_PluginBase):
                                                'guard_paused', 'guard_pause_pending'))):
             return False
         status, files = self._files_cache.get(key, (None, ()))
-        # 已选大小随勾选变化，写进戳里：用户改过勾选，旧结论就自动作废。
-        stamp = (dl, task.added_on, getattr(task, 'size', None))
-        if status is None and self._quick_mode:
-            return self._dup_clean_verdicts.get(key) == stamp
+        if (status is None and self._quick_mode and downloader_obj is not None and scan_snapshot is None
+                and live_budget is not None and live_budget[0] > 0 and time.monotonic() < deadline):
+            live_budget[0] -= 1
+            self._get_torrent_files(downloader_obj, key)
+            status, files = self._files_cache.get(key, (None, ()))
         if status != 'READY' or not files or any(not self._valid_file_evidence(f) for f in files):
             return False
-        lib_skipped = self._library_skipped_indexes(task, files)
-        clean = not any(f.priority == 0 and getattr(f, 'index', None) not in lib_skipped for f in files)
-        if scan_snapshot is None:
-            if clean:
-                self._dup_clean_verdicts[key] = stamp
-            else:
-                self._dup_clean_verdicts.pop(key, None)
-        return clean
+        lib_skipped = self._library_skipped_indexes(task, files, skipped_table=read('content_pack_skipped_files'))
+        return not any(f.priority == 0 and getattr(f, 'index', None) not in lib_skipped for f in files)
 
     def _owned_paused_sunk_inventory(self, torrents, *, paused_hashes=None, scan_snapshot=None,
                                      ignore_resident_cache=False, conservative_unverified_probe=False,
-                                     upper_bound=False):
+                                     upper_bound=False, downloader_obj=None, deadline=math.inf):
         tables = {}
 
         def read(table):
@@ -4386,12 +4390,11 @@ class QbOptimizerPlus(_PluginBase):
         probes = (self._schedule_entries('probe_paused') if scan_snapshot is None else
                   read('probe_paused').get(self._current_downloader, {}))
         pending = self._pending_hashes() if self._library_dup_confirmed else ()
+        live_budget = [self.MAX_QUICK_DUP_FILE_READS]
         owned_bytes = all_bytes = count = 0
         for task in torrents:
             key = task.hash
-            # 仅真正具备自动清理资格的已确认在库重复任务不再计入“半成品太多”。
-            if not self._unfinished_pause(task) or self._is_pending_library_dup_clean(
-                    task, read=read, scan_snapshot=scan_snapshot, pending=pending):
+            if not self._unfinished_pause(task):
                 continue
             probe = key in probes and probes[key].get('added_on') == task.added_on
             owned = probe or (key in paused_hashes and (key not in known or scoped.get(key) == task.added_on))
@@ -4403,6 +4406,11 @@ class QbOptimizerPlus(_PluginBase):
                     and self._valid_counter(size) and size > 0):
                 sunk = max(sunk, size)
             if sunk < self.SUNK_MIN_BYTES:
+                continue
+            # 仅对实际达到半成品门槛且确认可自动清理的在库重复任务排除，避免对 0% 空壳做多余文件核验。
+            if self._is_pending_library_dup_clean(
+                    task, read=read, scan_snapshot=scan_snapshot, pending=pending,
+                    downloader_obj=downloader_obj, deadline=deadline, live_budget=live_budget):
                 continue
             all_bytes += sunk
             if owned and not (scan_snapshot is None and self._zombie_sunk(task)):
@@ -10985,6 +10993,7 @@ class QbOptimizerPlus(_PluginBase):
             entry.pop('library_skipped', None)
             entry.pop('library_skipped_pending', None)
             entry.pop('legacy_skipped_unmigrated', None)
+            entry.pop('uploading_skipped', None)
             rebuilt = (self.get_data('partfile_rebuilt') or {}).get(torrent_hash)
             if not isinstance(rebuilt, dict) or rebuilt.get('added_on') != getattr(torrent, 'added_on', 0):
                 entry = {}
@@ -11987,7 +11996,8 @@ class QbOptimizerPlus(_PluginBase):
             prev_entry = table.get(torrent_hash, {})
             critical = (
                 any(prev_entry.get(field, []) != entry.get(field, [])
-                    for field in ('guard_paused', 'guard_pause_pending', 'skipped', 'stale_skipped', 'guard_pause_added_on'))
+                    for field in ('guard_paused', 'guard_pause_pending', 'skipped', 'stale_skipped',
+                                  'guard_pause_added_on', 'uploading_skipped'))
                 or any((prev_entry.get(field) or {}) != (entry.get(field) or {})
                        for field in ('library_skipped', 'library_skipped_pending'))
             )
@@ -12031,16 +12041,20 @@ class QbOptimizerPlus(_PluginBase):
         self._refresh_spool()
         if self._spool_freeze_or_brake_active_mem() or self._spool_admit_bytes <= 0:
             return False
+        files_by_idx = {getattr(f, 'index', None): f for f in files}
+        if any(idx not in files_by_idx or not self._valid_file_evidence(files_by_idx[idx]) for idx in gone):
+            return False
         deselect = sorted(f.index for f in files if f.priority and f.index in gone)
         if not deselect:
             return True
         if self._quick_mode:
             return False
+        guards_table = self._schedule_entries('file_upload_guard')
+        had_prev_table = key in guards_table
+        prev_table_entry = deepcopy(guards_table.get(key)) if had_prev_table else None
+        had_prev_skip = 'uploading_skipped' in entry
+        prev_skip = deepcopy(entry.get('uploading_skipped')) if had_prev_skip else None
         try:
-            # 先记下是哪几集，再改勾选；传完后据此直接登记为已移走，不用整包重新校验。
-            entry['uploading_skipped'] = sorted(set(entry.get('uploading_skipped') or ()) | set(deselect))
-            self._schedule_entries('file_upload_guard')[key] = dict(entry)
-            self._save_guard_ownership(key)
             live = self._session(downloader_obj.qbc, key)
             if (not live or live.added_on != torrent.added_on or live.name != torrent.name
                     or self._session_paths(live) != self._session_paths(torrent)):
@@ -12051,9 +12065,24 @@ class QbOptimizerPlus(_PluginBase):
             if downloader_obj.qbc.torrents_file_priority(torrent_hash=key, file_ids=deselect, priority=0) is False:
                 raise RuntimeError('qB 未接受优先级调整')
             current = self._get_torrent_files(downloader_obj, key, force_refresh=True)
-            if not current or self._paused_files_evidence_invalid(key) or self._file_identity(current) != expected:
+            deselect_set = set(deselect)
+            if (not current or self._paused_files_evidence_invalid(key)
+                    or self._file_identity(current) != expected
+                    or any(getattr(f, 'priority', None) != 0 for f in current if getattr(f, 'index', None) in deselect_set)):
                 raise ValueError('取消勾选后回读不一致')
+            # 确认 qB 已全部落盘为 priority=0 后，再持久化记录，传完据此免重校验登记。
+            entry['uploading_skipped'] = sorted(set(entry.get('uploading_skipped') or ()) | deselect_set)
+            guards_table[key] = dict(entry)
+            self._save_guard_ownership(key)
         except Exception as error:
+            if had_prev_skip:
+                entry['uploading_skipped'] = prev_skip
+            else:
+                entry.pop('uploading_skipped', None)
+            if had_prev_table:
+                guards_table[key] = prev_table_entry
+            else:
+                guards_table.pop(key, None)
             logger.warning(f'正在上传的文件未能取消勾选，改为暂停等待 {torrent.name}: {error}')
             return False
         finally:
@@ -13351,8 +13380,14 @@ class QbOptimizerPlus(_PluginBase):
                 same_session = isinstance(synced, Mapping) and synced.get('added_on') == torrent.added_on
                 fresh_moved = moved - set(synced.get('moved') or () if same_session else ())
                 guard_entry = self._schedule_entries('file_upload_guard').get(torrent.hash, {})
-                if fresh_moved and fresh_moved <= set(guard_entry.get('uploading_skipped') or ()):
-                    # 新确认的几集在上传时就已取消勾选，跟整包暂停后恢复的情况一样，不需要再校验。
+                files_by_idx = {getattr(f, 'index', None): f for f in (files or ())}
+                if (fresh_moved
+                        and isinstance(guard_entry, Mapping)
+                        and guard_entry.get('added_on') == torrent.added_on
+                        and fresh_moved <= set(guard_entry.get('uploading_skipped') or ())
+                        and all(idx in files_by_idx and self._valid_file_evidence(files_by_idx[idx])
+                                and files_by_idx[idx].priority == 0 for idx in moved)):
+                    # 新确认的几集在同会话上传时已取消勾选且当前确实保持 priority=0，跟整包暂停后恢复一样无需重校验。
                     self._save_moved_sync(torrent, files, moved)
                     continue
             reason = self._error_for_torrent(downloader_obj, torrent, reasons) if errored else {}
@@ -21895,11 +21930,11 @@ class QbOptimizerPlus(_PluginBase):
         progress = item.get('progress') if isinstance(item, Mapping) else None
         return type(progress) in (int, float) and 0 < progress < 1
 
-    def _library_skipped_indexes(self, torrent, files, *, partial=False):
+    def _library_skipped_indexes(self, torrent, files, *, partial=False, skipped_table=None):
         """插件因片库已有而取消勾选、之后没变过的文件序号；partial 只要取消勾选时已下过一部分的。"""
         if all(file.priority for file in files):
             return frozenset()
-        table = self.get_data('content_pack_skipped_files') or {}
+        table = (self.get_data('content_pack_skipped_files') if skipped_table is None else skipped_table) or {}
         bucket = table.get(self._current_downloader) if isinstance(table, Mapping) else None
         record = bucket.get(torrent.hash) if isinstance(bucket, Mapping) else None
         if not self._pack_session_matches(torrent, record) or not isinstance(record.get('files'), Mapping):
@@ -22442,7 +22477,8 @@ class QbOptimizerPlus(_PluginBase):
             and self._in_flight_partial(task)
         )
 
-    def _select_quick_content_tail(self, tasks, tail, guards, pending, switches):
+    def _select_quick_content_tail(self, tasks, tail, guards, pending, switches,
+                                   *, downloader_obj=None, deadline=math.inf):
         name = self._current_downloader
         quick_mandatory = []
         ordinary = []
@@ -22472,7 +22508,8 @@ class QbOptimizerPlus(_PluginBase):
         speed = getattr(self, '_quick_speed_hint', 0)
         free = getattr(self, '_quick_free_hint', math.inf)
         if math.isfinite(free):
-            owned_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(list(tasks.values()))
+            owned_bytes, all_bytes, _ = self._owned_paused_sunk_inventory(
+                list(tasks.values()), downloader_obj=downloader_obj, deadline=deadline)
             normal = self._disk_recovery_state(free, owned_bytes, all_sunk_bytes=all_bytes)['mode'] == 'normal'
         else:
             normal = True
@@ -22921,7 +22958,8 @@ class QbOptimizerPlus(_PluginBase):
             if self._quick_mode:
                 retry_q = []
                 tail, skipped_quick_tail = self._select_quick_content_tail(
-                    tasks, tail, self._schedule_entries('file_upload_guard'), pending, self._load_switch_table())
+                    tasks, tail, self._schedule_entries('file_upload_guard'), pending, self._load_switch_table(),
+                    downloader_obj=downloader, deadline=deadline)
                 unknown.update(skipped_quick_tail)
         if self._quick_mode and not single and skipped_quick_tail:
             selected_eligible_set = set(head) | set(tail)
@@ -26504,12 +26542,12 @@ class QbOptimizerPlus(_PluginBase):
 
     def _pack_window(self, candidates, budget, quota, reserve_checks, excluded, guards, pending,
                      priority_sunk_hashes=frozenset(), spare=math.inf):
-        limit = min(self.MAX_PACK_PREFLIGHTS - len(self._pack_preflights), quota,
-                    self.MAX_ADD_STOPPED_CHECKS - len(self._checked_new | self._path_preflights) - reserve_checks)
+        available_checks = self.MAX_ADD_STOPPED_CHECKS - len(self._checked_new | self._path_preflights) - reserve_checks
+        limit = min(self.MAX_PACK_PREFLIGHTS - len(self._pack_preflights), quota, available_checks)
         if limit <= 0:
             return candidates
-        # 整包放不进空位的就先核对清单，按边下边搬实际占的几集算；只看总预算的话，比它小的包会一直等整包大小的空位。
-        room = min(budget, spare)
+        # 仍有空闲余量时，对放不进空位的顺序季包提前核对清单按几集折算；空位已满（spare<=0）时仅预查真正超总预算的大包，避免挤占普通候选检查名额。
+        room = min(budget, spare) if spare > 0 else budget
         packs = sorted((t for t in candidates if self._sequential_pack(t) and self._candidate_size(t) > room
                         and not self._deferred(t) and t.hash not in excluded
                         and t.hash not in self._checked_new | self._attempted_starts
@@ -26518,6 +26556,15 @@ class QbOptimizerPlus(_PluginBase):
                        key=lambda t: t.hash)
         if not packs:
             return candidates
+        pack_keys = {t.hash for t in packs}
+        if available_checks >= 2 and any(
+                t.hash not in pack_keys and self._candidate_size(t) <= room
+                and not self._deferred(t) and t.hash not in excluded
+                and t.hash not in self._checked_new | self._attempted_starts
+                and not self._get_exclude_reason(t)
+                and not self._candidate_guard(t, guards, pending)[0]
+                for t in candidates):
+            limit = min(limit, available_checks - 1)
         sunk_packs = [t for t in packs if t.hash in priority_sunk_hashes]
         plain_packs = [t for t in packs if t.hash not in priority_sunk_hashes]
         batch = []
@@ -31143,6 +31190,170 @@ class QbOptimizerPlus(_PluginBase):
             self._search_truncated = True
         return results
 
+    @staticmethod
+    def _clone_mediainfo(mediainfo):
+        """安全深拷贝 MediaInfo，防止 SearchChain.process 原地修改 names 等可变容器污染缓存；
+        含不可 deepcopy 字段时递归隔离所有可变容器与子对象属性，并防循环引用。"""
+        if mediainfo is None:
+            return None
+        try:
+            return deepcopy(mediainfo)
+        except Exception:
+            pass
+        memo = {}
+        keep = []
+        atomic = (
+            type(None), bool, int, float, complex, str, bytes,
+            type, Enum, Path, datetime, timedelta, Decimal,
+            FunctionType, MethodType, ModuleType,
+        )
+
+        def remember(src, dst):
+            keep.append(src)
+            memo[id(src)] = dst
+            return dst
+
+        def has_slots(cls):
+            for base in cls.__mro__:
+                slots = base.__dict__.get('__slots__')
+                if not slots:
+                    continue
+                if isinstance(slots, str):
+                    slots = (slots,)
+                if any(slot not in ('__dict__', '__weakref__') for slot in slots):
+                    return True
+            return False
+
+        def has_instance_state(obj):
+            obj_dict = getattr(obj, '__dict__', None)
+            if isinstance(obj_dict, Mapping) and obj_dict:
+                return True
+            for base in type(obj).__mro__:
+                slots = base.__dict__.get('__slots__')
+                if not slots:
+                    continue
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if slot in ('__dict__', '__weakref__'):
+                        continue
+                    try:
+                        object.__getattribute__(obj, slot)
+                        return True
+                    except Exception:
+                        continue
+            return False
+
+        def copy_attrs(src, dst):
+            src_dict = getattr(src, '__dict__', None)
+            dst_dict = getattr(dst, '__dict__', None)
+            if isinstance(src_dict, Mapping) and isinstance(dst_dict, dict):
+                for attr, val in list(src_dict.items()):
+                    dst_dict[attr] = safe_copy(val)
+            for cls in type(dst).__mro__:
+                slots = cls.__dict__.get('__slots__')
+                if not slots:
+                    continue
+                if isinstance(slots, str):
+                    slots = (slots,)
+                for slot in slots:
+                    if slot in ('__dict__', '__weakref__'):
+                        continue
+                    try:
+                        val = object.__getattribute__(src, slot)
+                    except Exception:
+                        continue
+                    try:
+                        object.__setattr__(dst, slot, safe_copy(val))
+                    except Exception:
+                        pass
+
+        def safe_copy(value):
+            if isinstance(value, atomic):
+                return value
+            oid = id(value)
+            if oid in memo:
+                return memo[oid]
+            if isinstance(value, bytearray):
+                return remember(value, bytearray(value))
+            if isinstance(value, deque):
+                out = remember(value, deque(maxlen=value.maxlen))
+                out.extend(safe_copy(item) for item in value)
+                return out
+            if isinstance(value, list):
+                try:
+                    out = [] if type(value) is list else type(value)()
+                except Exception:
+                    out = []
+                remember(value, out)
+                out.extend(safe_copy(item) for item in value)
+                if type(value) is not list:
+                    copy_attrs(value, out)
+                return out
+            if isinstance(value, set):
+                try:
+                    out = set() if type(value) is set else type(value)()
+                except Exception:
+                    out = set()
+                remember(value, out)
+                out.update(safe_copy(item) for item in value)
+                if type(value) is not set:
+                    copy_attrs(value, out)
+                return out
+            if isinstance(value, dict):
+                if isinstance(value, defaultdict):
+                    out = defaultdict(value.default_factory)
+                elif type(value) is dict:
+                    out = {}
+                else:
+                    try:
+                        out = type(value)()
+                    except Exception:
+                        out = {}
+                remember(value, out)
+                for k, v in value.items():
+                    out[safe_copy(k)] = safe_copy(v)
+                if type(value) is not dict:
+                    copy_attrs(value, out)
+                return out
+            if isinstance(value, tuple):
+                items = [safe_copy(item) for item in value]
+                if oid in memo:
+                    return memo[oid]
+                if hasattr(value, '_fields'):
+                    try:
+                        out = type(value)(*items)
+                    except Exception:
+                        out = tuple(items)
+                else:
+                    out = tuple(items)
+                return remember(value, out)
+            if isinstance(value, frozenset):
+                return remember(value, frozenset(safe_copy(item) for item in value))
+            try:
+                cloned = copy(value)
+            except Exception:
+                cloned = None
+            if cloned is None:
+                if not has_instance_state(value):
+                    return remember(value, value)
+                try:
+                    cloned = object.__new__(type(value))
+                except Exception:
+                    return remember(value, value)
+            elif cloned is value:
+                if not (isinstance(getattr(value, '__dict__', None), dict) or has_slots(type(value))):
+                    return remember(value, value)
+                try:
+                    cloned = object.__new__(type(value))
+                except Exception:
+                    return remember(value, value)
+            remember(value, cloned)
+            copy_attrs(value, cloned)
+            return cloned
+
+        return safe_copy(mediainfo)
+
     def _search_candidates(self, meta, mediainfo: Optional[MediaInfo], name: str, deadline=math.inf):
         self._search_truncated = False
         self._search_incomplete = False
@@ -31152,9 +31363,10 @@ class QbOptimizerPlus(_PluginBase):
             return 'SEARCH_ERROR'
         search_sites = sites if self._search_sites else None
         if mediainfo:
-            # MoviePilot 搜索结束时会清空传入对象的别名等信息。这里传副本，免得缓存里的原片信息被清掉，
+            # MoviePilot 搜索结束时会清空传入对象的别名等信息。这里传深副本，免得缓存里的原片信息被原地清掉，
             # 之后核验换来的种子时误判成“不是同一部片”。
-            return self._search_call(search_chain.process, deadline, mediainfo=copy(mediainfo), sites=search_sites)
+            return self._search_call(search_chain.process, deadline,
+                                     mediainfo=self._clone_mediainfo(mediainfo), sites=search_sites)
 
         keyword = self._extract_search_keyword(name, meta).strip()
         results = self._search_keyword_pages(search_chain, keyword, search_sites, deadline) if keyword else []
