@@ -664,10 +664,121 @@ class RecordedEpisodesTests(LibraryFolderCase):
             meta.episode_list = []
             return meta
 
-        for label, fn in (('out_of_range', out_of_range), ('colliding', colliding), ('empty_eps', empty_eps)):
+        def cross_end_season(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = [n - 12 if n > 12 else n for n in meta.episode_list]
+            meta.begin_season = 1
+            meta.end_season = 2
+            meta.season_list = [1, 2]
+            return meta
+
+        def cross_season_list(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = [n - 12 if n > 12 else n for n in meta.episode_list]
+            meta.begin_season = 1
+            meta.season_list = [1, 2]
+            return meta
+
+        for label, fn in (
+            ('out_of_range', out_of_range), ('colliding', colliding), ('empty_eps', empty_eps),
+            ('cross_end_season', cross_end_season), ('cross_season_list', cross_season_list),
+        ):
             with self.subTest(label=label), patch.object(self.module, 'MetaInfo', side_effect=fn):
                 self.assertFalse(self.p._keys_cover_files(
                     keys, self.files['pack'], torrent=task, history=self.records['pack']))
+        # #78 P3-2: 校验 _meta_matches_season 拦截跨季同时保留真实 MoviePilot begin_season=None 默认 season_list=[1]。
+        self.assertFalse(self.p._meta_matches_season(Obj(begin_season=1, end_season=2, season_list=[1, 2]), 1))
+        self.assertFalse(self.p._meta_matches_season(Obj(begin_season=1, end_season=None, season_list=[1, 2]), 1))
+        self.assertTrue(self.p._meta_matches_season(Obj(begin_season=None, end_season=None, season_list=[1]), 2))
+
+    def test_episode_title_with_extra_word_not_dropped_while_same_ep_sample_still_ignored(self):
+        """Opus P1: 分集标题含 Trailer/Sample/CM 时不得被花絮过滤丢弃导致误删；已有正片的真 Sample 照常忽略。"""
+        self.p._enable_library_dup_auto_delete = self.p._enable_library_dup_partial_clean = True
+        self.in_library(1, 2)
+        folder = 'Show.S01.1080p.WEB-DL'
+        for extra_ep in (
+            'Show.S01E03.The.Trailer.1080p.WEB-DL.mkv',
+            'Show.S01E03.The.Sample.1080p.WEB-DL.mkv',
+            'Show.S01E03.CM.Punk.1080p.WEB-DL.mkv',
+        ):
+            for progress in (0, .3):
+                with self.subTest(extra_ep=extra_ep, progress=progress):
+                    self.qbc.torrents_delete.reset_mock()
+                    self.p._record_episode_checks.clear()
+                    names = (
+                        f'{folder}/Show.S01E01.1080p.WEB-DL.mkv',
+                        f'{folder}/Show.S01E02.1080p.WEB-DL.mkv',
+                        f'{folder}/{extra_ep}',
+                    )
+                    task = self.auto('pack', folder, kind='tv', progress=progress,
+                                     downloaded=int(progress * 3000), completed=int(progress * 3000),
+                                     content_path=str(self.root / folder),
+                                     files=[self.file(nm, index=i, progress=progress) for i, nm in enumerate(names)])
+                    self.records['pack'].seasons, self.records['pack'].episodes = 'S01', 'E01-E02'
+                    if progress:
+                        for nm in names:
+                            p = self.root / f'{nm}.!qB'
+                            p.parent.mkdir(parents=True, exist_ok=True)
+                            p.write_bytes(b'data')
+                    kept = self.p._non_extra_video_files(self.files['pack'], folder)
+                    self.assertEqual(len(kept), 3)
+                    self.again()
+                    self.again(25 * HOUR)
+                    self.again()
+                    self.qbc.torrents_delete.assert_not_called()
+        # 对照：已有对应 E02 正片的真 Sample 文件仍正常忽略并按在库清理（重置临时目录避免前面 0.3 载荷残留）。
+        self.tearDown()
+        self.setUp()
+        self.p._enable_library_dup_auto_delete = True
+        self.in_library(1, 2)
+        self.recorded('E01-E02', (1, 2))
+        self.files['pack'].append(self.file(f'{folder}/Sample/Show.S01E02.sample.mkv', index=2))
+        self.assertEqual(len(self.p._non_extra_video_files(self.files['pack'], folder)), 2)
+        self.assertEqual(self.removed(), ['pack'])
+
+    def test_unticked_empty_metainfo_fails_closed_without_caching_false(self):
+        """#78 P2: Loop 3 核验未勾选文件时 MetaInfo 返回空集必须 fail-closed（返回 None、不缓存 wrong=False、不误删）。"""
+        self.p._enable_library_dup_auto_delete = self.p._enable_library_dup_partial_clean = True
+        self.in_library(1, 12)
+
+        # 场景 A（0% 空壳，全取消勾选，MP 错记 E12，MetaInfo 返回空集）
+        def always_empty(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = []
+            return meta
+
+        self.recorded('E12', (1, 2), progress=0, downloaded=0, completed=0)
+        for f in self.files['pack']:
+            f.priority = 0
+        with patch.object(self.module, 'MetaInfo', side_effect=always_empty):
+            self.again()
+            self.assertNotIn('pack', self.p._record_episode_checks)
+            self.again(25 * HOUR)
+            self.again()
+            self.qbc.torrents_delete.assert_not_called()
+
+        # 场景 B（半成品，E01 勾选在库且在盘、E02 未勾选不在库且不在盘，MP 错记 E01,E12，MetaInfo(E02) 返回空集）
+        self.qbc.torrents_delete.reset_mock()
+        self.p._record_episode_checks.clear()
+
+        def empty_on_e02(name, description=''):
+            meta = Meta(name, description)
+            if 'E02' in name:
+                meta.episode_list = []
+            return meta
+
+        task = self.recorded('E01,E12', (1, 2), progress=.3, downloaded=300, completed=300)
+        task.content_path = str(self.root / 'Show.S01.1080p.WEB-DL')
+        self.files['pack'][1].priority = 0
+        p = self.root / f'{self.files["pack"][0].name}.!qB'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'data')
+        with patch.object(self.module, 'MetaInfo', side_effect=empty_on_e02):
+            self.again()
+            self.assertNotIn('pack', self.p._record_episode_checks)
+            self.again(25 * HOUR)
+            self.again()
+            self.qbc.torrents_delete.assert_not_called()
 
     def test_remapped_full_per_file_check_blocks_unmapped_and_out_of_range_episodes(self):
         """#70 P0: 禁止单文件抽检放行 remapped，[E13, E05] / [E13, E14->E03] / [E13, E14, E05] 均须识破写错且严禁删盘。"""
@@ -1150,6 +1261,35 @@ class LeftoverCleanTests(RoundCase):
         self.assertTrue(dir_swapped[0])
         self.qbc.torrents_delete.assert_not_called()
 
+        # 场景 4（Opus P3-1）: 两次 _can_delete_files 校验之间发生外部 os.replace(neighbor_payload, current_payload)，
+        # 第二次校验对照首次基线 lstat 立即阻断删盘。
+        self.setUp()
+        self.neighbour(other)
+        mate_disk4 = self.root / f'{other}.!qB'
+        pack_disk4 = self.root / f'{self.files["pack"][0].name}.!qB'
+        mate_disk4.parent.mkdir(parents=True, exist_ok=True)
+        mate_disk4.write_bytes(b'neighbor-between-passes')
+        self.prepare()
+        self.advance(25 * HOUR)
+        orig_can_del = self.p._can_delete_files
+        pass_calls = [0]
+        swapped_between = [False]
+
+        def swap_between_can_delete(*args, **kwargs):
+            ok = orig_can_del(*args, **kwargs)
+            pass_calls[0] += 1
+            if ok and pass_calls[0] == 1 and not swapped_between[0]:
+                swapped_between[0] = True
+                os.replace(mate_disk4, pack_disk4)
+            return ok
+
+        with patch.object(self.p, '_can_delete_files', side_effect=swap_between_can_delete):
+            self.prepare()
+        self.assertTrue(swapped_between[0])
+        self.assertEqual(pass_calls[0], 2)
+        self.qbc.torrents_delete.assert_not_called()
+        self.assertEqual(pack_disk4.read_bytes(), b'neighbor-between-passes')
+
     def test_unrelated_neighbors_in_same_save_path_not_refetched_in_final_window(self):
         """#70 P2: 同 save_path 下目录完全独立的无关种子不进 shared_neighbor_meta，临删窗口不再重发 torrents_files RPC。"""
         other = 'Show.S01.1080p.WEB-DL/Show.S01E03.1080p.WEB-DL.mkv'
@@ -1429,6 +1569,68 @@ class GapBRescueAndProtectedTests(UnnamedPackCase):
         self.records['pack3'].seasons, self.records['pack3'].episodes = '', ''
         self.again()
         self.assertEqual({(k[5], k[6]) for k in self.p._content_keys.get('pack3', ())}, {(3, 1), (3, 2)})
+
+        # #78 P3-1: 第 4 季 4x01..4x04（无 history.seasons）不再被 _ASPECT_NXNN 误拦 4x03。
+        self.torrents.clear()
+        self.files.clear()
+        self.records.clear()
+        self.auto('pack4', 'Show.S04.WEB-DL', kind='tv', state='stoppedDL',
+                  progress=.3, downloaded=300, completed=300,
+                  files=[self.file(f'Show.S04.WEB-DL/Show.4x{ep:02d}.1080p.WEB-DL.mkv', index=ep - 1, progress=.3)
+                         for ep in range(1, 5)])
+        self.records['pack4'].seasons, self.records['pack4'].episodes = '', ''
+        self.again()
+        self.assertEqual({(k[5], k[6]) for k in self.p._content_keys.get('pack4', ())},
+                         {(4, 1), (4, 2), (4, 3), (4, 4)})
+
+    def test_rescue_keeps_episode_title_with_extra_word_and_drops_same_ep_sample(self):
+        """Opus P1: 无清晰度兜底解析对含 Trailer/Sample/CM 的未覆盖分集标题按正片保留，同集真 Sample 仍剔除。"""
+        self.p._enable_library_dup_auto_delete = self.p._enable_library_dup_partial_clean = True
+        for extra_ep in (
+            'Show.S01E03.The.Trailer.1080p.WEB-DL.mkv',
+            'Show.S01E03.The.Sample.1080p.WEB-DL.mkv',
+            'Show.S01E03.CM.Punk.1080p.WEB-DL.mkv',
+        ):
+            with self.subTest(extra_ep=extra_ep):
+                self.torrents.clear()
+                self.files.clear()
+                self.records.clear()
+                self.rows.clear()
+                self.qbc.torrents_delete.reset_mock()
+                for ep in (1, 2):
+                    lib_f = self.library / f'Show.S01E{ep:02d}.1080p.mkv'
+                    lib_f.write_bytes(b'lib')
+                    self.rows.append(self.row(
+                        f'Show.S01E{ep:02d}.1080p.mkv', id=400 + ep, dest=str(lib_f),
+                        download_hash='ext', type='电视剧', tmdbid=42, seasons='S01', episodes=f'E{ep:02d}'))
+                self.auto('pack', self.NAME, kind='tv', state='stoppedDL', progress=.3, downloaded=300, completed=300,
+                          files=[
+                              self.file(f'{self.NAME}/Show.S01E01.1080p.WEB-DL.mkv', index=0, progress=.3),
+                              self.file(f'{self.NAME}/Show.S01E02.1080p.WEB-DL.mkv', index=1, progress=.3),
+                              self.file(f'{self.NAME}/{extra_ep}', index=2, progress=.3),
+                          ])
+                self.records['pack'].seasons, self.records['pack'].episodes = 'S01', ''
+                self.again()
+                self.assertEqual({(k[5], k[6]) for k in self.p._content_keys.get('pack', ())},
+                                 {(1, 1), (1, 2), (1, 3)})
+                self.assertNotIn('pack', self.p._library_dup_hashes)
+                self.advance(25 * HOUR)
+                self.prepare()
+                self.qbc.torrents_delete.assert_not_called()
+
+        # 同集真 Sample 照常剔除（不会把 E01 重复或污染）
+        self.torrents.clear()
+        self.files.clear()
+        self.records.clear()
+        self.auto('pack_s', self.NAME, kind='tv', state='stoppedDL', progress=.3, downloaded=300, completed=300,
+                  files=[
+                      self.file(f'{self.NAME}/Show.S01E01.1080p.WEB-DL.mkv', index=0, progress=.3),
+                      self.file(f'{self.NAME}/Show.S01E02.1080p.WEB-DL.mkv', index=1, progress=.3),
+                      self.file(f'{self.NAME}/Sample/Show.S01E01.sample.mkv', index=2, progress=.3),
+                  ])
+        self.records['pack_s'].seasons, self.records['pack_s'].episodes = 'S01', ''
+        self.again()
+        self.assertEqual({(k[5], k[6]) for k in self.p._content_keys.get('pack_s', ())}, {(1, 1), (1, 2)})
 
 
 class GapCZombieCoolingTests(ZombieCase):

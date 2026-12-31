@@ -6030,8 +6030,13 @@ class QbOptimizerPlus(_PluginBase):
                 self._record_reject('delete_files_blocked_share_lstat')
                 return False
             if shared_target_lstat is not None:
-                shared_target_lstat['snap'] = target_lstat[0]
-                shared_target_lstat['inodes'] = target_lstat[1]
+                if 'snap' in shared_target_lstat:
+                    if shared_target_lstat['snap'] != target_lstat[0]:
+                        self._record_reject('delete_files_blocked_share_lstat')
+                        return False
+                else:
+                    shared_target_lstat['snap'] = target_lstat[0]
+                    shared_target_lstat['inodes'] = target_lstat[1]
         # 仅停滞半成品有逐根目录的 lstat 证据。仍以完整清单检查路径归属和邻居。
         # 整包都已在库的半成品，插件自己取消勾选的文件（library_skipped）不算用户挑过文件。
         safe = (all(file.priority != 0 or file.index in library_skipped for file in files)
@@ -6051,6 +6056,8 @@ class QbOptimizerPlus(_PluginBase):
             for raw in (*self._session_paths(torrent), self._temp_path):
                 if raw and os.path.isabs(raw):
                     resolved_paths.setdefault(raw, os.path.realpath(raw))
+        prev_shared_keys = set(shared_neighbor_meta) if (share_folders and shared_neighbor_meta) else set()
+        seen_shared_keys = set()
         for other in snapshot:
             if time.monotonic() >= deadline:
                 self._record_reject('delete_files_blocked_deadline')
@@ -6125,10 +6132,17 @@ class QbOptimizerPlus(_PluginBase):
                 and (raw_overlapping or not content_path or content_path in other_roots)
             )
             neighbor_lstat = None
+            other_key = other_hash.lower()
             if not overlapping and track_shared:
                 neighbor_lstat = self._share_folder_lstat_snapshot(other, neighbors)
                 if neighbor_lstat is None or not target_lstat[1].isdisjoint(neighbor_lstat[1]):
                     overlapping = True
+                elif shared_neighbor_meta is not None and other_key in shared_neighbor_meta:
+                    prev_entry = shared_neighbor_meta[other_key]
+                    if (prev_entry[4] != neighbor_lstat[0]
+                            or prev_entry[1] != self._file_identity(neighbors)
+                            or prev_entry[2] != self._normalized_neighbor_file_state(other, neighbors)):
+                        overlapping = True
             if (kind != 'EXACT' or overlapping
                     or any(os.path.commonpath((root, path)) == path for root in other_roots for path in paths)):
                 if not force_refresh_neighbors:
@@ -6138,16 +6152,21 @@ class QbOptimizerPlus(_PluginBase):
                 block_reason = block_reason or 'neighbor_overlap'
             else:
                 if verified_neighbor_meta is not None:
-                    verified_neighbor_meta[other_hash.lower()] = (
+                    verified_neighbor_meta[other_key] = (
                         self._neighbor_stamp(other), frozenset(claimed), self._file_identity(neighbors))
                 if shared_neighbor_meta is not None and track_shared and neighbor_lstat is not None:
-                    shared_neighbor_meta[other_hash.lower()] = (
+                    seen_shared_keys.add(other_key)
+                    prev_entry = shared_neighbor_meta.get(other_key)
+                    shared_neighbor_meta[other_key] = (
                         self._neighbor_stamp(other),
                         self._file_identity(neighbors),
                         self._normalized_neighbor_file_state(other, neighbors),
-                        bool(raw_overlapping),
-                        neighbor_lstat[0],
+                        bool(raw_overlapping) or bool(prev_entry and prev_entry[3]),
+                        prev_entry[4] if prev_entry is not None else neighbor_lstat[0],
                     )
+        if prev_shared_keys and not (prev_shared_keys <= seen_shared_keys):
+            safe = False
+            block_reason = block_reason or 'share_lstat'
         if not safe or time.monotonic() >= deadline:
             self._record_reject(f'delete_files_blocked_{"deadline" if time.monotonic() >= deadline else (block_reason or "unsafe")}')
             return False
@@ -7148,13 +7167,15 @@ class QbOptimizerPlus(_PluginBase):
                 present, _ = self._local_files(current, files)
                 library_skipped = self._library_skipped_indexes(current, files) | {
                     file.index for file in files if file.priority == 0 and file.index not in present}
+            shared_neighbor_meta = {}
+            shared_target_lstat = {}
             delete_files = (not record_only and not takeover and snapshot is not None
                             and self._can_delete_files(downloader_obj, current, snapshot, files, verified_files,
                                                        deadline=deadline, library_skipped=library_skipped,
-                                                       share_folders=partial_dup_guarded))
+                                                       share_folders=partial_dup_guarded,
+                                                       shared_neighbor_meta=shared_neighbor_meta if partial_dup_guarded else None,
+                                                       shared_target_lstat=shared_target_lstat if partial_dup_guarded else None))
             # 先复查重叠任务的文件归属。此处到最终快照之间仍可能有任务加入。
-            shared_neighbor_meta = {}
-            shared_target_lstat = {}
             if (guarded or partial_dup_guarded) and (replacement and not takeover or delete_files):
                 if time.monotonic() >= deadline:
                     return abort('deadline')
@@ -18212,7 +18233,38 @@ class QbOptimizerPlus(_PluginBase):
             return bool(self._EXTRA_VIDEO_RE.search(rel))
 
         non_sample = [file for file in all_videos if not _is_extra(file.name)]
-        return non_sample or all_videos
+        return self._keep_uncovered_episodes(all_videos, non_sample)
+
+    def _keep_uncovered_episodes(self, videos, kept):
+        """命中花絮词但带明确 SxxEyy 集号且该集未出现在已保留正片中的视频，按正片保留核验（修 Opus P1）。"""
+        if not kept:
+            return videos
+        kept_ids = {id(f) for f in kept}
+
+        def _ep_tokens(file_obj):
+            base = posixpath.basename(str(getattr(file_obj, 'name', '') or '').replace('\\', '/'))
+            norm = self._normalize_pack_name(base)
+            out = set()
+            for m in self._PACK_EPISODE.finditer(norm):
+                s_val = int(m.group(1))
+                for ep in self._pack_token_episodes(m.group(2)):
+                    out.add((s_val, ep))
+            return out
+
+        covered = set().union(*(_ep_tokens(f) for f in kept))
+        return [f for f in videos if id(f) in kept_ids or bool(_ep_tokens(f) - covered)]
+
+    @staticmethod
+    def _meta_matches_season(meta, season):
+        """校验 MetaInfo 季号未错季或跨季：begin_season 与 end_season 均为空且 season_list 仅为默认 [1] 时允许匹配（修 #78 P3-2）。"""
+        begin = getattr(meta, 'begin_season', None)
+        end = getattr(meta, 'end_season', None)
+        if begin not in (None, season) or end not in (None, season):
+            return False
+        s_list = set(getattr(meta, 'season_list', None) or ())
+        if s_list and not (s_list <= {season}) and not (begin is None and end is None and s_list == {1}):
+            return False
+        return True
 
     def _check_recorded_episodes(self, downloader, task, history, deadline, *, files=None, force=False):
         """MP 的下载记录会写错集数：片名里的数字、“共 N 集”的 N 被当成集号，或者整包只记了一集。
@@ -18289,7 +18341,7 @@ class QbOptimizerPlus(_PluginBase):
                 if not expected or expected <= recorded:
                     continue
                 meta = MetaInfo(posixpath.basename(file.name))
-                same_season = meta.begin_season in (None, season)
+                same_season = self._meta_matches_season(meta, season)
                 meta_eps = set(meta.episode_list)
                 checked_cache[id(file)] = (same_season, meta_eps)
                 if same_season and meta_eps and (meta_eps == expected or not (meta_eps <= recorded)):
@@ -18306,7 +18358,7 @@ class QbOptimizerPlus(_PluginBase):
                     same_season, meta_eps = checked_cache[id(file)]
                 else:
                     meta = MetaInfo(posixpath.basename(file.name))
-                    same_season = meta.begin_season in (None, season)
+                    same_season = self._meta_matches_season(meta, season)
                     meta_eps = set(meta.episode_list)
                     checked_cache[id(file)] = (same_season, meta_eps)
                 if not meta_eps:
@@ -18321,18 +18373,18 @@ class QbOptimizerPlus(_PluginBase):
                     all_selected_valid_remap = False
                 else:
                     mapped_selected.update(meta_eps)
-            # 若存在未勾选但有集号的文件（例如 MP 记了多集），同样检查是否全部原样认出（供 recorded <= every 分支识别写错）。
-            mapped_every = set(mapped_selected)
-            for file, expected in readable:
-                if file.priority > 0 or not expected:
-                    continue
-                meta = MetaInfo(posixpath.basename(file.name))
-                same_season = meta.begin_season in (None, season)
-                meta_eps = set(meta.episode_list)
-                if not (same_season and meta_eps == expected):
-                    all_kept_literal = False
-                if same_season and meta_eps:
-                    mapped_every.update(meta_eps)
+            # 仅在仍可能为“全部原样认出”时复查未勾选文件（供 recorded <= every 分支识别写错，修 #78 P2）。
+            if all_kept_literal:
+                for file, expected in readable:
+                    if file.priority > 0 or not expected:
+                        continue
+                    meta = MetaInfo(posixpath.basename(file.name))
+                    same_season = self._meta_matches_season(meta, season)
+                    meta_eps = set(meta.episode_list)
+                    if not meta_eps:
+                        return None, False
+                    if not (same_season and meta_eps == expected):
+                        all_kept_literal = False
         except Exception as error:
             logger.warning(f'核对 MP 记录的集数时识别文件名失败 ({type(error).__name__})')
             return None, False
@@ -18391,7 +18443,7 @@ class QbOptimizerPlus(_PluginBase):
                     meta = MetaInfo(posixpath.basename(file.name))
                 except Exception:
                     return False
-                if meta.begin_season not in (None, target_season):
+                if not self._meta_matches_season(meta, target_season):
                     return False
                 meta_eps = set(meta.episode_list)
                 if not meta_eps:
@@ -25724,7 +25776,7 @@ class QbOptimizerPlus(_PluginBase):
         norm = cls._normalize_pack_name(raw)
         eps = set()
         _TECH_NUMS = frozenset({480, 576, 720, 1080, 2160, 4320})
-        _ASPECT_NXNN = frozenset({(16, 9), (16, 10), (4, 3)})
+        _ASPECT_NXNN = frozenset({(16, 9), (16, 10)})
 
         def _add_ep_range(s_v, e1, e2_explicit, e2_bare):
             if not (0 <= s_v <= 9999 and 0 <= e1 <= 9999):
@@ -26202,7 +26254,8 @@ class QbOptimizerPlus(_PluginBase):
         if files:
             all_vids = [f for f in files if str(getattr(f, 'name', '')).lower().endswith(self.MEDIA_EXTS)]
             non_sample = [f for f in all_vids if not self._EXTRA_VIDEO_RE.search(str(getattr(f, 'name', '')))]
-            use_vids = non_sample or all_vids
+            use_vids = (self._keep_uncovered_episodes(all_vids, non_sample)
+                        if kind == MediaType.TV.value else (non_sample or all_vids))
             unticked = {str(getattr(f, 'name', '')) for f in use_vids if getattr(f, 'priority', 1) <= 0}
             if kind == MediaType.MOVIE.value:
                 extra_movie_vids = len(use_vids) > 1
