@@ -132,7 +132,7 @@ class QbOptimizerPlus(_PluginBase):
     # 插件图标
     plugin_icon = "Qbittorrent_A.png"
     # 插件版本
-    plugin_version = "1.12.53"
+    plugin_version = "1.12.54"
     QUICK_CONTENT_TAIL_MAX = 24
     QUICK_CONTENT_WARM_TTL = 300.0
     DEST_EXISTS_POSITIVE_TTL = 2400.0
@@ -422,6 +422,8 @@ class QbOptimizerPlus(_PluginBase):
     MAX_LIBRARY_DUP_DELETE_PER_RUN = 5
     AUTO_DEDUP_USERNAMES = frozenset({'RSS订阅', '热门订阅', '猫眼订阅'})
     MAX_SEASON_PACK_FILE_FETCHES = 60
+    # 每轮最多为核对 MP 记录的集数读几份文件清单；启动前核验单个任务时不受限制。
+    MAX_RECORD_CHECK_FETCHES = 12
     MAX_RECONCILE_FILE_FETCHES = 200
     TRUSTED_DIGIT_RELEASE_GROUPS = frozenset({'sa89', 'b2b', '2hd', 'd3g', 'c4k', 'f4st', 'p2p', 'r00t', 't3nzin'})
     CONTENT_COMPLETED_STATES = frozenset({
@@ -543,6 +545,8 @@ class QbOptimizerPlus(_PluginBase):
         self._content_tail_last_timed_out = {}
         self._content_pure_parse_cache = {}
         self._content_last_parse_elapsed = {}
+        # 任务 hash → (种子名, MP 记录的集数, 是否写错, 核对时的文件清单)，跨轮保留。
+        self._record_episode_checks = {}
         self._quick_untagged_cursor = {}
         self._content_solo_ran = False
         self._old_large_failed = {}
@@ -644,6 +648,7 @@ class QbOptimizerPlus(_PluginBase):
         self._content_targets_by_tmdb = defaultdict(set)
         self._content_targets_by_dest = defaultdict(set)
         self._season_pack_fetches = 0
+        self._record_check_fetches = 0
         self._pack_files_ignore_quota = False
         self._metadata_file_checks = 0
         self._corrupted_recheck_candidates = {}
@@ -4374,7 +4379,7 @@ class QbOptimizerPlus(_PluginBase):
         if status != 'READY' or not files or any(not self._valid_file_evidence(f) for f in files):
             return False
         lib_skipped = self._library_skipped_indexes(task, files, skipped_table=read('content_pack_skipped_files'))
-        return not any(f.priority == 0 and getattr(f, 'index', None) not in lib_skipped for f in files)
+        return not any(f.priority == 0 and f.progress > 0 and getattr(f, 'index', None) not in lib_skipped for f in files)
 
     def _owned_paused_sunk_inventory(self, torrents, *, paused_hashes=None, scan_snapshot=None,
                                      ignore_resident_cache=False, conservative_unverified_probe=False,
@@ -5821,10 +5826,27 @@ class QbOptimizerPlus(_PluginBase):
     def _record_reject(self, reason):
         self._inc_metric('rejected', reason, 1)
 
+    def _separate_files(self, torrent, files, other, neighbors):
+        """两个任务共用文件夹（同一部剧的不同集常这样），但没有一个文件相同。
+        qB 删文件时按清单逐个删，最后只清掉空文件夹，碰不到对方的文件。
+        qB 登记的实际位置和清单对不上（改过名、文件夹是链接）时不能这样认定。"""
+        def norm(path):
+            return unicodedata.normalize('NFC', self._alias(path)).casefold()
+
+        located = []
+        for task, rows in ((torrent, files), (other, neighbors)):
+            paths = {norm(os.path.join(root, row.name)) for root in self._roots(task) for row in rows}
+            folders = {str(parent) for path in paths for parent in Path(path).parents}
+            content = self._field(task, 'content_path')
+            if not content or norm(os.path.realpath(content)) not in paths | folders:
+                return False
+            located.append(paths)
+        return located[0].isdisjoint(located[1])
+
     def _can_delete_files(self, downloader_obj, torrent, snapshot, files, verified_files=None, *,
                           force_refresh_neighbors=False, verified_neighbors=None, non_overlapping=None,
                           resolved_paths=None, deadline=math.inf, verified_neighbor_meta=None, required_neighbors=None,
-                          zombie_local=None, library_skipped=frozenset()):
+                          zombie_local=None, library_skipped=frozenset(), share_folders=False):
         required = {str(h).lower() for h in (required_neighbors or ()) if h}
         if not self._paths_known or not self._file_tops(files):
             self._record_reject('delete_files_blocked_paths_or_tops')
@@ -5869,7 +5891,7 @@ class QbOptimizerPlus(_PluginBase):
             other_roots = self._roots(other)
             content_path = self._alias(os.path.realpath(content)) if content else ''
             conflicting = content_path and content_path not in other_roots and self._overlap(paths, [content_path])
-            if conflicting and not force_refresh_neighbors:
+            if conflicting and not force_refresh_neighbors and not share_folders:
                 self._record_reject('delete_files_blocked_conflict')
                 return False
             verify_active = verified_neighbor_meta is not None and (
@@ -5881,7 +5903,7 @@ class QbOptimizerPlus(_PluginBase):
             if force_refresh_neighbors:
                 neighbors = self._get_torrent_files(downloader_obj, other_hash, force_refresh=True, bypass_gone=True)
                 status = self._files_cache[other_hash][0]
-                if conflicting:
+                if conflicting and not share_folders:
                     safe = False
                     block_reason = block_reason or 'conflict'
                     continue
@@ -5912,7 +5934,10 @@ class QbOptimizerPlus(_PluginBase):
             kind, claimed = self._ownership(other, status, neighbors, pending)
             if kind == 'NO_PAYLOAD' or status == 'GONE':
                 continue
-            if (kind != 'EXACT' or self._overlap(paths, claimed)
+            overlapping = self._overlap(paths, claimed)
+            if overlapping and share_folders:
+                overlapping = not self._separate_files(torrent, files, other, neighbors)
+            if (kind != 'EXACT' or overlapping
                     or any(os.path.commonpath((root, path)) == path for root in other_roots for path in paths)):
                 if not force_refresh_neighbors:
                     self._record_reject('delete_files_blocked_neighbor_overlap')
@@ -6865,9 +6890,10 @@ class QbOptimizerPlus(_PluginBase):
                     or guard['backlog'] or guard['partial'] or guard['side_blocked']):
                 return False
             guard_entry = self._schedule_entries('file_upload_guard').get(torrent_hash, {})
+            # 片库里整包都有的半成品，其中几集是自己传上去的也照样能清：走到这里说明上传都已确认，本地也没有它们的文件。
             if (guard['side_blocked']
                     or (not record_only and (guard['backlog'] or guard_entry.get('receipt_errors')))
-                    or (guard['moved'] and not record_only and not replacement)):
+                    or (guard['moved'] and not record_only and not replacement and not partial_dup_guarded)):
                 return abort('guard_blocked')
             if guarded:
                 if time.monotonic() >= deadline:
@@ -6915,10 +6941,16 @@ class QbOptimizerPlus(_PluginBase):
                     if not takeover_preflight:
                         return abort('zombie_new_blocked')
                 verified_files[new.hash] = new_files
-            library_skipped = self._library_skipped_indexes(current, files) if partial_dup_guarded else frozenset()
+            library_skipped = frozenset()
+            if partial_dup_guarded:
+                # 没勾选、本地也没有文件的（已经移走入库，或 MP 只挑了包里的几集），删任务碰不到它们。
+                present, _ = self._local_files(current, files)
+                library_skipped = self._library_skipped_indexes(current, files) | {
+                    file.index for file in files if file.priority == 0 and file.index not in present}
             delete_files = (not record_only and not takeover and snapshot is not None
                             and self._can_delete_files(downloader_obj, current, snapshot, files, verified_files,
-                                                       deadline=deadline, library_skipped=library_skipped))
+                                                       deadline=deadline, library_skipped=library_skipped,
+                                                       share_folders=partial_dup_guarded))
             # 先复查重叠任务的文件归属。此处到最终快照之间仍可能有任务加入。
             if (guarded or partial_dup_guarded) and (replacement and not takeover or delete_files):
                 if time.monotonic() >= deadline:
@@ -6930,7 +6962,8 @@ class QbOptimizerPlus(_PluginBase):
                                                     verified_neighbors=verified_neighbors,
                                                     non_overlapping=non_overlapping,
                                                     resolved_paths=resolved_paths,
-                                                    deadline=deadline, library_skipped=library_skipped)
+                                                    deadline=deadline, library_skipped=library_skipped,
+                                                    share_folders=partial_dup_guarded)
                 delete_files = delete_files and can_delete
                 _, payload_paths = self._ownership(current, 'READY', files, set())
             if partial_dup_guarded and not delete_files:
@@ -7541,6 +7574,9 @@ class QbOptimizerPlus(_PluginBase):
         return cooling
 
     IDENTITY_UNCONFIRMED = 'IDENTITY_UNCONFIRMED'
+    CANDIDATE_IN_LIBRARY = '库里已有同版本'
+    # 换种前查一次片库最多用几秒，查不完就照旧换，新任务启动前还会再查。
+    REPLACEMENT_LIBRARY_CHECK_SECONDS = 8
     IDENTITY_DIGEST_UNCHANGED_SECONDS = 86400
     IDENTITY_DIGEST_CHANGED_SECONDS = 3600
     REPLACEMENT_GRACE = 900
@@ -17857,11 +17893,17 @@ class QbOptimizerPlus(_PluginBase):
         return cls._HDR_ALIAS_RE.sub(_repl, name)
 
     def _season_pack_version(self, row, name):
+        """整季包的版本键（不含集号）。MP 记了集数的不算整季包，除非文件清单证实那个集数写错了。"""
+        if self._recorded_episodes_text(row) and not self._recorded_episodes_wrong(row):
+            return None
+        return self._files_pack_version(row, name)
+
+    def _files_pack_version(self, row, name):
+        """种子名里没写集号时，集号全部由文件清单提供，这里只定片子、画质和季号。"""
         if self._audit_media_type(self._field(row, 'type')) != MediaType.TV.value:
             return None
         name = self._normalize_pack_name(name)
-        if (any(self._field(row, k) not in (None, '', [], ()) for k in ('episodes', 'episode'))
-                or re.search(r'(?i)(?<![a-z])(?:S\d+[ ._-]*)?E(?:P|pisodes?)?[ ._-]*\d|第\d+[集话話]', name)):
+        if re.search(r'(?i)(?<![a-z])(?:S\d+[ ._-]*)?E(?:P|pisodes?)?[ ._-]*\d|第\d+[集话話]', name):
             return None
         fields = {k: self._field(row, k) for k in ('tmdbid', 'type', 'seasons', 'season', 'resolution',
                   'resource_pix', 'resource_effect', 'video_effect', 'effect', 'quality', 'part')}
@@ -17870,6 +17912,94 @@ class QbOptimizerPlus(_PluginBase):
         title = re.sub(r'(?i)(?<![a-z0-9])complete(?![a-z0-9])|全集', ' ', name)
         versions = self._content_version_keys(fields, title, allow_metainfo=False)
         return next(iter(versions))[:-1] if len(versions) == 1 else None
+
+    def _recorded_episodes_text(self, row):
+        """MP 下载记录里写的集数原文，没写时为空。"""
+        for field in ('episodes', 'episode'):
+            value = self._field(row, field)
+            if value not in (None, '', [], ()):
+                return str(value)
+        return ''
+
+    def _recorded_episodes_wrong(self, row):
+        """文件清单已经证实这条下载记录的集数写错了。"""
+        check = self.__dict__.get('_record_episode_checks', {}).get(self._field(row, 'download_hash'))
+        return bool(check and check[2] and check[1] == self._recorded_episodes_text(row))
+
+    def _recorded_episodes_unchecked(self, task):
+        """这个任务的记录集数还没和文件清单核对过。"""
+        text = self._recorded_episodes_text(self._content_histories.get(task.hash))
+        check = self.__dict__.get('_record_episode_checks', {}).get(task.hash)
+        return bool(text and self._first_int_attr(task, ['size']) > 0
+                    and (not check or check[:2] != (task.name, text)))
+
+    def _check_recorded_episodes(self, downloader, task, history, deadline, *, files=None, force=False):
+        """MP 的下载记录会写错集数：片名里的数字、“共 N 集”的 N 被当成集号，或者整包只记了一集。
+        种子名里没写集号时拿文件清单核对，证实写错的和整季包一样按文件清单认。
+        返回 True=写错了，False=没写错或不用核对，None=还核对不了。"""
+        key, text = task.hash, self._recorded_episodes_text(history)
+        if not text:
+            return False
+        table = self.__dict__.setdefault('_record_episode_checks', {})
+        check = table.get(key)
+        if check and check[:2] != (task.name, text):
+            check = None
+        if check and check[3] is None:
+            return False
+        recorded = self._content_numbers(text, 'E')
+        version = self._files_pack_version(history, task.name) if recorded else None
+        if not version:
+            table[key] = task.name, text, False, None
+            return False
+        if files is None:
+            status, files = self._files_cache.get(key, (None, ()))
+            if (status != 'READY' and not check and self._first_int_attr(task, ['size']) > 0
+                    and (force or not self._quick_mode and self._record_check_fetches < self.MAX_RECORD_CHECK_FETCHES)):
+                self._record_check_fetches += 1
+                status, files = self._pack_files(downloader, task, deadline)
+                if status == 'READY':
+                    self._content_history_sessions[key] = self._content_session_sig(task)
+            if status != 'READY':
+                return check[2] if check else None
+        identity = self._file_identity(files)
+        if not files or check and check[3] == identity:
+            return check[2] if check else None
+        readable = [(file, {k[6] for k in self._parse_season_pack_media_file(file.name, version) or ()})
+                    for file in files if file.name.lower().endswith(self.MEDIA_EXTS)]
+        every = {episode for _, episodes in readable for episode in episodes}
+        # MP 只要包里的几集时会把别的文件取消勾选，那种记录是对的：勾选的 ⊆ 记录的 ⊆ 全部文件。
+        # 有文件读不懂时，后一半没法比；只要一个还勾着的文件不在记录里，也足以说明记录写错了。
+        wrong = any(file.priority > 0 and not episodes <= recorded for file, episodes in readable)
+        if not wrong and not self._expand_season_pack(version, files):
+            wrong = None
+        elif wrong or not recorded <= every:
+            wrong = self._mp_keeps_file_episodes(readable, recorded, version[5])
+        table[key] = task.name, text, wrong, identity
+        if wrong:
+            logger.info(f'【订阅在库防重】{self._current_downloader} MP 记录的集数 {text[:40]} '
+                        f'和文件清单对不上，改按文件清单认: {task.name}')
+        return wrong
+
+    def _mp_keeps_file_episodes(self, readable, recorded, season):
+        """MP 的自定义识别词可能把文件名里的季集号改成别的，那种情况要信 MP 的记录。
+        挑一个和记录对不上的文件让 MP 认一遍，认出来就是文件名里的集号才算记录写错。"""
+        file, expected = min(((file, episodes) for file, episodes in readable if episodes),
+                             key=lambda item: item[1] <= recorded)
+        try:
+            meta = MetaInfo(posixpath.basename(file.name))
+            # 文件名没写季号时 season_list 会默认填第 1 季，只能看 begin_season。
+            return meta.begin_season in (None, season) and set(meta.episode_list) == expected
+        except Exception as error:
+            logger.warning(f'核对 MP 记录的集数时识别文件名失败 ({type(error).__name__})')
+            return None
+
+    def _keys_cover_files(self, keys, files):
+        """按 MP 记录或种子名认出的集数，不能比还勾着的视频文件少；少了说明有集没认出来，不能当成整包都在库里。"""
+        if any(key[0] != 'tv' for key in keys):
+            return True
+        videos = [file for file in files if file.priority > 0 and file.name.lower().endswith(self.MEDIA_EXTS)
+                  and not self._EXTRA_VIDEO_RE.search(file.name)]
+        return len(videos) <= len(keys)
 
     def _segmented_pack_spec(self, row, name):
         if self._audit_media_type(self._field(row, 'type')) != MediaType.TV.value:
@@ -18317,14 +18447,169 @@ class QbOptimizerPlus(_PluginBase):
                 return False
         return True
 
+    _PACK_EXTRA_WORD = re.compile(
+        r'(?i)(?<![a-z0-9])(?:specials?|extras?|samples?|bonus|trailers?|featurettes?|'
+        r'behind[ ._-]*the[ ._-]*scenes|ova|oad|sp|ncop|nced)(?![a-z])|特典|花絮|样片|預告|预告|番外|幕后')
+    # 当形容词用的 Special / Extra，后面跟着别的词，说明是分集标题的一部分；跟着这些词的仍是附赠内容。
+    _PACK_EXTRA_AS_ADJECTIVE = re.compile(
+        r'(?i)(?<![a-z0-9])(?:special|extra|bonus|ova)(?=[\s._-]+'
+        r'(?!(?:episodes?|editions?|features?|materials?|contents?|footages?|scenes?|clips?|previews?|'
+        r'interviews?|videos?|trailers?|teasers?|making|discs?)(?![a-z]))[a-z]{2})')
+    # 平台、编码、版本号和音轨数里自带的数字，和集号无关。“[v2]03”里的 03 是集号，这种 v2 不去掉。
+    _PACK_PLAIN_TOKEN = re.compile(
+        r'(?i)(?<![a-z0-9])(?:all4|my5|zee5|tf1|tv[2-9]|vp9|mp4|\d{1,2}[ ._-]?audios?|'
+        r'av3a[ ._-]?\d(?:\.\d){1,2}|v[2-9](?![\s._()\[\]-]*\d))(?![a-z0-9])')
+    _PACK_CN_SEASON = re.compile(r'第\s*([零〇一二两兩三四五六七八九十\d]{1,3})\s*季')
+    # 结尾像集号、季号、分卷或版本的不算发布组名。
+    _PACK_NOT_GROUP = re.compile(
+        r'(?i)^\d{1,4}(?:end|fin)$|(?:s|e|ep|v|x|no|to|of|cd|pt|part|vol|disc)\d+$')
+
     @classmethod
     def _parse_season_pack_media_file(cls, path, version):
+        """整季包里的一个视频文件是哪几集。先按原样严格核对；读不懂时去掉和集号无关的文字再核对一次；
+        E00（先导片这类）没有正式集号，用文件名标识单独认。"""
+        keys = cls._parse_pack_media_strict(path, version)
+        if keys is None:
+            plain = cls._plain_pack_media_path(path, version)
+            keys = cls._parse_pack_media_strict(plain, version) if plain else None
+        return keys or cls._pack_ep0_keys(path, version)
+
+    @classmethod
+    def _pack_ep0_keys(cls, path, version):
+        """整季包里 E00 的查库键：文件名标识放在分卷位上。季号、清晰度、画质和正片一样要对得上。"""
+        title = cls._special_ep0_title(path)
+        if not title:
+            return None
+        directory, base = posixpath.split(str(path).replace('\\', '/'))
+        # 借 E01 的核对规则检查其余部分。
+        probe = posixpath.join(directory, cls._EP0_NAME_RE.sub(lambda m: m[0].rstrip('0') + '1', base, count=1))
+        keys = cls._parse_pack_media_strict(probe, version)
+        if keys is None:
+            plain = cls._plain_pack_media_path(probe, version)
+            keys = cls._parse_pack_media_strict(plain, version) if plain else None
+        if not keys or {key[6] for key in keys} != {1}:
+            return None
+        return {(*version[:4], title, version[5], 0)}
+
+    @staticmethod
+    def _cn_number(text):
+        """“3”“十二”“二十”转成整数，认不出返回 None。"""
+        if text.isdecimal():
+            return int(text)
+        digits = dict(zip('零〇一二两兩三四五六七八九', (0, 0, 1, 2, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
+        tens, ten, ones = text.partition('十')
+        if not ten:
+            return digits.get(text)
+        if tens and tens not in digits or ones and ones not in digits:
+            return None
+        return digits.get(tens, 1) * 10 + digits.get(ones, 0)
+
+    @staticmethod
+    def _pack_token_episodes(expr):
+        """“E01”“E01E02”“E01-E04”展开成集号；带 0、倒序、重复或超过 200 集的返回空集。"""
+        episodes, last = set(), 0
+        for sep, number in re.findall(r'(?i)([-~](?:EP?)?|EP?)(\d{1,4})', re.sub(r'\s+', '', expr)):
+            end = int(number)
+            start = last + 1 if sep[0] in '-~' else end
+            if not 1 <= start <= end or end - start >= 200:
+                return set()
+            numbers = set(range(start, end + 1))
+            if numbers & episodes or len(numbers | episodes) > 200:
+                return set()
+            episodes |= numbers
+            last = end
+        return episodes
+
+    @classmethod
+    def _plain_pack_media_path(cls, path, version):
+        """去掉路径里确定和集号无关的文字，返回可以重新严格核对的路径；拿不准的部分原样保留，核对时照样会被拒绝。
+        处理的有：和本季一致的“第X季”、和整包一致的“Part 2”、目录里包含本文件的集数范围、分集标题、平台和发布组里的数字、剧名自带的 Special 这类词。"""
+        raw = str(path or '').replace('\\', '/')
+        if re.search('[\u2160-\u217f]', raw):
+            return None
+        part, season = version[4:6]
+        name = cls._normalize_pack_name(raw)
+        # 清晰度、画质按完整路径核对，粘在标题里的（如 nfdv）也不能漏掉。
+        if not cls._pack_tech_matches(name, *version[2:4]):
+            return None
+        directory, base = posixpath.split(name)
+        stem, ext = os.path.splitext(base)
+        explicit = list(cls._PACK_EPISODE.finditer(stem))
+        found = explicit or list(cls._PACK_EPISODE_ONLY.finditer(stem))
+        if not found:
+            return None
+        token = found[0]
+        episodes = cls._pack_token_episodes(token[2] if explicit else token[1])
+        if not episodes:
+            return None
+
+        def plain(text):
+            text = cls._PACK_CN_SEASON.sub(lambda m: ' ' if cls._cn_number(m[1]) == season else m[0], text)
+            if part:
+                text = cls._PACK_PART.sub(lambda m: ' ' if str(int(m[1])) == part else m[0], text)
+            return cls._PACK_PLAIN_TOKEN.sub(' ', text)
+
+        def plain_dir(text):
+            hit = cls._PACK_EPISODE.search(text)
+            if hit and int(hit[1]) == season and episodes <= cls._pack_token_episodes(hit[2]):
+                text = f'{text[:hit.start()]}S{season:02d}{text[hit.end():]}'
+            elif not hit:
+                hit = cls._PACK_EPISODE_ONLY.search(text)
+                if hit and episodes <= cls._pack_token_episodes(hit[1]):
+                    text = f'{text[:hit.start()]} {text[hit.end():]}'
+            return plain(text)
+
+        dirs = [plain_dir(text) for text in directory.split('/')] if directory else []
+        head, tail = plain(stem[:token.start()]), stem[token.end():]
+        if explicit:
+            if dirs:
+                mark = re.search(r'(?i)(?<![a-z0-9])S0*\d{1,3}(?![0-9])', dirs[0])
+                top, after = (dirs[0][:mark.start()], dirs[0][mark.start():]) if mark else (dirs[0], '')
+                if re.findall(r'[^\W_]+', top.casefold()) == re.findall(r'[^\W_]+', head.casefold()):
+                    # 种子名和文件名里的剧名一样，剧名自带的 Special、Extra、Trailer 就不是附赠内容。
+                    dirs[0], head = cls._PACK_EXTRA_WORD.sub(' ', top) + after, cls._PACK_EXTRA_WORD.sub(' ', head)
+            tech = cls._SEASON_TECH_STRIP_RE.search(tail)
+            cut = tech.start() if tech else len(tail)
+            title = cls._plain_episode_title(tail[:cut], token[0], season, episodes)
+            tail = (tail[:cut] if title is None else title) + plain(tail[cut:])
+            group = re.search(r'-([A-Za-z0-9@]+)$', tail)
+            if (group and re.search(r'\d', group[1]) and len(re.findall(r'[A-Za-z]', group[1])) >= 2
+                    and not cls._PACK_NOT_GROUP.search(group[1])):
+                tail = tail[:group.start()]
+        return posixpath.join('/'.join(dirs), f'{head}{token[0]}{tail}{ext}')
+
+    @classmethod
+    def _plain_episode_title(cls, title, token, season, episodes):
+        """分集标题里没有第二个集号时换成空，只留下“Part 2”这种分卷；拿不准返回 None。"""
+        parts = cls._PACK_PART.findall(title)
+        if len(parts) > 1 or cls._PACK_EXTRA_WORD.search(cls._PACK_EXTRA_AS_ADJECTIVE.sub(' ', title)):
+            return None
+        last = max(episodes)
+        if len(episodes) == 1:
+            title = re.sub(rf'(?i)(?<![a-z0-9])(?:episode|ep)[ ._-]*0*{last}(?![a-z0-9])', ' ', title)
+        # “E05.15.Minutes”是标题；“E14.15.xxx”可能是两集连在一起，按拿不准处理。
+        title = re.sub(r'^([\s._(\[]+)(\d{1,4})(?=[\s._)\]-]+[^\W\d_]{2})',
+                       lambda m: m[0] if int(m[2]) == last + 1 else m[1], title)
+        if (not cls._text_seasons_consistent(title, {season})
+                or not cls._stem_episodes_consistent(f'X.{token}{title}.mkv', season, episodes)):
+            return None
+        return f'.Part.{parts[0]}.' if parts else '.'
+
+    @classmethod
+    def _pack_tech_matches(cls, path, resolution, effect):
+        """路径里写的清晰度、画质和整季包的一致（没写的不算不一致）。"""
+        pixels, dv, hdr, sdr, unknown_px, ambiguous_effect = cls._extract_media_tech_flags(path, include_pixel_dims=True)
+        if unknown_px or pixels - {resolution} or ambiguous_effect:
+            return False
+        return not (sdr and effect != 'SDR' or dv and effect != 'DV' or hdr and not dv and effect != 'HDR')
+
+    @classmethod
+    def _parse_pack_media_strict(cls, path, version):
         raw_path = str(path or '').replace('\\', '/')
         raw_dir, raw_base = posixpath.split(raw_path)
         raw_stem = os.path.splitext(raw_base)[0]
         path = cls._normalize_pack_name(raw_path)
-        if re.search(r'(?i)(?<![a-z0-9])(?:specials?|extras?|samples?|bonus|trailers?|featurettes?|'
-                     r'behind[ ._-]*the[ ._-]*scenes|ova|oad|sp|ncop|nced)(?![a-z])|特典|花絮|样片|預告|预告|番外|幕后', path):
+        if cls._PACK_EXTRA_WORD.search(path):
             return None
         directory, base = posixpath.split(path)
         stem = os.path.splitext(base)[0]
@@ -18351,10 +18636,7 @@ class QbOptimizerPlus(_PluginBase):
             return None
         if cls._dir_has_residual_episode(raw_dir):
             return None
-        pixels, dv, hdr, sdr, unknown_px, ambiguous_effect = cls._extract_media_tech_flags(path, include_pixel_dims=True)
-        if unknown_px or pixels - {resolution} or ambiguous_effect:
-            return None
-        if (sdr and effect != 'SDR' or dv and effect != 'DV' or hdr and not dv and effect != 'HDR'):
+        if not cls._pack_tech_matches(path, resolution, effect):
             return None
         parts = cls._PACK_PART.findall(path)
         if (len(parts) > 1 or parts and (not int(parts[0]) or part and str(int(parts[0])) != part)
@@ -18379,18 +18661,7 @@ class QbOptimizerPlus(_PluginBase):
         clean = re.sub(r'(?<![a-zA-Z0-9])(?:19|20)\d{2}(?![a-zA-Z0-9])', ' ', clean)
         if re.search(r'\d', clean):
             return None
-        episodes = set()
-        previous = 0
-        for sep, number in re.findall(r'(?i)([-~](?:EP?)?|EP?)(\d{1,4})', re.sub(r'\s+', '', ep_expr)):
-            end = int(number)
-            start = previous + 1 if sep[0] in '-~' else end
-            if not 1 <= start <= end or end - start >= 200 or len(episodes) + end - start + 1 > 200:
-                return None
-            for episode in range(start, end + 1):
-                if episode in episodes:
-                    return None
-                episodes.add(episode)
-            previous = end
+        episodes = cls._pack_token_episodes(ep_expr)
         if not cls._stem_episodes_consistent(raw_base, season, episodes):
             return None
         return {('tv', tmdb, resolution, effect, effective_part, season, ep) for ep in episodes}
@@ -20828,6 +21099,7 @@ class QbOptimizerPlus(_PluginBase):
         history = self._bounded_rpc(DownloadHistoryOper().get_by_hash, deadline, key)
         if not self._auto_content_source(torrent, history):
             return False
+        self._check_recorded_episodes(downloader, torrent, history, deadline, files=files1)
         version = self._season_pack_version(history, torrent.name)
         if version:
             expanded = self._expand_season_pack(version, files1)
@@ -20836,6 +21108,8 @@ class QbOptimizerPlus(_PluginBase):
             keys = expanded[0]
         else:
             keys = self._content_version_keys(history, torrent.name)
+            if keys and not self._keys_cover_files(keys, files1):
+                return False
             if not keys and getattr(self, '_enable_unkeyed_file_rescue', False):
                 kind_r, val_r = self._rescue_unkeyed_task(downloader, torrent, history, deadline, files_override=files1)
                 keys = val_r if kind_r == 'keys' else self._special_ep0_keys(torrent, (kind_r, val_r), files1)
@@ -21005,6 +21279,7 @@ class QbOptimizerPlus(_PluginBase):
         history = self._bounded_rpc(DownloadHistoryOper().get_by_hash, deadline, key)
         if not self._auto_content_source(torrent, history):
             return False
+        self._check_recorded_episodes(downloader, torrent, history, deadline, files=files1)
         version = self._season_pack_version(history, torrent.name)
         if version:
             expanded = self._expand_season_pack(version, files1)
@@ -21013,6 +21288,8 @@ class QbOptimizerPlus(_PluginBase):
             keys = expanded[0]
         else:
             keys = self._content_version_keys(history, torrent.name)
+            if keys and not self._keys_cover_files(keys, files1):
+                return False
             if not keys and getattr(self, '_enable_unkeyed_file_rescue', False):
                 kind_r, val_r = self._rescue_unkeyed_task(downloader, torrent, history, deadline, files_override=files1)
                 keys = val_r if kind_r == 'keys' else self._special_ep0_keys(torrent, (kind_r, val_r), files1)
@@ -22648,7 +22925,7 @@ class QbOptimizerPlus(_PluginBase):
             fields.append(fv)
         sp_fn = getattr(self._season_pack_version, '__func__', self._season_pack_version)
         vk_fn = getattr(self._content_version_keys, '__func__', self._content_version_keys)
-        return (frozen_name, tuple(fields), id(MetaInfo), id(sp_fn), id(vk_fn))
+        return (frozen_name, tuple(fields), id(MetaInfo), id(sp_fn), id(vk_fn), self._recorded_episodes_wrong(history))
 
     def _parse_pure_content(self, key, task, history, *, incremental):
         parse_sig = self._content_pure_parse_sig(task, history)
@@ -23123,6 +23400,8 @@ class QbOptimizerPlus(_PluginBase):
                 self._mp_sources.pop(key, None)
             for key in list(self._content_pure_parse_cache.keys() - tasks.keys()):
                 self._content_pure_parse_cache.pop(key, None)
+            for key in list(self._record_episode_checks.keys() - tasks.keys()):
+                self._record_episode_checks.pop(key, None)
             for key in list(self._content_last_parse_elapsed.keys() - tasks.keys()):
                 self._content_last_parse_elapsed.pop(key, None)
         persisted = {k for k, t in tasks.items() if previous.get(k, {}).get('added_on') == t.added_on
@@ -23211,6 +23490,7 @@ class QbOptimizerPlus(_PluginBase):
                 checked[key] = sig
                 return
             auto.add(key)
+            self._check_recorded_episodes(downloader, task, history, deadline, force=single)
             pack, parsed_versions = self._parse_pure_content(key, task, history, incremental=incremental or quick_warm)
             if pack:
                 packs[key] = pack
@@ -23234,9 +23514,9 @@ class QbOptimizerPlus(_PluginBase):
                     elif warm_sig_ok and key in prev_rescued:
                         self._content_rescued_specs[key] = prev_rescued[key]
                     else:
-                        r_kind, r_val = self._rescue_unkeyed_task(downloader, task, history, deadline)
+                        r_kind, r_val, r_ticked = self._rescue_unkeyed_identity(downloader, task, history, deadline)
                         if r_kind == 'keys' and r_val:
-                            keys[key] = selected[key] = r_val
+                            keys[key], selected[key] = r_val, r_ticked
                             self._content_rescued_specs.pop(key, None)
                         elif r_kind is not None:
                             self._content_rescued_specs[key] = (r_kind, r_val)
@@ -24298,6 +24578,7 @@ class QbOptimizerPlus(_PluginBase):
                     defer_to_b2b.append(key)
                     return False
             auto.add(key)
+            self._check_recorded_episodes(downloader, task, history, deadline)
             pack, parsed_versions = self._parse_pure_content(key, task, history, incremental=True)
             if pack:
                 packs[key] = pack
@@ -24308,9 +24589,9 @@ class QbOptimizerPlus(_PluginBase):
                 keys[key] = selected[key] = parsed_versions
                 self._sync_segmented_pack_selection(key, task, history, selected)
                 if not keys[key] and getattr(self, '_enable_unkeyed_file_rescue', False):
-                    r_kind, r_val = self._rescue_unkeyed_task(downloader, task, history, deadline)
+                    r_kind, r_val, r_ticked = self._rescue_unkeyed_identity(downloader, task, history, deadline)
                     if r_kind == 'keys' and r_val:
-                        keys[key] = selected[key] = r_val
+                        keys[key], selected[key] = r_val, r_ticked
                         self._content_rescued_specs.pop(key, None)
                     elif r_kind is not None:
                         self._content_rescued_specs[key] = (r_kind, r_val)
@@ -25287,14 +25568,21 @@ class QbOptimizerPlus(_PluginBase):
                 self.__dict__.setdefault('_library_dir_empty_pending', {}).pop(cache_key, None)
             self._store_library_dir_scan(cache_key, started, rows)
 
+    _EXTRA_VIDEO_RE = re.compile(r'(?i)(?:^|[/ ._-])(?:sample|trailer|featurette|ncop|nced|pv|cm)(?:[/ ._-]|\d|\.)')
+
     def _rescue_unkeyed_task(self, downloader, task, history, deadline, *, files_override=None):
         """对未生成标准版本键的自动任务按真实文件名+标题互补解析。返回 ('keys'|'tv_special_ep0'|'no_res_movie'|'no_res_tv'|'no_ep_tv'|None, val)。"""
+        return self._rescue_unkeyed_identity(downloader, task, history, deadline, files_override=files_override)[:2]
+
+    def _rescue_unkeyed_identity(self, downloader, task, history, deadline, *, files_override=None):
+        """同 _rescue_unkeyed_task，多返回一项：还勾着的文件对应的版本键，只有种类是 'keys' 时才有。
+        整包在不在库要看全部文件，占位和同集冲突只看还勾着的文件，和整季包的规则一样。"""
         if not getattr(self, '_enable_unkeyed_file_rescue', False) or self._first_int_attr(task, ['size']) <= 0:
-            return None, None
+            return None, None, None
         tmdb = self._strict_nonneg_int(self._field(history, 'tmdbid'))
         kind = self._audit_media_type(self._field(history, 'type'))
         if not tmdb or kind not in (MediaType.MOVIE.value, MediaType.TV.value):
-            return None, None
+            return None, None, None
         files = files_override
         if files is None:
             status, cached_files = self._files_cache.get(task.hash, (None, ()))
@@ -25310,14 +25598,13 @@ class QbOptimizerPlus(_PluginBase):
                     if old_sig and old_sig[:4] == cur_sig[:4]:
                         self._content_history_sessions[task.hash] = cur_sig
         vid_names = []
-        has_skipped_vid = False
+        unticked = set()
         extra_movie_vids = False
         if files:
             all_vids = [f for f in files if str(getattr(f, 'name', '')).lower().endswith(self.MEDIA_EXTS)]
-            sample_re = re.compile(r'(?i)(?:^|[/ ._-])(?:sample|trailer|featurette|ncop|nced|pv|cm)(?:[/ ._-]|\d|\.)')
-            non_sample = [f for f in all_vids if not sample_re.search(str(getattr(f, 'name', '')))]
+            non_sample = [f for f in all_vids if not self._EXTRA_VIDEO_RE.search(str(getattr(f, 'name', '')))]
             use_vids = non_sample or all_vids
-            has_skipped_vid = any(getattr(f, 'priority', 1) <= 0 for f in use_vids)
+            unticked = {str(getattr(f, 'name', '')) for f in use_vids if getattr(f, 'priority', 1) <= 0}
             if kind == MediaType.MOVIE.value:
                 extra_movie_vids = len(use_vids) > 1
                 use_vids = sorted(use_vids, key=lambda f: -(getattr(f, 'size', 0) or 0))
@@ -25346,19 +25633,19 @@ class QbOptimizerPlus(_PluginBase):
             part = str(int(part))
 
         if kind == MediaType.MOVIE.value:
-            if extra_movie_vids or has_skipped_vid:
-                return None, None
+            if extra_movie_vids or unticked:
+                return None, None, None
             primary = posixpath.basename(vid_names[0]) if vid_names else tname
             res, eff = _parse_res_eff(primary, (tname, hist_tech))
             if res == 'CONFLICT':
-                return None, None
+                return None, None, None
             if res:
                 k = ('movie', tmdb, res, eff, part)
-                return ('keys', {k}) if self._valid_version_key(k) else (None, None)
-            return 'no_res_movie', tmdb
+                return ('keys', {k}, {k}) if self._valid_version_key(k) else (None, None, None)
+            return 'no_res_movie', tmdb, None
 
-        valid_keys = set()
-        ep0_items = set()
+        valid_keys, ticked_keys, ticked_eps = set(), set(), set()
+        ep0_items, ep0_keys, ep0_unnamed = set(), set(), False
         no_res_eps = set()
         unparsed_media = False
         candidates_txt = vid_names if vid_names else [tname]
@@ -25378,37 +25665,47 @@ class QbOptimizerPlus(_PluginBase):
             if not eps:
                 unparsed_media = True
                 continue
+            if vpath not in unticked:
+                ticked_eps.update(eps)
             res, eff = _parse_res_eff(base, (vpath, tname, hist_tech))
             if res == 'CONFLICT':
-                return None, None
+                return None, None, None
             if res:
                 for s_v, e_v in eps:
+                    vk = ('tv', tmdb, res, eff, part, s_v, e_v)
                     if e_v == 0:
                         ep0_items.add((res, eff, s_v, 0))
-                    else:
-                        vk = ('tv', tmdb, res, eff, part, s_v, e_v)
+                        vk = ('tv', tmdb, res, eff, self._special_ep0_title(base) or '', s_v, 0)
                         if self._valid_version_key(vk):
-                            valid_keys.add(vk)
+                            ep0_keys.add(vk)
+                        else:
+                            ep0_unnamed = True
+                    elif self._valid_version_key(vk):
+                        valid_keys.add(vk)
+                    if vpath not in unticked and self._valid_version_key(vk):
+                        ticked_keys.add(vk)
             else:
                 no_res_eps.update(eps)
-        # 多文件包存在未解析媒体文件或未勾选媒体文件时严禁返回 'keys'，防止整包误判在库引发 delete_files=True 数据丢失（P0-3）
+        # 多文件包里有一个媒体文件认不出，就不能返回 'keys'，防止整包误判在库、连文件一起删掉（P0-3）。
+        # 没勾的文件照样算进整包：它们的集库里没有，整包就不算在库。
         if unparsed_media:
             if not valid_keys and not ep0_items and not no_res_eps:
-                return 'no_ep_tv', tmdb
-            return None, None
-        if has_skipped_vid:
-            return None, None
-        if valid_keys and not ep0_items and not no_res_eps:
-            return 'keys', valid_keys
+                return 'no_ep_tv', tmdb, None
+            return None, None, None
+        if valid_keys and not no_res_eps and not ep0_unnamed:
+            # 先导片（E00）和正片混装：E00 按文件名单独占一个键，正片照常按集认。
+            return 'keys', valid_keys | ep0_keys, ticked_keys
+        # 下面两种不判断整包在不在库，只管能不能启动，所以只看还勾着的集。
         if ep0_items and not valid_keys and not no_res_eps:
             res_set = {x[0] for x in ep0_items}
-            if len(res_set) == 1:
+            pairs = frozenset((x[2], x[3]) for x in ep0_items) & ticked_eps
+            if len(res_set) == 1 and pairs:
                 eff_best = max((x[1] for x in ep0_items), key=lambda e: self._MOVIE_EFFECT_RANK.get(e, 0))
-                return 'tv_special_ep0', (tmdb, next(iter(res_set)), eff_best, frozenset((x[2], x[3]) for x in ep0_items))
-            return None, None
-        if no_res_eps and not valid_keys and not ep0_items:
-            return 'no_res_tv', (tmdb, frozenset(no_res_eps))
-        return None, None
+                return 'tv_special_ep0', (tmdb, next(iter(res_set)), eff_best, pairs), None
+        pairs = frozenset(no_res_eps & ticked_eps)
+        if pairs and not valid_keys and not ep0_items:
+            return 'no_res_tv', (tmdb, pairs), None
+        return None, None, None
 
     _EP0_NAME_RE = re.compile(r'(?i)(?<![a-z0-9])S\d{1,4}[ ._-]*EP?0+(?![0-9])')
 
@@ -25666,6 +25963,7 @@ class QbOptimizerPlus(_PluginBase):
         if (key in getattr(self, '_quick_warm_reused', ())
                 or self._content_dup_checked.get(key) != self._content_session_sig(torrent)
                 or self._library_dir_scan_old(torrent)
+                or key in self._content_auto and self._recorded_episodes_unchecked(torrent)
                 or (key in self._content_auto and not self._content_selected_keys.get(key)
                     and not self._content_unexpanded_seasons.get(key) and not unkeyed_ok)
                 or key in self._content_dup_unknown
@@ -31406,7 +31704,7 @@ class QbOptimizerPlus(_PluginBase):
             return 'SEARCH_ERROR'
         if not audit['raw_candidates']:
             return 'SEARCH_EMPTY_UNVERIFIED'
-        if detail in ('SEARCH_ERROR', 'CONFLICT_EXISTING', '下载预算不足'):
+        if detail in ('SEARCH_ERROR', 'CONFLICT_EXISTING', '下载预算不足', self.CANDIDATE_IN_LIBRARY):
             return detail
         if audit.get('had_backoff_filtered'):
             return 'CANDIDATE_BACKOFF'
@@ -31983,9 +32281,20 @@ class QbOptimizerPlus(_PluginBase):
         if time.monotonic() >= deadline:
             return finish(None, 'SEARCH_TIMEOUT')
         recognition_start = time.monotonic()
-        for *_, result in qualified[:5]:
+        recognized, in_library = 0, {}
+        for *_, result in qualified:
             candidate = result.torrent_info
             cand_meta = parsed[str(candidate.title).strip(), str(getattr(candidate, 'description', '') or '')]
+            versions = self._replacement_versions(original_torrent_info, candidate.title)
+            if versions and versions not in in_library:
+                in_library[versions] = self._replacement_in_library(original_torrent_info, versions, deadline)
+                if in_library[versions] is True:
+                    logger.info(f"{prefix}要换的内容库里已有同版本，跳过这个版本的候选: {candidate.title}")
+            if versions and in_library[versions] is True:
+                continue
+            if recognized >= 5:
+                break
+            recognized += 1
             if time.monotonic() >= deadline:
                 return finish(None, 'SEARCH_TIMEOUT')
             candidate_media_info = MediaChain().recognize_by_meta(metainfo=cand_meta)
@@ -31998,7 +32307,38 @@ class QbOptimizerPlus(_PluginBase):
                 zombie_audit['had_identity_unconfirmed'] = True
         if zombie and unavailable:
             return finish(None, unavailable)
-        return finish(None, self.IDENTITY_UNCONFIRMED)
+        return finish(None, self.IDENTITY_UNCONFIRMED if recognized else self.CANDIDATE_IN_LIBRARY)
+
+    def _replacement_versions(self, original_torrent_info, title):
+        """换成这个候选会得到哪些版本：电影一个，剧集按旧任务还差的集算。认不准时返回空，不拦。"""
+        media = original_torrent_info.get('original_media')
+        tmdb = self._strict_nonneg_int(getattr(media, 'tmdb_id', None))
+        if not self._enable_library_dup_guard or not tmdb:
+            return frozenset()
+        versions = self._content_version_keys({'type': MediaType.MOVIE.value, 'tmdbid': tmdb}, str(title))
+        if media.type == MediaType.TV:
+            versions = {('tv', *version[1:], *pair) for version in versions
+                        for pair in original_torrent_info.get('episode_pairs') or ()}
+        return frozenset(versions)
+
+    def _replacement_in_library(self, original_torrent_info, versions, deadline):
+        """要换来的内容库里已经全有、清晰度相同且画质不低时返回 True，没查完返回 None。"""
+        end = min(deadline, time.monotonic() + self.REPLACEMENT_LIBRARY_CHECK_SECONDS)
+        try:
+            result = self._content_transfer_targets({version[1] for version in versions}, end)
+            if result is None:
+                return None
+            task = SimpleNamespace(hash=str(original_torrent_info.get('hash') or ''), state='',
+                                   name=original_torrent_info.get('name'),
+                                   added_on=original_torrent_info.get('added_on'))
+            return self._content_library_hit(
+                task, result[0], end, fresh=True, keys=versions, include_self=True,
+                target_ts=dict(getattr(self, '_last_transfer_target_ts', {})),
+                imported_seasons=dict(getattr(self, '_last_transfer_imported_seasons', {})),
+                src_evidence=dict(getattr(self, '_last_transfer_src_evidence', {})))
+        except Exception as error:
+            logger.warning(f'换种前查片库失败，照旧换种 ({type(error).__name__})')
+            return None
 
     def _download_torrent(self, search_result, original_torrent_info, candidate_media_info=None, *,
                           deadline=math.inf) -> Tuple[bool, Optional[str]]:
