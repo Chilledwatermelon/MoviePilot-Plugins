@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -624,7 +625,7 @@ class RecordedEpisodesTests(LibraryFolderCase):
                 self.qbc.torrents_delete.assert_not_called()
 
     def test_remapped_cover_still_rejects_duplicates_unparseable_and_cross_season(self):
-        """Codex P1-1: 合法同季重映射放行唯一可解析文件，但重复集号、不可解析与跨季异常一律拒绝。"""
+        """Codex P1-1 / #70 P0: 合法同季重映射逐文件核验放行，但重复集号、不可解析、越界、重叠与跨季异常一律拒绝。"""
         def renumber(name, description=''):
             meta = Meta(name, description)
             meta.episode_list = [n - 12 if n > 12 else n for n in meta.episode_list]
@@ -633,17 +634,76 @@ class RecordedEpisodesTests(LibraryFolderCase):
         task = self.recorded('E01-E02', (13, 14))
         with patch.object(self.module, 'MetaInfo', side_effect=renumber):
             self.again()
-        keys = self.p._content_keys['pack']
-        self.assertTrue(self.p._keys_cover_files(keys, self.files['pack'], torrent=task, history=self.records['pack']))
-        dup_files = [self.file('Show.S01.1080p.WEB-DL/D1/Show.S01E13.1080p.mkv', index=0),
-                     self.file('Show.S01.1080p.WEB-DL/D2/Show.S01E13.1080p.mkv', index=1)]
-        self.assertFalse(self.p._keys_cover_files(keys, dup_files, torrent=task, history=self.records['pack']))
-        bad_files = [self.file('Show.S01.1080p.WEB-DL/Show.S01E13.1080p.mkv', index=0),
-                     self.file('Show.S01.1080p.WEB-DL/not-a-video.mkv', index=1)]
-        self.assertFalse(self.p._keys_cover_files(keys, bad_files, torrent=task, history=self.records['pack']))
-        cross_files = [self.file('Show.S01.1080p.WEB-DL/Show.S02E01.1080p.mkv', index=0),
-                       self.file('Show.S01.1080p.WEB-DL/Show.S02E02.1080p.mkv', index=1)]
-        self.assertFalse(self.p._keys_cover_files(keys, cross_files, torrent=task, history=self.records['pack']))
+            keys = self.p._content_keys['pack']
+            self.assertTrue(self.p._keys_cover_files(keys, self.files['pack'], torrent=task, history=self.records['pack']))
+            dup_files = [self.file('Show.S01.1080p.WEB-DL/D1/Show.S01E13.1080p.mkv', index=0),
+                         self.file('Show.S01.1080p.WEB-DL/D2/Show.S01E13.1080p.mkv', index=1)]
+            self.assertFalse(self.p._keys_cover_files(keys, dup_files, torrent=task, history=self.records['pack']))
+            bad_files = [self.file('Show.S01.1080p.WEB-DL/Show.S01E13.1080p.mkv', index=0),
+                         self.file('Show.S01.1080p.WEB-DL/not-a-video.mkv', index=1)]
+            self.assertFalse(self.p._keys_cover_files(keys, bad_files, torrent=task, history=self.records['pack']))
+            cross_files = [self.file('Show.S01.1080p.WEB-DL/Show.S02E01.1080p.mkv', index=0),
+                           self.file('Show.S01.1080p.WEB-DL/Show.S02E02.1080p.mkv', index=1)]
+            self.assertFalse(self.p._keys_cover_files(keys, cross_files, torrent=task, history=self.records['pack']))
+        # 即使缓存标记了 remapped=True，若实时 MetaInfo 异常、映射越界、重叠或空集，_keys_cover_files 仍必须拒绝。
+        with patch.object(self.module, 'MetaInfo', side_effect=RuntimeError('transient')):
+            self.assertFalse(self.p._keys_cover_files(keys, self.files['pack'], torrent=task, history=self.records['pack']))
+
+        def out_of_range(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = [1 if n == 13 else 3 for n in meta.episode_list]
+            return meta
+
+        def colliding(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = [1 for _ in meta.episode_list]
+            return meta
+
+        def empty_eps(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = []
+            return meta
+
+        for label, fn in (('out_of_range', out_of_range), ('colliding', colliding), ('empty_eps', empty_eps)):
+            with self.subTest(label=label), patch.object(self.module, 'MetaInfo', side_effect=fn):
+                self.assertFalse(self.p._keys_cover_files(
+                    keys, self.files['pack'], torrent=task, history=self.records['pack']))
+
+    def test_remapped_full_per_file_check_blocks_unmapped_and_out_of_range_episodes(self):
+        """#70 P0: 禁止单文件抽检放行 remapped，[E13, E05] / [E13, E14->E03] / [E13, E14, E05] 均须识破写错且严禁删盘。"""
+        self.p._enable_library_dup_auto_delete = self.p._enable_library_dup_partial_clean = True
+        self.in_library(1, 2)
+
+        def renumber(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = [n - 12 if n > 12 else n for n in meta.episode_list]
+            return meta
+
+        def partial_oob(name, description=''):
+            meta = Meta(name, description)
+            meta.episode_list = [{13: 1, 14: 3}.get(n, n) for n in meta.episode_list]
+            return meta
+
+        for label, numbers, fn in (
+            ('unmapped_e05', (13, 5), renumber),
+            ('partial_oob_e14_to_e03', (13, 14), partial_oob),
+            ('three_file_pack_with_unmapped_e05', (13, 14, 5), renumber),
+        ):
+            with self.subTest(label=label), patch.object(self.module, 'MetaInfo', side_effect=fn):
+                self.qbc.torrents_delete.reset_mock()
+                self.p._record_episode_checks.clear()
+                task = self.recorded('E01-E02', numbers, progress=.3, downloaded=300, completed=300)
+                task.content_path = str(self.root / 'Show.S01.1080p.WEB-DL')
+                for f in self.files['pack']:
+                    p = self.root / f'{f.name}.!qB'
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(b'data')
+                self.assertEqual(self.again(), set())
+                self.assertEqual(self.known(), set(numbers))
+                self.assertTrue(self.p._recorded_episodes_wrong(self.records['pack']))
+                self.again(25 * HOUR)
+                self.again()
+                self.qbc.torrents_delete.assert_not_called()
 
     def test_incremental_eval_drops_removed_record_episode_checks(self):
         """P3-14: _evaluate_content_incremental 同步清理已移除任务的 _record_episode_checks 条目。"""
@@ -1030,6 +1090,107 @@ class LeftoverCleanTests(RoundCase):
         self.assertFalse(self.p._is_pending_library_dup_clean(
             self.task, read=lambda table: self.p.data.get(table) or {}))
 
+    def test_shared_folder_disk_replace_hardlink_and_dir_symlink_toctou_aborts_delete(self):
+        """Codex 二轮 P0: _neighbors_unchanged() 返回 True 后真实磁盘 os.replace / 硬链接 / 目录符号链接替换均须阻断删盘。"""
+        other = 'Show.S01.1080p.WEB-DL/Show.S01E03.1080p.WEB-DL.mkv'
+        mate_disk = self.root / f'{other}.!qB'
+        pack_disk = self.root / f'{self.files["pack"][0].name}.!qB'
+
+        # 场景 1: _neighbors_unchanged() 返回 True 后立刻 os.replace(neighbor_payload, current_payload)，qB 元数据不变。
+        self.neighbour(other)
+        mate_disk.parent.mkdir(parents=True, exist_ok=True)
+        mate_disk.write_bytes(b'neighbor-precious-payload')
+        self.prepare()
+        self.advance(25 * HOUR)
+        orig_unchanged = self.p._neighbors_unchanged
+        swapped = [False]
+
+        def swap_after_unchanged(*args, **kwargs):
+            ok = orig_unchanged(*args, **kwargs)
+            if ok and not swapped[0]:
+                swapped[0] = True
+                os.replace(mate_disk, pack_disk)
+            return ok
+
+        with patch.object(self.p, '_neighbors_unchanged', side_effect=swap_after_unchanged):
+            self.prepare()
+        self.assertTrue(swapped[0])
+        self.qbc.torrents_delete.assert_not_called()
+        self.assertEqual(pack_disk.read_bytes(), b'neighbor-precious-payload')
+
+        # 场景 2: 目标文件存在硬链接（st_nlink > 1）时直接阻断 delete_files=True。
+        self.setUp()
+        pack_disk = self.root / f'{self.files["pack"][0].name}.!qB'
+        hardlink_copy = self.root / 'hardlink_copy.mkv'
+        os.link(pack_disk, hardlink_copy)
+        self.neighbour(other)
+        self.assertEqual(self.removed(), [])
+
+        # 场景 3: _neighbors_unchanged() 返回 True 后中间目录被替换为指向同文件的符号链接。
+        self.setUp()
+        self.neighbour(other)
+        (self.root / f'{other}.!qB').write_bytes(b'neighbor-data')
+        self.prepare()
+        self.advance(25 * HOUR)
+        orig_unchanged3 = self.p._neighbors_unchanged
+        dir_swapped = [False]
+
+        def symlink_dir_after_unchanged(*args, **kwargs):
+            ok = orig_unchanged3(*args, **kwargs)
+            if ok and not dir_swapped[0]:
+                dir_swapped[0] = True
+                folder = self.root / 'Show.S01.1080p.WEB-DL'
+                real_dir = self.root / 'Show_real_target'
+                folder.rename(real_dir)
+                folder.symlink_to(real_dir)
+            return ok
+
+        with patch.object(self.p, '_neighbors_unchanged', side_effect=symlink_dir_after_unchanged):
+            self.prepare()
+        self.assertTrue(dir_swapped[0])
+        self.qbc.torrents_delete.assert_not_called()
+
+    def test_unrelated_neighbors_in_same_save_path_not_refetched_in_final_window(self):
+        """#70 P2: 同 save_path 下目录完全独立的无关种子不进 shared_neighbor_meta，临删窗口不再重发 torrents_files RPC。"""
+        other = 'Show.S01.1080p.WEB-DL/Show.S01E03.1080p.WEB-DL.mkv'
+        self.neighbour(other)
+        (self.root / f'{other}.!qB').write_bytes(b'shared-neighbor')
+        unrelated_hashes = []
+        for idx in range(5):
+            uh = f'other{idx}'
+            unrelated_hashes.append(uh)
+            ufile = f'OtherShow{idx}.S01.1080p/OtherShow{idx}.S01E01.mkv'
+            self.auto(uh, f'OtherShow{idx}.S01.1080p', kind='电视剧', tmdb=80 + idx, username='人工',
+                      state='downloading', progress=.5, size=GIB, downloaded=5, completed=5,
+                      content_path=str(self.root / f'OtherShow{idx}.S01.1080p'),
+                      files=[self.file(ufile, size=GIB, index=0, progress=.5)])
+        self.prepare()
+        self.advance(25 * HOUR)
+        orig_unchanged = self.p._neighbors_unchanged
+        orig_files_fn = self.qbc.torrents_files.side_effect
+        in_final_window = [False]
+        final_window_fetches = []
+
+        def mark_final_window(*args, **kwargs):
+            ok = orig_unchanged(*args, **kwargs)
+            if ok:
+                in_final_window[0] = True
+            return ok
+
+        def track_files(torrent_hash):
+            if in_final_window[0]:
+                final_window_fetches.append(torrent_hash)
+            return orig_files_fn(torrent_hash)
+
+        self.qbc.torrents_files.side_effect = track_files
+        with patch.object(self.p, '_neighbors_unchanged', side_effect=mark_final_window):
+            self.prepare()
+        self.qbc.torrents_delete.assert_called_once_with(delete_files=True, torrent_hashes='pack')
+        self.assertIn('pack', final_window_fetches)
+        self.assertIn('mate', final_window_fetches)
+        for uh in unrelated_hashes:
+            self.assertNotIn(uh, final_window_fetches)
+
 
 class GapALibrarySelfOkTests(RoundCase):
     """Gap A / P1-9: 未勾选集（priority=0）允许命中本任务实存在库行，已勾选集仍严格要求外部在库。"""
@@ -1204,10 +1365,70 @@ class GapBRescueAndProtectedTests(UnnamedPackCase):
                 self.assertTrue(self.allowed(other_s2))
 
     def test_extract_rescue_tv_eps_supports_3x01_and_episode_word(self):
-        """Gap B: _extract_rescue_tv_eps 支持 3x01 与 Episode 01，且不误吞 1920x1080 / 16x9。"""
-        self.assertEqual(self.p._extract_rescue_tv_eps('Show.3x01.WEB-DL.mkv'), {(3, 1)})
+        """Gap B / #70 P1 / Codex 二轮 P2: 显式集号优先于 NxNN，且 NxNN 须有显式季号佐证或排除宽高比/单文件型号。"""
+        # 显式集号严格优先于 16x10 / 16x09 / 10x10 / 5x10
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.16x10.E05.1080p.mkv'), {(1, 5)})
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.16x09.E02.1080p.mkv'), {(1, 2)})
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.10x10.EP05.1080p.mkv'), {(1, 5)})
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.10x10.第05集.1080p.mkv'), {(1, 5)})
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.5x10.Episode.05.1080p.mkv'), {(1, 5)})
         self.assertEqual(self.p._extract_rescue_tv_eps('Show.S02.Episode.05.WEB-DL.mkv'), {(2, 5)})
+        # 无季号佐证的单文件 NxNN 与宽高比均返回空
         self.assertEqual(self.p._extract_rescue_tv_eps('Show.1920x1080.16x9.x264.mkv'), set())
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.16x09.1920x1080.mkv'), set())
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.16x09.S16.WEB-DL.mkv'), set())
+        self.assertEqual(self.p._extract_rescue_tv_eps('Router.WiFi.6x01.WEB-DL.mkv'), set())
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.3x01.WEB-DL.mkv'), set())
+        # 有显式季号佐证（history 或路径/目录季号）正常识别
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.3x01.WEB-DL.mkv', history=Obj(seasons='S03')), {(3, 1)})
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.S03/Show.3x01.WEB-DL.mkv'), {(3, 1)})
+        self.assertEqual(self.p._extract_rescue_tv_eps('Show.16x09.WEB-DL.mkv', history=Obj(seasons='S16')), {(16, 9)})
+
+    def test_rescue_nxnn_corroboration_blocks_single_aspect_or_model_and_allows_multi_episode_pack(self):
+        """Codex 二轮 P2: 单文件 16x09/6x01 及重复集号不产出 keys 不误删，同包多集 3x01+3x02 正常佐证解析。"""
+        self.p._enable_library_dup_auto_delete = self.p._enable_library_dup_partial_clean = True
+        for label, season_num, ep_num, fnames in (
+            ('single_aspect_16x09', 16, 9, ('Show.16x09.1920x1080.mkv',)),
+            ('single_model_6x01', 6, 1, ('Router.WiFi.6x01.WEB-DL.mkv',)),
+            ('dup_ep_6x01_two_files', 6, 1, ('Router.WiFi.6x01.Part1.mkv', 'Router.WiFi.6x01.Part2.mkv')),
+        ):
+            with self.subTest(label=label):
+                self.torrents.clear()
+                self.files.clear()
+                self.records.clear()
+                self.rows.clear()
+                self.qbc.torrents_delete.reset_mock()
+                lib_f = self.library / f'Show.S{season_num:02d}E{ep_num:02d}.1080p.mkv'
+                lib_f.write_bytes(b'lib')
+                self.rows.append(self.row(
+                    f'Show.S{season_num:02d}E{ep_num:02d}.1080p.mkv', id=300 + season_num, dest=str(lib_f),
+                    download_hash='ext', type='电视剧', tmdbid=42,
+                    seasons=f'S{season_num:02d}', episodes=f'E{ep_num:02d}'))
+                self.auto('pack', 'Unlabeled.Show.WEB-DL', kind='tv', state='stoppedDL',
+                          progress=.3, downloaded=300, completed=300,
+                          files=[self.file(f'Unlabeled.Show.WEB-DL/{nm}', index=i, progress=.3)
+                                 for i, nm in enumerate(fnames)])
+                self.records['pack'].seasons, self.records['pack'].episodes = '', ''
+                self.again()
+                self.assertFalse(self.p._content_keys.get('pack'))
+                self.assertNotIn('pack', self.p._library_dup_hashes)
+                self.advance(25 * HOUR)
+                self.prepare()
+                self.qbc.torrents_delete.assert_not_called()
+
+        # 多文件不同集号 3x01 + 3x02（无 history.seasons）通过整包多集佐证解析出 S03E01/S03E02
+        self.torrents.clear()
+        self.files.clear()
+        self.records.clear()
+        self.auto('pack3', 'Unlabeled.Show.WEB-DL', kind='tv', state='stoppedDL',
+                  progress=.3, downloaded=300, completed=300,
+                  files=[
+                      self.file('Unlabeled.Show.WEB-DL/Show.3x01.1080p.WEB-DL.mkv', index=0, progress=.3),
+                      self.file('Unlabeled.Show.WEB-DL/Show.3x02.1080p.WEB-DL.mkv', index=1, progress=.3),
+                  ])
+        self.records['pack3'].seasons, self.records['pack3'].episodes = '', ''
+        self.again()
+        self.assertEqual({(k[5], k[6]) for k in self.p._content_keys.get('pack3', ())}, {(3, 1), (3, 2)})
 
 
 class GapCZombieCoolingTests(ZombieCase):
